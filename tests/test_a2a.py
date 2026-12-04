@@ -1545,6 +1545,110 @@ class TestA2ABotmux(unittest.TestCase):
                 bridge.execute_role_turn(tdir, "coordinator", [m2], interrupt_ctrl=ctrl, prior_unreplied_human_msgs=[m1])
             self.assertEqual(deleted, [("om_r1", "rid_1"), ("om_r2", "rid_2")])
 
+    def test_role_error_alert_sent_for_coordinator_worker_and_auditor(self) -> None:
+        tid = "t_err001"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tdir = root / "20261204_1615_err_alert"
+            manifest = {
+                "schema_version": 2,
+                "bus_driver": "hub",
+                "mode": "feishu_single_bot",
+                "task_id": tid,
+                "initial_slug": tdir.name,
+                "status": "active",
+                "autonomy": "branch_and_mr",
+                "description": "role error alert test",
+                "feishu": {"chat_id": "oc_err", "bot_app_id": core.DEFAULT_BOT_APP_ID, "owner_open_id": core.DEFAULT_OWNER_OPEN_ID},
+                "roles": {
+                    "coordinator": core.validate_role_spec("coordinator", "antigravity", "BOE-CN", "", tid),
+                    "worker": core.validate_role_spec("worker", "codex", "BOE-CN", "", tid),
+                    "auditor": core.validate_role_spec("auditor", "claude-code", "mac", "claude-proxy:opus", tid),
+                },
+                "repos": [],
+                "protected_paths": [],
+                "files": dict(core.DEFAULT_FILES),
+                "created_at": core.now_iso(),
+                "updated_at": core.now_iso(),
+            }
+            core.init_task_files_locally(tdir, manifest)
+
+            sent_cards: list[dict] = []
+            deleted_acks: list[tuple[str, str]] = []
+
+            def fake_send(chat_id, **kwargs):
+                sent_cards.append({"chat_id": chat_id, **kwargs})
+                return {"ok": True}
+
+            # 1) Coordinator runner exception -> red ROLE_ERROR card + OnIt reaction cleared
+            with (
+                mock.patch.object(bridge, "run_agy_cli_turn", side_effect=RuntimeError("agy binary crashed")),
+                mock.patch.object(core, "send_role_feishu_message", side_effect=fake_send),
+                mock.patch.object(core, "delete_message_reaction", side_effect=lambda mid, rid: deleted_acks.append((mid, rid)) or True),
+            ):
+                res_c = bridge.execute_role_turn(
+                    tdir,
+                    "coordinator",
+                    [{"message_id": "om_c1", "source": "human", "from_role": "human", "to_role": "coordinator", "tag": "USER", "body": "ping", "_ack_reaction_id": "rid_c1"}],
+                )
+            self.assertFalse(res_c["ok"])
+            self.assertIn("agy binary crashed", res_c["error"])
+            self.assertEqual(deleted_acks, [("om_c1", "rid_c1")])
+            self.assertEqual(len(sent_cards), 1)
+            self.assertEqual(sent_cards[0]["role"], "coordinator")
+            self.assertEqual(sent_cards[0]["tag"], "ROLE_ERROR")
+            self.assertEqual(sent_cards[0]["color_override"], "red")
+            self.assertEqual(sent_cards[0]["to_role"], "user")
+
+            # 2) Worker CLI non-zero exit during autonomous (non-human) turn -> MUST send red ROLE_ERROR card AND write worker-signal.json
+            with (
+                mock.patch.object(
+                    bridge,
+                    "run_codex_turn",
+                    return_value=("sid_w1", "", {"interrupted": False, "user_input_committed": True, "last_user_input_step_index": -1, "exit_code": 1, "error": "HTTP 429 rate limited", "error_detail": "upstream 429"}),
+                ),
+                mock.patch.object(core, "send_role_feishu_message", side_effect=fake_send),
+            ):
+                res_w = bridge.execute_role_turn(
+                    tdir,
+                    "worker",
+                    [{"message_id": "hub_1", "source": "agent", "from_role": "coordinator", "to_role": "worker", "tag": "DISPATCH", "body": "do work"}],
+                )
+            self.assertFalse(res_w["ok"])
+            self.assertEqual(res_w["exit_code"], 1)
+            self.assertEqual(len(sent_cards), 2)
+            self.assertEqual(sent_cards[1]["role"], "worker")
+            self.assertEqual(sent_cards[1]["tag"], "ROLE_ERROR")
+            self.assertEqual(sent_cards[1]["color_override"], "red")
+            self.assertEqual(sent_cards[1]["to_role"], "user")
+            sig = core.read_local_role_signal(tdir, "worker")
+            self.assertIn("WORKER ERROR", sig["summary"])
+
+            # 3) Auditor CLI failure during scheduled patrol -> MUST send red ROLE_ERROR card (bypassing patrol skip)
+            with (
+                mock.patch.object(
+                    bridge,
+                    "run_claude_proxy_turn",
+                    return_value=("sid_a1", "", {"interrupted": False, "user_input_committed": True, "last_user_input_step_index": -1, "exit_code": 127, "error": "claude-proxy exited with code 127", "error_detail": "proxy down"}),
+                ),
+                mock.patch.object(core, "send_role_feishu_message", side_effect=fake_send),
+            ):
+                res_a = bridge.execute_role_turn(tdir, "auditor", [], is_patrol=True)
+            self.assertFalse(res_a["ok"])
+            self.assertEqual(len(sent_cards), 3)
+            self.assertEqual(sent_cards[2]["role"], "auditor")
+            self.assertEqual(sent_cards[2]["tag"], "ROLE_ERROR")
+            self.assertEqual(sent_cards[2]["color_override"], "red")
+            self.assertEqual(sent_cards[2]["to_role"], "user")
+
+            # 4) ROLE_ERROR card (to_role="user") must NEVER bounce-loop back to coordinator/worker/auditor
+            err_card_json = core.build_role_card_json(
+                "worker", "codex@BOE-CN", "user", tid, sent_cards[1]["body"], tag="ROLE_ERROR", color_override="red"
+            )
+            fake_msg = {"message_id": "om_err_card", "msg_type": "interactive", "content": err_card_json, "sender": {"sender_type": "app", "id": core.DEFAULT_BOT_APP_ID}}
+            for r in ("coordinator", "worker", "auditor"):
+                self.assertIsNone(core.classify_incoming_message(fake_msg, task_id=tid, for_role=r, bot_app_id=core.DEFAULT_BOT_APP_ID))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -375,7 +375,52 @@ def _unpack_turn_result(raw_res: tuple) -> tuple[str, str, dict]:
         "interrupted": False,
         "user_input_committed": True,
         "last_user_input_step_index": -1,
+        "exit_code": 0,
+        "error": "",
     }
+
+
+def send_role_error_alert(
+    chat_id: str,
+    *,
+    role: str,
+    actor_label: str,
+    task_id: str,
+    error_summary: str,
+    detail: str = "",
+    session_id: str = "",
+    exit_code: int | None = None,
+) -> dict | None:
+    """Best-effort red Feishu alert card whenever any role (coordinator / worker-* / auditor) fails."""
+    if not chat_id:
+        return None
+    role_upper = role.upper()
+    rc_part = f" · exit `{exit_code}`" if exit_code is not None and exit_code != 0 else ""
+    sid_part = f" · sid `{session_id[:12]}`" if session_id else ""
+    summary_clean = " ".join(str(error_summary or "未知异常").strip().splitlines())[:300]
+    lines = [
+        f"⚠️ **{role_upper} 执行异常**（`{task_id}`）",
+        f"- **角色 / 执行体**：`{actor_label}`{rc_part}{sid_part}",
+        f"- **异常原因**：{summary_clean}",
+    ]
+    detail_clean = str(detail or "").strip()
+    if detail_clean and detail_clean != summary_clean:
+        lines.append(f"```\n{detail_clean[:900]}\n```")
+    lines.append("- **建议**：查看对应主机日志或重发指令/使用 `/new` 重置上下文。")
+    try:
+        return core.send_role_feishu_message(
+            chat_id,
+            role=role,
+            actor_label=actor_label,
+            to_role="user",
+            task_id=task_id,
+            body="\n".join(lines)[:6000],
+            tag="ROLE_ERROR",
+            color_override="red",
+        )
+    except Exception as exc:
+        print(f"[bridge:{role}] failed to send ROLE_ERROR Feishu alert: {exc}", file=sys.stderr, flush=True)
+        return None
 
 
 def run_codex_turn(
@@ -427,7 +472,7 @@ def run_codex_turn(
             text=True,
             start_new_session=True,
         )
-        state = {"sid": session_id, "tail": []}
+        state = {"sid": session_id, "tail": [], "error_msgs": []}
 
         def _drain() -> None:
             assert proc.stdout is not None
@@ -446,6 +491,15 @@ def run_codex_turn(
                     if isinstance(cand, str) and UUID_RE.fullmatch(cand.strip()):
                         state["sid"] = cand.strip()
                         print(f"[bridge] bound codex session_id={state['sid']}", flush=True)
+                    ev_t = str(evt.get("type") or "").strip().lower()
+                    if ev_t in ("error", "turn.failed"):
+                        emsg = (
+                            evt.get("message")
+                            or (evt.get("error") or {}).get("message")
+                            or (evt.get("error") if isinstance(evt.get("error"), str) else "")
+                        )
+                        if isinstance(emsg, str) and emsg.strip():
+                            state["error_msgs"].append(emsg.strip())
 
         reader = threading.Thread(target=_drain, daemon=True)
         reader.start()
@@ -468,11 +522,27 @@ def run_codex_turn(
             meta = {"interrupted": True, "user_input_committed": False, "last_user_input_step_index": -1}
             return discovered_sid, "", meta
         reply = last_msg_file.read_text(encoding="utf-8").strip() if last_msg_file.is_file() else ""
+        err_msg = ""
+        err_detail = ""
+        if rc != 0:
+            err_msg = (state["error_msgs"][-1] if state["error_msgs"] else f"codex exited with code {rc}")
+            err_detail = "\n".join(state["tail"][-10:])[:1200]
+        elif state["error_msgs"] and not reply:
+            err_msg = state["error_msgs"][-1]
+            err_detail = "\n".join(state["tail"][-10:])[:1200]
         if rc != 0 and not reply:
-            reply = f"FEISHU_POST: SEND\n⚠️ Codex turn exited with code {rc}:\n```\n" + "\n".join(state["tail"][-10:])[:1200] + "\n```"
+            reply = f"FEISHU_POST: SEND\n⚠️ Codex turn exited with code {rc}:\n```\n{err_detail}\n```"
         final_reply = reply or "(completed turn with empty text output)"
-        if interrupt_event is not None:
-            return discovered_sid, final_reply, {"interrupted": False, "user_input_committed": True, "last_user_input_step_index": -1}
+        meta = {
+            "interrupted": False,
+            "user_input_committed": True,
+            "last_user_input_step_index": -1,
+            "exit_code": rc,
+            "error": err_msg,
+            "error_detail": err_detail,
+        }
+        if interrupt_event is not None or err_msg:
+            return discovered_sid, final_reply, meta
         return discovered_sid, final_reply
     finally:
         if last_msg_file.exists():
@@ -506,17 +576,34 @@ def run_claude_proxy_turn(workdir: Path, prompt: str, session_id: str, model_rou
     out = proc.stdout.strip()
     discovered_sid = session_id
     reply = ""
+    is_json_error = False
     try:
         data = json.loads(out)
         if isinstance(data, dict):
             if isinstance(data.get("session_id"), str) and data["session_id"].strip():
                 discovered_sid = data["session_id"].strip()
             reply = str(data.get("result") or data.get("text") or "").strip()
+            is_json_error = bool(data.get("is_error"))
     except ValueError:
         reply = out
+    err_msg = ""
+    err_detail = ""
+    if proc.returncode != 0 or is_json_error:
+        err_detail = (proc.stderr or reply or out)[:1200]
+        err_msg = (reply if is_json_error and reply else f"claude-proxy exited with code {proc.returncode}")
     if proc.returncode != 0 and not reply:
-        reply = f"FEISHU_POST: SEND\n⚠️ claude-proxy exited with code {proc.returncode}:\n```\n{(proc.stderr or out)[:1200]}\n```"
-    return discovered_sid, (reply or "(completed turn)")
+        reply = f"FEISHU_POST: SEND\n⚠️ claude-proxy exited with code {proc.returncode}:\n```\n{err_detail}\n```"
+    final_reply = reply or "(completed turn)"
+    if err_msg:
+        return discovered_sid, final_reply, {
+            "interrupted": False,
+            "user_input_committed": True,
+            "last_user_input_step_index": -1,
+            "exit_code": proc.returncode,
+            "error": err_msg,
+            "error_detail": err_detail,
+        }
+    return discovered_sid, final_reply
 
 
 def run_agy_cli_turn(
@@ -657,11 +744,18 @@ def run_agy_cli_turn(
             json.loads(state["raw_lines"][-1])
         except ValueError:
             reply = "\n".join(state["raw_lines"]).strip()
+    err_msg = ""
+    err_detail = ""
+    if rc != 0 or state["result_error"]:
+        err_detail = (state["result_error"] or stderr_txt or "\n".join(state["raw_lines"][-5:]))[:1200]
+        err_msg = state["result_error"] or f"agy exited with code {rc}"
     if rc != 0 and not reply:
-        err_snip = (state["result_error"] or stderr_txt or "\n".join(state["raw_lines"][-5:]))[:1200]
-        reply = f"FEISHU_POST: SEND\n⚠️ agy exited with code {rc}:\n```\n{err_snip}\n```"
+        reply = f"FEISHU_POST: SEND\n⚠️ agy exited with code {rc}:\n```\n{err_detail}\n```"
+    meta["exit_code"] = rc
+    meta["error"] = err_msg
+    meta["error_detail"] = err_detail
     final_reply = reply or "(completed turn)"
-    if interrupt_event is not None:
+    if interrupt_event is not None or err_msg:
         return discovered_sid, final_reply, meta
     return discovered_sid, final_reply
 
@@ -1195,6 +1289,9 @@ def execute_role_turn(
     if interrupt_ctrl is not None and role == "coordinator":
         interrupt_ctrl.begin_turn([str(m.get("message_id") or "") for m in incoming_batch if m.get("message_id")])
 
+    actor_label = f"{agent}({spec.get('model_route', '')})@{spec.get('host', core.current_host_kind())}"
+    exec_exc: Exception | None = None
+    raw_res: tuple | None = None
     try:
         if agent == "codex":
             if int_evt is not None:
@@ -1218,11 +1315,28 @@ def execute_role_turn(
         else:
             print(f"[bridge:{role}] agent={agent} uses interactive GUI; skipping headless exec", flush=True)
             return None
+    except Exception as exc:
+        exec_exc = exc
+        print(f"[bridge:{role}] runner exception: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
     finally:
         if interrupt_ctrl is not None and role == "coordinator":
             interrupt_ctrl.end_turn()
 
-    new_sid, reply, turn_meta = _unpack_turn_result(raw_res)
+    if exec_exc is not None:
+        new_sid = session_id
+        reply = ""
+        turn_meta = {
+            "interrupted": False,
+            "user_input_committed": False,
+            "last_user_input_step_index": last_step_idx,
+            "exit_code": None,
+            "error": f"{type(exec_exc).__name__}: {exec_exc}",
+            "error_detail": str(exec_exc),
+        }
+    else:
+        assert raw_res is not None
+        new_sid, reply, turn_meta = _unpack_turn_result(raw_res)
+
     interrupted = bool(turn_meta.get("interrupted", False))
     user_input_committed = bool(turn_meta.get("user_input_committed", not interrupted))
     new_step_idx = int(turn_meta.get("last_user_input_step_index", -1))
@@ -1258,6 +1372,61 @@ def execute_role_turn(
             "task_state": "",
             "reply": "",
         }
+
+    turn_error = str(turn_meta.get("error") or "").strip()
+    if turn_error:
+        err_detail = str(turn_meta.get("error_detail") or "").strip()
+        exit_code = turn_meta.get("exit_code")
+        if not local_bus and chat_id:
+            send_role_error_alert(
+                chat_id,
+                role=role,
+                actor_label=actor_label,
+                task_id=manifest["task_id"],
+                error_summary=turn_error,
+                detail=err_detail,
+                session_id=new_sid or session_id,
+                exit_code=exit_code if isinstance(exit_code, int) else None,
+            )
+        if role == "coordinator":
+            clear_ack_reactions([*prior_unreplied, *incoming_batch])
+        err_signal_summary = f"[{role.upper()} ERROR] {turn_error}"
+        if err_detail and err_detail != turn_error:
+            err_signal_summary += f"\n{err_detail[:600]}"
+        sig_seq = None
+        if local_bus or core.is_worker_role(role):
+            sig_seq = write_local_role_signal(task_dir, role, err_signal_summary, new_sid or session_id)
+            if core.is_worker_role(role):
+                coord_host = ((manifest.get("roles") or {}).get("coordinator") or {}).get("host", "")
+                worker_host = spec.get("host", core.current_host_kind())
+                if coord_host and worker_host == "mac" and coord_host != "mac":
+                    try:
+                        slug = manifest.get("initial_slug") or task_dir.name
+                        write_remote_worker_signal(coord_host, slug, err_signal_summary, new_sid or session_id)
+                    except Exception as exc:
+                        print(f"[bridge:{role}] remote error signal push failed ({exc}).", flush=True)
+        err_res = {
+            "ok": False,
+            "interrupted": False,
+            "user_input_committed": user_input_committed,
+            "last_user_input_step_index": new_step_idx,
+            "task_id": manifest["task_id"],
+            "role": role,
+            "host": spec.get("host", core.current_host_kind()),
+            "agent": agent,
+            "session_id": new_sid or session_id,
+            "previous_session_id": prev_sid if should_reset else "",
+            "resumed": resumed_flag,
+            "task_state": "",
+            "reply_to": "user",
+            "should_post": True,
+            "error": turn_error,
+            "exit_code": exit_code,
+            "reply": err_signal_summary,
+        }
+        if sig_seq is not None:
+            err_res["signal_seq"] = sig_seq
+        return err_res
 
     should_post, reply_to, cleaned_reply = parse_bridge_directives(
         reply, role=role, is_patrol_only=is_patrol_only, has_human_msg=has_human_msg
@@ -1688,6 +1857,25 @@ def main() -> None:
                         next_patrol_at = time.monotonic() + patrol_sec
         except Exception as exc:
             print(f"[bridge:{args.role}] poll/turn error: {exc}", file=sys.stderr, flush=True)
+            if not local_bus:
+                try:
+                    with core.registry_lock(root):
+                        t_err = core.find_task(root, task_dir.name)
+                        m_err = t_err["_manifest"]
+                    chat_id_err = (m_err.get("feishu") or {}).get("chat_id", "")
+                    sp_err = (m_err.get("roles") or {}).get(args.role) or {}
+                    actor_err = f"{sp_err.get('agent', args.role)}({sp_err.get('model_route', '')})@{sp_err.get('host', core.current_host_kind())}"
+                    if chat_id_err:
+                        send_role_error_alert(
+                            chat_id_err,
+                            role=args.role,
+                            actor_label=actor_err,
+                            task_id=m_err.get("task_id", task_dir.name),
+                            error_summary=f"{type(exc).__name__}: {exc}",
+                            session_id=str(sp_err.get("cli_session_id") or ""),
+                        )
+                except Exception:
+                    pass
         if args.once:
             break
         if immediate_reloop:

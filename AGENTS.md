@@ -32,7 +32,8 @@
 3. **语音与交互体验不变量**：
    - 人类在飞书群发文字或语音时，Hub `<300ms` 贴 `OnIt` 表情确认，本轮回复完成（或转写失败回卡）后自动撤销该表情；
    - 语音消息仅由 Coordinator 下载转写与缓存，绝不触发 `/stop`/`/close` 等不可逆控制命令；
-   - Coordinator 收到新人类消息时**零 debounce** 直接 `SIGINT` 打断当前轮次，严格依据 `agy` `stream-json` 的递增 `step_index` `user_input DONE` ACK 决定是否补发前一条，并在最终唯一回复卡顶部回显确认块。
+   - Coordinator 收到新人类消息时**零 debounce** 直接 `SIGINT` 打断当前轮次，严格依据 `agy` `stream-json` 的递增 `step_index` `user_input DONE` ACK 决定是否补发前一条，并在最终唯一回复卡顶部回显确认块；
+   - **全角色异常红卡告警（`ROLE_ERROR`）**：`coordinator`、`worker` / `worker-*`、`auditor` 任一角色出现 CLI 非零退出、JSON 错误或未捕获异常时，一律立刻向飞书群发送**红色告警卡**（`tag=ROLE_ERROR`, `to_role=user`，防角色间死循环互踢；同时清理 Coordinator 的 `OnIt` 表情并为 Worker 写 `worker-signal.json` 通知 Coordinator），绝不静默吞错。
 4. **常驻群保护与安全边界**：
    - `persistent: true` 常驻群（如 `A2A 总控台`）屏蔽群内 `/stop`/`/close`，仅允许 `/new` 归档旧会话开新上下文；
    - `claude-code` 严禁在 `BOE-CN` 安装或运行，只能在 `mac` 经 `~/.local/bin/claude-proxy` 启动。

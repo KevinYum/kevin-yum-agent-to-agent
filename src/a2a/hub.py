@@ -232,6 +232,20 @@ class RoleRuntime:
                     )
                 except Exception as exc:
                     print(f"[hub:{self.task_id}:{self.role}] turn error: {exc}", file=sys.stderr, flush=True)
+                    chat_id_err = (manifest.get("feishu") or {}).get("chat_id", "")
+                    sp_err = (manifest.get("roles") or {}).get(self.role) or {}
+                    actor_err = f"{sp_err.get('agent', self.role)}({sp_err.get('model_route', '')})@{sp_err.get('host', self.hub.host_kind)}"
+                    if chat_id_err:
+                        bridge.send_role_error_alert(
+                            chat_id_err,
+                            role=self.role,
+                            actor_label=actor_err,
+                            task_id=self.task_id,
+                            error_summary=f"{type(exc).__name__}: {exc}",
+                            session_id=str(sp_err.get("cli_session_id") or ""),
+                        )
+                    if self.role == "coordinator":
+                        bridge.clear_ack_reactions([*self.unreplied_human_msgs, *self.uncommitted_human_msgs, *batch])
                     res = None
                 finally:
                     self.hub.mark_active_turn(self.task_id, self.role, False)
@@ -280,6 +294,17 @@ class RoleRuntime:
                             ),
                             tag="WORKER_DONE_LOCAL",
                         )
+                elif core.is_worker_role(self.role) and isinstance(res, dict) and res.get("error"):
+                    self.hub.dispatch_in_process_handoff(
+                        task,
+                        from_role=self.role,
+                        to_role="coordinator",
+                        body=(
+                            f"[同机 {self.role} 本轮执行异常（已在飞书群发红卡 `ROLE_ERROR` 告警），请核查原因决定恢复、调整指令或等待用户处理]\n\n"
+                            + str(res.get("reply") or res.get("error") or "")
+                        ),
+                        tag="WORKER_ERROR_LOCAL",
+                    )
 
                 if patrol_min > 0:
                     self.next_patrol_at = time.monotonic() + patrol_min * 60.0
