@@ -1,0 +1,4 @@
+interface:
+  display_name: "Agent-to-Agent"
+  short_description: "Single-host WebSocket Hub & 0..N Worker A2A coordination over Feishu or local file bus"
+  default_prompt: "Use $agent-to-agent to coordinate tasks across Mac and BOE-CN via the single Feishu WebSocket Hub or local file bus."

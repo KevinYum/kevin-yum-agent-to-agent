@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kevin-yum-agent-to-agent"
+version = "0.2.0"
+description = "Single-host WebSocket Hub & multi-role (1 Coordinator + 0..N Workers + 0..1 Auditor) Agent-to-Agent coordination over Feishu and local file bus."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+a2a = "a2a.botmux:main"
+a2a-hub = "a2a.hub:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

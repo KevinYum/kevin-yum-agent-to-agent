@@ -1,0 +1,1546 @@
+#!/usr/bin/env python3
+"""Offline unit tests for agent-to-agent-botmux protocol, placement rules, and manifest safety."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = REPO_ROOT / "src"
+SKILL_SCRIPTS_DIR = REPO_ROOT / "skills/agent-to-agent/scripts"
+SCRIPT_DIR = SKILL_SCRIPTS_DIR
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from a2a import botmux as core  # noqa: E402
+from a2a import bridge  # noqa: E402
+from a2a import hub as hub_mod  # noqa: E402
+from a2a import sync_skills as sync_mod  # noqa: E402
+from a2a import voice as fvoice  # noqa: E402
+
+
+class TestA2ABotmux(unittest.TestCase):
+    def test_claude_code_forbidden_on_devbox(self) -> None:
+        with self.assertRaises(ValueError):
+            core.validate_role_spec("auditor", "claude-code", "BOE-CN", "claude-proxy", "t_12345678")
+
+    def test_antigravity_allowed_on_devbox_via_agy_cli(self) -> None:
+        spec = core.validate_role_spec("coordinator", "antigravity", "BOE-CN", "", "t_12345678")
+        self.assertEqual(spec["host"], "BOE-CN")
+        self.assertEqual(spec["model_route"], "agy-cli:gemini-4-neon-high")
+        self.assertEqual(spec["tmux_session"], "a2a_t_12345678_coord")
+
+    def test_default_setup_routes_and_aliases(self) -> None:
+        worker_default = core.validate_role_spec("worker", "codex", "BOE-CN", "", "t_12345678")
+        self.assertEqual(worker_default["model_route"], "codex-modelhub")
+        self.assertEqual(worker_default["codex_provider"], "model_hub")
+        self.assertEqual(worker_default["codex_model"], "gpt-6-astra")
+
+        worker_alias = core.validate_role_spec("worker", "codex", "BOE-CN", "astra6.1-modelhub", "t_12345678")
+        self.assertEqual(worker_alias["codex_provider"], "model_hub")
+        self.assertEqual(worker_alias["codex_model"], "gpt-6-astra")
+
+        auditor_default = core.validate_role_spec("auditor", "claude-code", "mac", "", "t_12345678")
+        self.assertEqual(auditor_default["model_route"], "claude-proxy:opus")
+
+        auditor_explicit = core.validate_role_spec("auditor", "claude-code", "mac", "claude-proxy:opus", "t_12345678")
+        self.assertEqual(auditor_explicit["model_route"], "claude-proxy:opus")
+
+    def test_codex_ferry_allowed_and_subscription_forbidden_on_devbox(self) -> None:
+        spec = core.validate_role_spec("worker", "codex", "BOE-CN", "ferry-astra", "t_12345678")
+        self.assertEqual(spec["codex_provider"], "ferry")
+        self.assertEqual(spec["codex_model"], "ferry-gpt-6-astra-ap")
+        with self.assertRaises(ValueError):
+            core.validate_role_spec("worker", "codex", "BOE-CN", "subscription", "t_12345678")
+
+    def test_standalone_devbox_codex_topology_valid(self) -> None:
+        coord = core.validate_role_spec("coordinator", "codex", "BOE-CN", "tcc-sol", "t_abcd1234")
+        worker = core.validate_role_spec("worker", "codex", "BOE-CN", "seed-astra", "t_abcd1234")
+        auditor = core.validate_role_spec("auditor", "none", "mac", "", "t_abcd1234")
+        self.assertEqual(coord["tmux_session"], "a2a_t_abcd1234_coord")
+        self.assertEqual(worker["tmux_session"], "a2a_t_abcd1234_worker")
+        self.assertEqual(worker["codex_provider"], "ark_lujq")
+        self.assertFalse(auditor["enabled"])
+
+    def test_protocol_anti_echo_and_authority_boundary(self) -> None:
+        tid = "t_99887766"
+        # 1. Worker message must NOT echo back to worker, MUST deliver to coordinator
+        w_text = core.format_protocol_message("worker", "codex(seed-astra)@BOE-CN", "coordinator", tid, "MR ready")
+        w_msg = {"message_id": "om_1", "msg_type": "post", "sender": {"sender_type": "app"}, "content": w_text}
+        self.assertIsNone(core.classify_incoming_message(w_msg, task_id=tid, for_role="worker"))
+        hit = core.classify_incoming_message(w_msg, task_id=tid, for_role="coordinator")
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["from_role"], "worker")
+
+        # 2. Auditor trying to address @worker MUST be rejected for worker (single-direction authority)
+        a_text = core.format_protocol_message("auditor", "claude-code@mac", "worker", tid, "Fix file X")
+        a_msg = {"message_id": "om_2", "msg_type": "post", "sender": {"sender_type": "app"}, "content": a_text}
+        self.assertIsNone(core.classify_incoming_message(a_msg, task_id=tid, for_role="worker"))
+
+        # 3. Coordinator addressing @worker with D-002 IS accepted by worker
+        c_text = core.format_protocol_message("coordinator", "antigravity@mac", "worker", tid, "Execute D-002", tag="D-002")
+        c_msg = {"message_id": "om_3", "msg_type": "post", "sender": {"sender_type": "app"}, "content": c_text}
+        hit_w = core.classify_incoming_message(c_msg, task_id=tid, for_role="worker")
+        self.assertIsNotNone(hit_w)
+        self.assertEqual(hit_w["tag"], "D-002")
+
+        # 4. Human message without prefix defaults to coordinator; with @worker routes to worker
+        h_default = {"message_id": "om_4", "msg_type": "text", "sender": {"id": "ou_user", "name": "俞文康"}, "content": "现在进度如何？"}
+        self.assertIsNotNone(core.classify_incoming_message(h_default, task_id=tid, for_role="coordinator"))
+        self.assertIsNone(core.classify_incoming_message(h_default, task_id=tid, for_role="worker"))
+
+        h_worker = {"message_id": "om_5", "msg_type": "text", "sender": {"id": "ou_user", "name": "俞文康"}, "content": "@worker 先跑单测"}
+        hit_hw = core.classify_incoming_message(h_worker, task_id=tid, for_role="worker")
+        self.assertIsNotNone(hit_hw)
+        self.assertEqual(hit_hw["body"], "先跑单测")
+
+    def test_rename_resilience_and_codex_anti_defensive_decision(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tdir = root / "20261202_1430_demo"
+            manifest = {
+                "schema_version": 2,
+                "mode": "feishu_single_bot",
+                "task_id": "t_demo0001",
+                "initial_slug": "20261202_1430_demo",
+                "status": "active",
+                "autonomy": "branch_and_mr",
+                "description": "demo",
+                "feishu": {"chat_id": "oc_test123", "bot_app_id": core.DEFAULT_BOT_APP_ID, "owner_open_id": core.DEFAULT_OWNER_OPEN_ID},
+                "roles": {
+                    "coordinator": core.validate_role_spec("coordinator", "antigravity", "mac", "current-gui", "t_demo0001"),
+                    "worker": core.validate_role_spec("worker", "codex", "BOE-CN", "seed-astra", "t_demo0001"),
+                    "auditor": core.validate_role_spec("auditor", "none", "mac", "", "t_demo0001"),
+                },
+                "repos": [],
+                "protected_paths": [],
+                "files": dict(core.DEFAULT_FILES),
+                "created_at": core.now_iso(),
+                "updated_at": core.now_iso(),
+            }
+            core.init_task_files_locally(tdir, manifest)
+            detail = core.ensure_decision_detail(manifest, "Run unit tests")
+            self.assertIn("反过度防御提醒", detail)
+            core.append_decision_row(tdir / "decisions.md", "D-001", "Init", detail)
+
+            # Rename folder manually -> resolve by task_id and chat_id still works
+            renamed = root / "P0_20261202_1430_demo_renamed"
+            tdir.rename(renamed)
+            found = core.find_task(root, "t_demo0001")
+            self.assertTrue(found["renamed"])
+            self.assertEqual(Path(found["paths"]["dir"]), renamed.resolve())
+            found_by_chat = core.find_task(root, "oc_test123")
+            self.assertEqual(found_by_chat["task_id"], "t_demo0001")
+
+    def test_summon_refuses_without_confirmation_flag(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(SKILL_SCRIPTS_DIR / "a2a.py"), "summon", "unconfirmed-test"],
+            text=True,
+            capture_output=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("--yes-user-confirmed", proc.stderr)
+
+    def test_skill_profile_has_no_overlap(self) -> None:
+        prof = sync_mod.load_profile(sync_mod.DEFAULT_PROFILE)
+        self.assertIn("agent-to-agent-botmux", prof["portable_skills"])
+        self.assertIn("clash-verge-proxy", prof["mac_only_exclude"])
+
+    def test_patrol_schedule_and_feishu_post_self_judgment(self) -> None:
+        self.assertEqual(bridge.default_patrol_minutes("coordinator"), 15.0)
+        self.assertEqual(bridge.default_patrol_minutes("auditor"), 15.0)
+        self.assertEqual(bridge.default_patrol_minutes("worker"), 0.0)
+        # Auditor runs 3 minutes earlier than Coordinator
+        self.assertEqual(bridge.initial_patrol_delay_seconds("auditor", 15.0), 12.0 * 60.0)
+        self.assertEqual(bridge.initial_patrol_delay_seconds("coordinator", 15.0), 15.0 * 60.0)
+
+        # Patrol with FEISHU_POST: SKIP -> suppressed
+        ok, to, body = bridge.parse_bridge_directives(
+            "FEISHU_POST: SKIP\n无增量风险，已记录本地日志。", role="auditor", is_patrol_only=True, has_human_msg=False
+        )
+        self.assertFalse(ok)
+        self.assertEqual(body, "无增量风险，已记录本地日志。")
+
+        # Patrol with FEISHU_POST: SEND -> posted & NEXT_TARGET stripped from body
+        ok2, to2, body2 = bridge.parse_bridge_directives(
+            "FEISHU_POST: SEND\nNEXT_TARGET: @worker\n发现并行锁退化，下发 D-003 拆锁。",
+            role="coordinator",
+            is_patrol_only=True,
+            has_human_msg=False,
+        )
+        self.assertTrue(ok2)
+        self.assertEqual(to2, "worker")
+        self.assertEqual(body2, "发现并行锁退化，下发 D-003 拆锁。")
+
+        # Even when model omits newline after NEXT_TARGET, strip cleanly
+        ok2b, to2b, body2b = bridge.parse_bridge_directives(
+            "FEISHU_POST: SEND\nNEXT_TARGET: @user### 标题",
+            role="coordinator",
+            is_patrol_only=False,
+            has_human_msg=True,
+        )
+        self.assertTrue(ok2b)
+        self.assertEqual(to2b, "user")
+        self.assertEqual(body2b, "### 标题")
+
+        # Human message ALWAYS gets a reply even if model mistakenly wrote SKIP
+        ok3, _, _ = bridge.parse_bridge_directives(
+            "FEISHU_POST: SKIP\n当前进展正常。", role="coordinator", is_patrol_only=False, has_human_msg=True
+        )
+        self.assertTrue(ok3)
+
+    def test_colored_card_roundtrip_slash_commands_and_auditor_shadow_observe(self) -> None:
+        tid = "t_card0001"
+        card_json = core.build_role_card_json("worker", "codex(seed-astra)@BOE-CN", "coordinator", tid, "MR ready", tag="D-001")
+        parsed_card = json.loads(card_json)
+        self.assertEqual(parsed_card["schema"], "2.0")
+        self.assertEqual(parsed_card["header"]["template"], "green")
+
+        msg = {"message_id": "om_card1", "msg_type": "interactive", "sender": {"sender_type": "app"}, "content": card_json}
+        # Worker must NOT echo its own card
+        self.assertIsNone(core.classify_incoming_message(msg, task_id=tid, for_role="worker"))
+        # Coordinator receives it directly
+        hit_c = core.classify_incoming_message(msg, task_id=tid, for_role="coordinator")
+        self.assertIsNotNone(hit_c)
+        self.assertEqual(hit_c["source"], "agent")
+        self.assertEqual(hit_c["body"], "MR ready")
+        # Auditor does NOT wake on Worker or Coordinator chatter (one-way independent patrol; zero Coord<->Auditor ping-pong)
+        self.assertIsNone(core.classify_incoming_message(msg, task_id=tid, for_role="auditor"))
+        coord_to_auditor = {
+            "message_id": "om_c2a",
+            "msg_type": "interactive",
+            "sender": {"sender_type": "app"},
+            "content": core.build_role_card_json("coordinator", "antigravity@BOE-CN", "auditor", tid, "Please double-check", tag="TURN_REPLY"),
+        }
+        self.assertIsNone(core.classify_incoming_message(coord_to_auditor, task_id=tid, for_role="auditor"))
+        # Human `/auditor` direct message STILL wakes Auditor
+        m_ha = {"message_id": "om_ha", "msg_type": "text", "sender": {"id": "ou_u"}, "content": "/auditor 查一下B1归因"}
+        hit_ha = core.classify_incoming_message(m_ha, task_id=tid, for_role="auditor")
+        self.assertIsNotNone(hit_ha)
+        self.assertEqual(hit_ha["body"], "查一下B1归因")
+
+        # Human slash commands (/worker, /auditor, /stop, /pause)
+        m_w = {"message_id": "om_s1", "msg_type": "text", "sender": {"id": "ou_u"}, "content": "/worker 先跑单测"}
+        hw = core.classify_incoming_message(m_w, task_id=tid, for_role="worker")
+        self.assertIsNotNone(hw)
+        self.assertEqual(hw["body"], "先跑单测")
+
+        m_stop = {"message_id": "om_s2", "msg_type": "text", "sender": {"id": "ou_u"}, "content": "/stop 归档结束"}
+        hs = core.classify_incoming_message(m_stop, task_id=tid, for_role="coordinator")
+        self.assertIsNotNone(hs)
+        self.assertEqual(hs["control_cmd"], "stop")
+
+        m_help = {"message_id": "om_s3", "msg_type": "text", "sender": {"id": "ou_u"}, "content": "/help"}
+        hh = core.classify_incoming_message(m_help, task_id=tid, for_role="coordinator")
+        self.assertIsNotNone(hh)
+        self.assertEqual(hh["control_cmd"], "help")
+        self.assertIsNone(core.classify_incoming_message(m_help, task_id=tid, for_role="worker"))
+
+        m_status = {"message_id": "om_s4", "msg_type": "text", "sender": {"id": "ou_u"}, "content": "/status"}
+        hst = core.classify_incoming_message(m_status, task_id=tid, for_role="coordinator")
+        self.assertIsNotNone(hst)
+        self.assertEqual(hst["control_cmd"], "status")
+
+        # lark-cli rendered `<card title="..." subtitle="...">...</card>` XML format (with literal `->` inside quotes!)
+        xml_d001 = (
+            f'<card title="🧭 COORDINATOR · antigravity@BOE-CN" '
+            f'subtitle="🧭 [COORDINATOR | antigravity@BOE-CN] -> @worker | task={tid} | D-001">\n'
+            '「COORDINATOR」 「D-001」\n'
+            '**D-001** 启动执行\n'
+            '</card>'
+        )
+        m_xml = {"message_id": "om_xml1", "msg_type": "interactive", "sender": {"sender_type": "app"}, "content": xml_d001}
+        hw_xml = core.classify_incoming_message(m_xml, task_id=tid, for_role="worker")
+        self.assertIsNotNone(hw_xml)
+        self.assertEqual(hw_xml["from_role"], "coordinator")
+        self.assertEqual(hw_xml["to_role"], "worker")
+        self.assertEqual(hw_xml["tag"], "D-001")
+        self.assertEqual(hw_xml["body"], "**D-001** 启动执行")
+        self.assertIsNone(core.classify_incoming_message(m_xml, task_id=tid, for_role="coordinator"))
+        # Auditor ignores Coordinator->Worker D-xxx cards (runs on independent patrol only)
+        self.assertIsNone(core.classify_incoming_message(m_xml, task_id=tid, for_role="auditor"))
+
+
+    def test_coordinator_buffers_auditor_opinions_for_next_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            auditor_msg = {"message_id": "om_a1", "from_role": "auditor", "to_role": "coordinator", "body": "P1 finding"}
+            human_msg = {"message_id": "om_h1", "from_role": "human", "to_role": "coordinator", "body": "进度如何"}
+
+            # Auditor-only batch is buffered and does NOT trigger an immediate turn
+            trig, cnt = bridge.buffer_auditor_notes_for_coordinator(tdir, [auditor_msg])
+            self.assertEqual(cnt, 1)
+            self.assertEqual(trig, [])
+
+            # On Coordinator's next natural turn (e.g. patrol or human/worker event), buffered notes drain cleanly
+            drained = bridge.drain_buffered_auditor_notes(tdir)
+            self.assertEqual(len(drained), 1)
+            self.assertEqual(drained[0]["body"], "P1 finding")
+            self.assertEqual(bridge.drain_buffered_auditor_notes(tdir), [])
+
+            # Mixed batch preserves human trigger while buffering auditor note
+            trig2, cnt2 = bridge.buffer_auditor_notes_for_coordinator(tdir, [auditor_msg, human_msg])
+            self.assertEqual(cnt2, 1)
+            self.assertEqual(len(trig2), 1)
+            self.assertEqual(trig2[0]["message_id"], "om_h1")
+
+    def test_local_worker_signal_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            seq, item = bridge.poll_local_worker_signal(tdir, 0)
+            self.assertEqual(seq, 0)
+            self.assertIsNone(item)
+            wrote = bridge.write_local_worker_signal(tdir, "D-001 done on BOE-CN", "sid-123")
+            self.assertEqual(wrote, 1)
+            seq2, item2 = bridge.poll_local_worker_signal(tdir, 0)
+            self.assertEqual(seq2, 1)
+            self.assertIsNotNone(item2)
+            self.assertEqual(item2["source"], "local_worker_signal")
+            seq3, item3 = bridge.poll_local_worker_signal(tdir, seq2)
+            self.assertEqual(seq3, 1)
+            self.assertIsNone(item3)
+
+    def test_clean_card_header_and_cross_host_pause_resume_sync(self) -> None:
+        tid = "t_sync1234"
+        card_json = core.build_role_card_json(
+            "coordinator", "antigravity(agy-cli)@BOE-CN", "all", tid, "任务已暂停", tag="PAUSED"
+        )
+        card_obj = json.loads(card_json)
+        self.assertEqual(card_obj["header"]["title"]["content"], "🧭 Coordinator")
+        self.assertEqual(card_obj["header"]["subtitle"]["content"], "COORDINATOR → ALL")
+        self.assertEqual(len(card_obj["header"]["text_tag_list"]), 1)
+        self.assertEqual(card_obj["header"]["text_tag_list"][0]["text"]["content"], "PAUSED")
+
+        # Verify both JSON card and lark-cli XML `<card>` parse PAUSED/RESUMED for Mac Auditor
+        xml_paused = '<card title="🧭 Coordinator" subtitle="COORDINATOR → ALL">\n「PAUSED」\n已暂停\n</card>'
+        m_pause = {"message_id": "om_p1", "msg_type": "interactive", "sender": {"sender_type": "app"}, "content": xml_paused}
+        parsed_p = core.classify_incoming_message(m_pause, task_id=tid, for_role="auditor")
+        self.assertIsNotNone(parsed_p)
+        self.assertEqual(parsed_p["from_role"], "coordinator")
+        self.assertEqual(parsed_p["to_role"], "all")
+        self.assertEqual(parsed_p["tag"], "PAUSED")
+
+        xml_resumed = '<card title="🧭 Coordinator" subtitle="COORDINATOR → ALL">\n「RESUMED」\n已恢复\n</card>'
+        m_resume = {"message_id": "om_r1", "msg_type": "interactive", "sender": {"sender_type": "app"}, "content": xml_resumed}
+        parsed_r = core.classify_incoming_message(m_resume, task_id=tid, for_role="auditor")
+        self.assertIsNotNone(parsed_r)
+        self.assertEqual(parsed_r["tag"], "RESUMED")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tdir = root / "20261202_1900_sync-test"
+            tdir.mkdir()
+            roles = {
+                "coordinator": {"enabled": True, "agent": "antigravity", "host": "BOE-CN", "model_route": "agy-cli"},
+                "worker": {"enabled": True, "agent": "codex", "host": "BOE-CN", "model_route": "codex-modelhub"},
+                "auditor": {"enabled": True, "agent": "claude-code", "host": "mac", "model_route": "claude-proxy"},
+            }
+            manifest = {
+                "schema_version": 2,
+                "task_id": tid,
+                "initial_slug": tdir.name,
+                "status": "active",
+                "autonomy": "branch_and_mr",
+                "feishu": {"chat_id": "oc_test"},
+                "roles": roles,
+                "files": dict(core.DEFAULT_FILES),
+            }
+            (tdir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            task = core.find_task(root, tid)
+
+            # PAUSED card switches local Mac status to paused and consumes card without waking LLM
+            st1, rem1 = bridge.apply_lifecycle_sync_from_batch(task, "auditor", [parsed_p])
+            self.assertEqual(st1, "paused")
+            self.assertEqual(rem1, [])
+            self.assertEqual(core.find_task(root, tid)["status"], "paused")
+
+            # RESUMED card switches local Mac status back to active without wasting an LLM turn
+            task2 = core.find_task(root, tid)
+            st2, rem2 = bridge.apply_lifecycle_sync_from_batch(task2, "auditor", [parsed_r])
+            self.assertEqual(st2, "active")
+            self.assertEqual(rem2, [])
+            self.assertEqual(core.find_task(root, tid)["status"], "active")
+
+            # Purple NEED_INPUT card rendering + auto-pause sync + human pass-through + implicit wake on worker dispatch
+            purple_json = core.build_role_card_json(
+                "coordinator", "antigravity(agy-cli)@BOE-CN", "all", tid, "请确认方案 A/B", tag="NEED_INPUT"
+            )
+            purple_obj = json.loads(purple_json)
+            self.assertEqual(purple_obj["header"]["template"], "purple")
+            self.assertEqual(purple_obj["header"]["title"]["content"], "🟣 Coordinator")
+            self.assertEqual(purple_obj["header"]["subtitle"]["content"], "COORDINATOR → ALL")
+            self.assertEqual(purple_obj["header"]["text_tag_list"][0]["color"], "purple")
+
+            ts, stripped = bridge.extract_task_state_directive("TASK_STATE: NEED_INPUT\n请拍板")
+            self.assertEqual(ts, "NEED_INPUT")
+            self.assertEqual(stripped, "请拍板")
+            ts_done, stripped_done = bridge.extract_task_state_directive("TASK_STATE: DONE_PAUSED\n全部完成")
+            self.assertEqual(ts_done, "DONE_PAUSED")
+            self.assertEqual(stripped_done, "全部完成")
+
+            xml_need = '<card title="🟣 Coordinator" subtitle="COORDINATOR → ALL">\n「NEED_INPUT」\n请拍板\n</card>'
+            parsed_need = core.classify_incoming_message(
+                {"message_id": "om_n1", "msg_type": "interactive", "sender": {"sender_type": "app"}, "content": xml_need},
+                task_id=tid,
+                for_role="auditor",
+            )
+            self.assertIsNotNone(parsed_need)
+            self.assertEqual(parsed_need["tag"], "NEED_INPUT")
+
+            task3 = core.find_task(root, tid)
+            st3, rem3 = bridge.apply_lifecycle_sync_from_batch(task3, "auditor", [parsed_need])
+            self.assertEqual(st3, "paused")
+            self.assertEqual(rem3, [])
+            self.assertEqual(core.find_task(root, tid)["status"], "paused")
+
+            # Direct human /auditor message still passes through while paused; Coordinator->Worker dispatch auto-resumes!
+            human_msg = core.classify_incoming_message(
+                {"message_id": "om_h1", "msg_type": "text", "sender": {"sender_type": "user"}, "content": "/auditor 查一下"},
+                task_id=tid,
+                for_role="auditor",
+            )
+            task4 = core.find_task(root, tid)
+            st4, rem4 = bridge.apply_lifecycle_sync_from_batch(task4, "auditor", [human_msg])
+            self.assertEqual(st4, "paused")
+            self.assertEqual(len(rem4), 1)
+
+            xml_dispatch = '<card title="🧭 Coordinator" subtitle="COORDINATOR → WORKER">\n「RESUMED」\n继续执行 D-028\n</card>'
+            parsed_disp_aud = core.classify_incoming_message(
+                {"message_id": "om_d28", "msg_type": "interactive", "sender": {"sender_type": "app"}, "content": xml_dispatch},
+                task_id=tid,
+                for_role="auditor",
+            )
+            self.assertIsNotNone(parsed_disp_aud)
+            task5 = core.find_task(root, tid)
+            st5, rem5 = bridge.apply_lifecycle_sync_from_batch(task5, "auditor", [parsed_disp_aud])
+            self.assertEqual(st5, "active")
+            self.assertEqual(rem5, [])
+            self.assertEqual(core.find_task(root, tid)["status"], "active")
+
+            # And Worker executes the body of a RESUMED @worker dispatch card!
+            parsed_disp_w = core.classify_incoming_message(
+                {"message_id": "om_d28", "msg_type": "interactive", "sender": {"sender_type": "app"}, "content": xml_dispatch},
+                task_id=tid,
+                for_role="worker",
+            )
+            task6 = core.find_task(root, tid)
+            task6["_manifest"]["status"] = "paused"
+            task6["status"] = "paused"
+            core.save_manifest(task6)
+            st6, rem6 = bridge.apply_lifecycle_sync_from_batch(task6, "worker", [parsed_disp_w])
+            self.assertEqual(st6, "active")
+            self.assertEqual(len(rem6), 1)
+
+    def test_sideband_user_card_routing_pause_passthrough_and_chinese_lookup(self) -> None:
+        tid = "t_side0001"
+        # 1. Sideband Card 2.0 renders turquoise header & parses identically to human message (JSON + lark-cli XML)
+        card_json = core.build_role_card_json("user", "Agent 旁路", "coordinator", tid, "现在进度如何？", tag="SIDEBAND")
+        obj = json.loads(card_json)
+        self.assertEqual(obj["header"]["template"], "turquoise")
+        self.assertEqual(obj["header"]["title"]["content"], "💬 User (Agent 旁路)")
+        self.assertEqual(obj["header"]["subtitle"]["content"], "USER → COORDINATOR")
+
+        m_json = {"message_id": "om_sb1", "msg_type": "interactive", "sender": {"sender_type": "app"}, "content": card_json}
+        hit_c = core.classify_incoming_message(m_json, task_id=tid, for_role="coordinator")
+        self.assertIsNotNone(hit_c)
+        self.assertEqual(hit_c["source"], "human")
+        self.assertEqual(hit_c["via"], "sideband")
+        self.assertEqual(hit_c["from_role"], "human")
+        self.assertEqual(hit_c["body"], "现在进度如何？")
+        self.assertIsNone(core.classify_incoming_message(m_json, task_id=tid, for_role="worker"))
+
+        # XML format targeting worker & auditor & slash control command
+        xml_w = '<card title="💬 User (Agent 旁路)" subtitle="USER → WORKER">\n「SIDEBAND」\n先跑单测再开 MR\n</card>'
+        hit_w = core.classify_incoming_message(
+            {"message_id": "om_sb2", "msg_type": "interactive", "sender": {"sender_type": "app"}, "content": xml_w},
+            task_id=tid, for_role="worker",
+        )
+        self.assertIsNotNone(hit_w)
+        self.assertEqual(hit_w["source"], "human")
+        self.assertEqual(hit_w["body"], "先跑单测再开 MR")
+
+        xml_a = '<card title="💬 User (Agent 旁路)" subtitle="USER → AUDITOR">\n「SIDEBAND」\n复核下 NM05\n</card>'
+        hit_a = core.classify_incoming_message(
+            {"message_id": "om_sb3", "msg_type": "interactive", "sender": {"sender_type": "app"}, "content": xml_a},
+            task_id=tid, for_role="auditor",
+        )
+        self.assertIsNotNone(hit_a)
+        self.assertEqual(hit_a["source"], "human")
+        self.assertEqual(hit_a["body"], "复核下 NM05")
+
+        xml_cmd = '<card title="💬 User (Agent 旁路)" subtitle="USER → COORDINATOR">\n「CMD:/pause」\n/pause\n</card>'
+        hit_cmd = core.classify_incoming_message(
+            {"message_id": "om_sb4", "msg_type": "interactive", "sender": {"sender_type": "app"}, "content": xml_cmd},
+            task_id=tid, for_role="coordinator",
+        )
+        self.assertIsNotNone(hit_cmd)
+        self.assertEqual(hit_cmd["control_cmd"], "pause")
+
+        # 2. Reply matcher for `say --wait`
+        msgs = [
+            {"message_id": "om_0", "from_role": "coordinator", "body": "old"},
+            {"message_id": "om_sb1", "from_role": "user", "body": "问进度"},
+            {"message_id": "om_r1", "from_role": "coordinator", "body": "最新进展"},
+        ]
+        replies = core.find_sideband_replies(msgs, after_message_id="om_sb1", expected_roles={"coordinator"})
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0]["message_id"], "om_r1")
+
+        # 3. find_task matches Chinese feishu.chat_name & description + local inspect CLI works
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tdir = root / "20261203_1400_sideband-demo"
+            manifest = {
+                "schema_version": 2,
+                "mode": "feishu_single_bot",
+                "task_id": tid,
+                "initial_slug": tdir.name,
+                "status": "active",
+                "autonomy": "branch_and_mr",
+                "description": "采购系统旁路通道验证",
+                "feishu": {"chat_id": "oc_sb", "chat_name": "[A2A] 采购旁路测试群", "bot_app_id": core.DEFAULT_BOT_APP_ID, "owner_open_id": core.DEFAULT_OWNER_OPEN_ID},
+                "roles": {
+                    "coordinator": core.validate_role_spec("coordinator", "antigravity", "mac", "current-gui", tid),
+                    "worker": core.validate_role_spec("worker", "codex", "mac", "codex-modelhub", tid),
+                    "auditor": core.validate_role_spec("auditor", "none", "mac", "", tid),
+                },
+                "repos": [],
+                "protected_paths": [],
+                "files": dict(core.DEFAULT_FILES),
+                "created_at": core.now_iso(),
+                "updated_at": core.now_iso(),
+            }
+            core.init_task_files_locally(tdir, manifest)
+            self.assertEqual(core.find_task(root, "采购旁路")["task_id"], tid)
+            self.assertEqual(core.find_task(root, "通道验证")["task_id"], tid)
+
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT_DIR / "a2a_botmux.py"), "--root", str(root), "inspect", "采购旁路", "--no-remote", "--messages", "0", "--json"],
+                text=True, capture_output=True, check=True,
+            )
+            snap = json.loads(proc.stdout)
+            self.assertEqual(snap["task_id"], tid)
+            self.assertEqual(snap["feishu"]["chat_name"], "[A2A] 采购旁路测试群")
+
+    def test_feishu_card_markdown_newline_normalization(self) -> None:
+        glued = (
+            "> - **并行在途**：6 路满载### 28 题实时进度| 状态 | 题数 |\n"
+            "|---|---|\n"
+            "| 进 S3 | 2 |- **模型可用性**：`0% err`"
+        )
+        fixed = core.normalize_feishu_card_markdown(glued)
+        self.assertIn("6 路满载\n\n### 28 题实时进度\n\n| 状态 | 题数 |", fixed)
+        self.assertIn("| 进 S3 | 2 |\n\n- **模型可用性**", fixed)
+
+    def test_summon_validates_inputs_before_creating_feishu_group(self):
+        import argparse
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            base = dict(
+                root=Path(td),
+                name="demo-task",
+                prefix="",
+                task_id="",
+                yes_user_confirmed=True,
+                chat_name="演示任务",
+                chat_id="",
+                desc="desc",
+                repo=[],
+                protect=[],
+                autonomy="local_only",
+                coord_agent="antigravity",
+                coord_host="mac",
+                coord_model="current-gui",
+                worker_agent="claude-code",
+                worker_host="mac",
+                worker_model="claude-proxy:opus",
+                auditor_agent="none",
+                auditor_host="mac",
+                auditor_model="",
+                allow_devbox_ferry=False,
+                bot_app_id=core.DEFAULT_BOT_APP_ID,
+                owner_open_id=core.DEFAULT_OWNER_OPEN_ID,
+                d001_title="init",
+                d001_detail="line1\nline2",
+                skip_skill_sync=False,
+                no_start_tmux=True,
+            )
+            with mock.patch.object(core, "create_feishu_task_group") as mock_create, \
+                 mock.patch.object(core.subprocess, "run") as mock_subproc:
+                with self.assertRaises(ValueError):
+                    core.cmd_summon(argparse.Namespace(**base))
+                mock_create.assert_not_called()
+                mock_subproc.assert_not_called()
+
+            with mock.patch.object(core, "create_feishu_task_group") as mock_create:
+                with self.assertRaises(ValueError):
+                    core.cmd_summon(argparse.Namespace(**{**base, "d001_detail": "a | b"}))
+                mock_create.assert_not_called()
+
+    def test_recursive_cleanup_respects_playbook_patterns_and_skips_worktrees(self):
+        with tempfile.TemporaryDirectory() as td:
+            task_dir = Path(td) / "20261203_1700_demo"
+            deep_host_tmp = task_dir / "outputs/exp/run1/case1/r0/a1/host/tmp"
+            deep_staging = task_dir / "outputs/exp/run1/case1/r0/a1/runs/c1/staging"
+            deep_wire = task_dir / "outputs/exp/run1/case1/r0/a1/result/judge/wire_tree.json"
+            viewer_tmp = task_dir / "outputs/exp/reports/d095-models-viewer"
+            evoale_build = task_dir / "outputs/exp/runtime-d067/evoale/build"
+            normal_build = task_dir / "outputs/keep/build"
+            keep_report = task_dir / "outputs/exp/reports/summary.md"
+            wt_tmp = task_dir / "worktrees/repo-a/tmp"
+            wt_staging = task_dir / "worktrees/repo-a/staging"
+
+            for d in (deep_host_tmp, deep_staging, viewer_tmp, evoale_build, normal_build, wt_tmp, wt_staging):
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "dummy.txt").write_text("x", encoding="utf-8")
+            deep_wire.parent.mkdir(parents=True, exist_ok=True)
+            deep_wire.write_text("{}", encoding="utf-8")
+            keep_report.parent.mkdir(parents=True, exist_ok=True)
+            keep_report.write_text("# ok\n", encoding="utf-8")
+
+            # 1) Core default only cleans generic tmp/cache (recursively), not skill-specific staging/wire_tree.json
+            removed_core = core.clean_task_runtime_junk(task_dir)
+            self.assertIn("outputs/exp/run1/case1/r0/a1/host/tmp", removed_core)
+            self.assertFalse(deep_host_tmp.exists())
+            self.assertTrue(deep_staging.exists())
+            self.assertTrue(deep_wire.exists())
+            self.assertTrue(wt_tmp.exists())
+
+            # 2) Playbook-declared patterns remove nested skill junk while sparing normal_build & worktrees/
+            patterns = core.effective_cleanup_patterns(
+                {"cleanup_patterns": ["staging", "wire_tree.json", "*-models-viewer"]},
+                extra_patterns=["evoale/build"],
+            )
+            removed_skill = core.clean_task_runtime_junk(task_dir, extra_patterns=patterns)
+            self.assertFalse(deep_staging.exists())
+            self.assertFalse(deep_wire.exists())
+            self.assertFalse(viewer_tmp.exists())
+            self.assertFalse(evoale_build.exists())
+            self.assertIn("outputs/exp/runtime-d067/evoale/build", removed_skill)
+            self.assertTrue(normal_build.exists())
+            self.assertTrue(keep_report.exists())
+            self.assertTrue(wt_tmp.exists())
+            self.assertTrue(wt_staging.exists())
+
+    def test_prune_task_worktrees_removes_clean_and_preserves_dirty(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "origin-repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            (repo / "README.md").write_text("hello\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+            task_dir = root / "task"
+            wt_clean = task_dir / "worktrees/repo-clean"
+            wt_dirty = task_dir / "worktrees/repo-dirty"
+            wt_clean.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "-b", "b-clean", str(wt_clean)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "-b", "b-dirty", str(wt_dirty)], check=True, capture_output=True)
+            (wt_dirty / "uncommitted.txt").write_text("wip\n", encoding="utf-8")
+
+            removed, skipped = core.prune_task_worktrees(task_dir)
+            self.assertEqual(removed, ["worktrees/repo-clean"])
+            self.assertFalse(wt_clean.exists())
+            self.assertTrue(wt_dirty.exists())
+            self.assertEqual(len(skipped), 1)
+            self.assertEqual(skipped[0]["path"], "worktrees/repo-dirty")
+            self.assertEqual(skipped[0]["reason"], "dirty_uncommitted_changes")
+
+    def test_local_mode_plan_and_summon_skip_feishu_and_default_current_gui(self):
+        import io
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1) plan --mode local defaults coordinator to antigravity(current-gui)@mac and skips Feishu
+            plan_buf = io.StringIO()
+            with (
+                mock.patch.object(core, "create_feishu_task_group", side_effect=AssertionError("must not touch Feishu")),
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "a2a_botmux.py", "--root", str(root), "plan", "local-demo",
+                        "--mode", "local",
+                        "--worker-host", "mac",
+                        "--auditor-agent", "claude-code",
+                        "--skip-preflight", "--json",
+                    ],
+                ),
+                redirect_stdout(plan_buf),
+            ):
+                core.main()
+            plan_data = json.loads(plan_buf.getvalue())
+            self.assertEqual(plan_data["mode"], "local")
+            self.assertEqual(plan_data["roles"]["coordinator"]["host"], "mac")
+            self.assertEqual(plan_data["roles"]["coordinator"]["model_route"], "current-gui")
+            self.assertEqual(plan_data["roles"]["coordinator"]["tmux_session"], "")
+            self.assertEqual(plan_data["roles"]["worker"]["host"], "mac")
+            self.assertIn("`local`", plan_data["markdown"])
+
+            # 2) summon --mode local creates task dir, writes D-001, enqueues inbox-worker.jsonl, zero Feishu calls
+            sum_buf = io.StringIO()
+            with (
+                mock.patch.object(core, "create_feishu_task_group", side_effect=AssertionError("must not create group")),
+                mock.patch.object(core, "send_role_feishu_message", side_effect=AssertionError("must not post feishu")),
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "a2a_botmux.py", "--root", str(root), "summon", "local-demo",
+                        "--mode", "local",
+                        "--yes-user-confirmed",
+                        "--worker-host", "mac",
+                        "--auditor-agent", "none",
+                        "--no-start-tmux",
+                        "--d001-title", "跑通本地模式",
+                        "--d001-detail", "执行本地任务并写 state.md",
+                    ],
+                ),
+                redirect_stdout(sum_buf),
+            ):
+                core.main()
+            out = json.loads(sum_buf.getvalue())
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["mode"], "local")
+            self.assertEqual(out["chat_id"], "")
+            task_dir = Path(out["local_task_dir"])
+            manifest = json.loads((task_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["mode"], "local_files")
+            self.assertTrue(core.is_local_mode(manifest))
+            self.assertFalse((task_dir / "feishu-chat.jsonl").exists())
+
+            # Initial D-001 must be queued in worker inbox and cursor advances once read
+            items = core.poll_local_inbox(task_dir, "worker")
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["tag"], "D-001")
+            self.assertIn("跑通本地模式", items[0]["body"])
+            self.assertEqual(core.poll_local_inbox(task_dir, "worker"), [])
+
+    def test_local_mode_dispatch_and_append_decision_inbox_roundtrip(self):
+        import io
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with (
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "a2a_botmux.py", "--root", str(root), "summon", "disp-demo",
+                        "--mode", "local", "--yes-user-confirmed",
+                        "--worker-host", "mac", "--auditor-agent", "claude-code",
+                        "--no-start-tmux", "--task-id", "t_disp0001",
+                    ],
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                core.main()
+            task_dir = Path(core.find_task(root, "t_disp0001")["paths"]["dir"])
+            core.poll_local_inbox(task_dir, "worker")  # drain D-001
+
+            # append-decision --dispatch writes decisions.md + queues worker inbox with Codex anti-defensive prefix
+            dec_buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "a2a_botmux.py", "--root", str(root), "append-decision", "t_disp0001",
+                        "--id", "D-002", "--title", "修复缓存", "--detail", "修改缓存超时为 2s",
+                        "--dispatch",
+                    ],
+                ),
+                redirect_stdout(dec_buf),
+            ):
+                core.main()
+            dec_res = json.loads(dec_buf.getvalue())
+            self.assertTrue(dec_res["dispatched_message_id"].startswith("local_"))
+            w_msgs = core.poll_local_inbox(task_dir, "worker")
+            self.assertEqual(len(w_msgs), 1)
+            self.assertEqual(w_msgs[0]["tag"], "D-002")
+            self.assertIn("反过度防御提醒", w_msgs[0]["body"])
+
+            # dispatch to auditor queues inbox-auditor.jsonl without touching Feishu
+            aud_buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "a2a_botmux.py", "--root", str(root), "dispatch", "t_disp0001",
+                        "--to", "auditor", "--tag", "AUDIT-1", "--body", "复核缓存边界条件",
+                    ],
+                ),
+                redirect_stdout(aud_buf),
+            ):
+                core.main()
+            aud_res = json.loads(aud_buf.getvalue())
+            self.assertTrue(aud_res["ok"])
+            self.assertEqual(aud_res["to"], "auditor")
+            a_msgs = core.poll_local_inbox(task_dir, "auditor")
+            self.assertEqual(len(a_msgs), 1)
+            self.assertEqual(a_msgs[0]["tag"], "AUDIT-1")
+            self.assertEqual(a_msgs[0]["body"], "复核缓存边界条件")
+
+    def test_local_mode_execute_role_turn_reuses_session_id_and_rotates_on_reset(self):
+        import io
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with (
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "a2a_botmux.py", "--root", str(root), "summon", "resume-demo",
+                        "--mode", "local", "--yes-user-confirmed",
+                        "--worker-host", "mac", "--auditor-agent", "none",
+                        "--no-start-tmux", "--task-id", "t_resm0001",
+                    ],
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                core.main()
+            task_dir = Path(core.find_task(root, "t_resm0001")["paths"]["dir"])
+
+            seen_sids: list[str] = []
+
+            def fake_codex(_spec, _workdir, _prompt, sid):
+                seen_sids.append(sid)
+                if not sid:
+                    return ("11111111-1111-1111-1111-111111111111" if len(seen_sids) == 1 else "22222222-2222-2222-2222-222222222222"), f"reply-{len(seen_sids)}"
+                return sid, f"resumed-reply-{len(seen_sids)}"
+
+            with (
+                mock.patch.object(bridge, "run_codex_turn", side_effect=fake_codex),
+                mock.patch.object(core, "send_role_feishu_message", side_effect=AssertionError("must not call Feishu")),
+            ):
+                # Turn 1: fresh session -> locks sid1
+                r1 = bridge.execute_role_turn(
+                    task_dir, "worker", [{"from_role": "coordinator", "tag": "D-001", "body": "step 1"}]
+                )
+                self.assertEqual(r1["session_id"], "11111111-1111-1111-1111-111111111111")
+                self.assertFalse(r1["resumed"])
+
+                # Turn 2: MUST pass sid1 into run_codex_turn (native --resume)
+                r2 = bridge.execute_role_turn(
+                    task_dir, "worker", [{"from_role": "coordinator", "tag": "D-002", "body": "step 2"}]
+                )
+                self.assertEqual(r2["session_id"], "11111111-1111-1111-1111-111111111111")
+                self.assertTrue(r2["resumed"])
+
+                # Turn 3: explicit reset_session rotates to sid2 and archives sid1
+                r3 = bridge.execute_role_turn(
+                    task_dir,
+                    "worker",
+                    [{"from_role": "coordinator", "tag": "D-003", "body": "fresh", "reset_session": True}],
+                )
+                self.assertEqual(r3["session_id"], "22222222-2222-2222-2222-222222222222")
+                self.assertEqual(r3["previous_session_id"], "11111111-1111-1111-1111-111111111111")
+                self.assertFalse(r3["resumed"])
+
+            self.assertEqual(seen_sids, ["", "11111111-1111-1111-1111-111111111111", ""])
+            manifest = json.loads((task_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["roles"]["worker"]["cli_session_id"], "22222222-2222-2222-2222-222222222222")
+            self.assertEqual(manifest["roles"]["worker"]["previous_session_ids"], ["11111111-1111-1111-1111-111111111111"])
+            sig = core.read_local_role_signal(task_dir, "worker")
+            self.assertEqual(sig["seq"], 3)
+            self.assertEqual(sig["session_id"], "22222222-2222-2222-2222-222222222222")
+
+    def test_local_mode_inspect_and_close_skip_feishu_and_devbox_when_mac_only(self):
+        import io
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with (
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "a2a_botmux.py", "--root", str(root), "summon", "close-local",
+                        "--mode", "local", "--yes-user-confirmed",
+                        "--worker-host", "mac", "--auditor-agent", "none",
+                        "--no-start-tmux", "--task-id", "t_clos0001",
+                    ],
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                core.main()
+
+            insp_buf = io.StringIO()
+            with (
+                mock.patch.object(core, "fetch_recent_feishu_messages", side_effect=AssertionError("no feishu in local")),
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    ["a2a_botmux.py", "--root", str(root), "inspect", "t_clos0001", "--no-remote", "--json"],
+                ),
+                redirect_stdout(insp_buf),
+            ):
+                core.main()
+            snap = json.loads(insp_buf.getvalue())
+            self.assertEqual(snap["mode"], "local_files")
+            self.assertEqual(snap["recent_messages"], [])
+
+            close_buf = io.StringIO()
+            with (
+                mock.patch.object(core, "run_on_host", side_effect=AssertionError("mac-only local close must not SSH")),
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    ["a2a_botmux.py", "--root", str(root), "close", "t_clos0001"],
+                ),
+                redirect_stdout(close_buf),
+            ):
+                core.main()
+            cres = json.loads(close_buf.getvalue())
+            self.assertEqual(cres["status"], "closed")
+            self.assertEqual(cres["exported_messages"], 0)
+            self.assertEqual(cres["merged_to"], "")
+
+    def test_feishu_voice_metadata_chunking_and_cache(self) -> None:
+        xml_msg = {
+            "message_id": "om_v001",
+            "msg_type": "audio",
+            "sender": {"id": "ou_u1", "name": "俞文康"},
+            "content": '<audio key="file_v3_abc123" duration="8s"/>',
+        }
+        meta = fvoice.extract_audio_metadata(xml_msg)
+        self.assertIsNotNone(meta)
+        self.assertEqual(meta["file_key"], "file_v3_abc123")
+        self.assertEqual(meta["duration_label"], "8s")
+
+        json_msg = {
+            "message_id": "om_v002",
+            "msg_type": "audio",
+            "content": json.dumps({"file_key": "file_v3_xyz", "duration": 12400}),
+        }
+        meta2 = fvoice.extract_audio_metadata(json_msg)
+        self.assertIsNotNone(meta2)
+        self.assertEqual(meta2["file_key"], "file_v3_xyz")
+        self.assertEqual(meta2["duration_label"], "12s")
+
+        # Chunking: <=55s stays 1 chunk; 120s splits cleanly into 3 chunks (50s + 50s + 20s)
+        short_pcm = b"\x00\x01" * (16000 * 10)
+        self.assertEqual(len(fvoice.split_pcm_chunks(short_pcm)), 1)
+        long_pcm = b"\x00\x01" * (16000 * 120)
+        chunks = fvoice.split_pcm_chunks(long_pcm)
+        self.assertEqual(len(chunks), 3)
+        self.assertTrue(all(len(c) % 2 == 0 for c in chunks))
+
+        calls: list[dict] = []
+
+        def fake_lark(argv, *, stdin_text=None, cwd=None, env=None):
+            if "+messages-resources-download" in argv:
+                out_idx = argv.index("--output") + 1
+                saved = Path(cwd) / argv[out_idx]
+                saved.write_bytes(b"OggS_fake_opus")
+                return {"ok": True, "data": {"saved_path": str(saved)}}
+            if "/open-apis/speech_to_text/v1/speech/file_recognize" in argv:
+                payload = json.loads(stdin_text)
+                calls.append(payload)
+                return {"ok": True, "data": {"recognition_text": "帮我看看进度，不要停掉任务。"}}
+            raise AssertionError(f"unexpected lark call: {argv}")
+
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            with mock.patch.object(fvoice, "decode_audio_to_pcm16k", return_value=short_pcm):
+                r1 = fvoice.resolve_audio_message(xml_msg, tdir, run_lark_fn=fake_lark)
+                self.assertTrue(r1["ok"])
+                self.assertEqual(r1["text"], "帮我看看进度，不要停掉任务。")
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(len(calls[0]["config"]["file_id"]), 16)
+
+                # Second call MUST hit cache (0 additional ASR API calls)
+                r2 = fvoice.resolve_audio_message(xml_msg, tdir, run_lark_fn=fake_lark)
+                self.assertTrue(r2["ok"])
+                self.assertEqual(r2["text"], r1["text"])
+                self.assertEqual(len(calls), 1)
+
+    def test_feishu_voice_routing_safety_and_coordinator_card_echo(self) -> None:
+        tid = "t_voice01"
+        audio_msg = {
+            "message_id": "om_voice_99",
+            "create_time": "2026-12-04T13:30:00+08:00",
+            "msg_type": "audio",
+            "sender": {"id": "ou_u1", "name": "俞文康"},
+            "content": '<audio key="file_v3_test" duration="6s"/>',
+        }
+        # Even if ASR transcript starts with `/stop`, voice MUST NEVER fire destructive control_cmd
+        vr_ok = {
+            "ok": True,
+            "duration_label": "6s",
+            "duration_sec": 6.0,
+            "text": "/stop 先别停，先看看进度",
+            "audio_path": "/tmp/om_voice_99.opus",
+            "engine": "feishu_speech_to_text",
+            "chunks": 1,
+        }
+        # Worker & Auditor ignore audio completely
+        self.assertIsNone(core.classify_incoming_message(audio_msg, task_id=tid, for_role="worker", voice_result=vr_ok))
+        self.assertIsNone(core.classify_incoming_message(audio_msg, task_id=tid, for_role="auditor", voice_result=vr_ok))
+
+        # Coordinator receives USER_VOICE with control_cmd=""
+        hit = core.classify_incoming_message(audio_msg, task_id=tid, for_role="coordinator", voice_result=vr_ok)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["tag"], "USER_VOICE")
+        self.assertEqual(hit["control_cmd"], "")
+        self.assertEqual(hit["via"], "feishu_voice")
+        self.assertEqual(hit["voice_meta"]["transcript"], "/stop 先别停，先看看进度")
+
+        # Fast-command cursor (`coordinator_cmd`) MUST skip voice ASR completely
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tdir = root / "20261204_1330_voice"
+            manifest = {
+                "schema_version": 2,
+                "mode": "feishu_single_bot",
+                "task_id": tid,
+                "initial_slug": tdir.name,
+                "status": "active",
+                "autonomy": "branch_and_mr",
+                "description": "voice test",
+                "feishu": {"chat_id": "oc_vtest", "bot_app_id": core.DEFAULT_BOT_APP_ID, "owner_open_id": core.DEFAULT_OWNER_OPEN_ID},
+                "roles": {
+                    "coordinator": core.validate_role_spec("coordinator", "antigravity", "BOE-CN", "", tid),
+                    "worker": core.validate_role_spec("worker", "codex", "BOE-CN", "", tid),
+                    "auditor": core.validate_role_spec("auditor", "none", "mac", "", tid),
+                },
+                "repos": [],
+                "protected_paths": [],
+                "files": dict(core.DEFAULT_FILES),
+                "created_at": core.now_iso(),
+                "updated_at": core.now_iso(),
+            }
+            core.init_task_files_locally(tdir, manifest)
+            task = core.find_task(root, tid)
+
+            with (
+                mock.patch.object(core, "run_lark_json", return_value={"ok": True, "data": {"messages": [audio_msg]}}),
+                mock.patch.object(fvoice, "resolve_audio_message", side_effect=AssertionError("fast-cmd must not run ASR")),
+            ):
+                fast_items = core.poll_task_messages(task, "coordinator", cursor_key="coordinator_cmd")
+                self.assertEqual(len(fast_items), 1)
+                self.assertEqual(fast_items[0]["control_cmd"], "")
+
+            # Coordinator reply card automatically prepends `> 🎤 **语音转写（6s）**：...`
+            sent_cards: list[dict] = []
+
+            def fake_send(chat_id, **kwargs):
+                sent_cards.append({"chat_id": chat_id, **kwargs})
+                return {"ok": True}
+
+            with (
+                mock.patch.object(bridge, "run_agy_cli_turn", return_value=("sid_v1", "FEISHU_POST: SEND\nNEXT_TARGET: @user\n收到，已核查进度。")),
+                mock.patch.object(core, "send_role_feishu_message", side_effect=fake_send),
+            ):
+                bridge.execute_role_turn(tdir, "coordinator", [hit])
+            self.assertEqual(len(sent_cards), 1)
+            self.assertIn("> 🎤 **语音转写（6s）**：/stop 先别停，先看看进度", sent_cards[0]["body"])
+            self.assertIn("收到，已核查进度。", sent_cards[0]["body"])
+
+            # Voice ASR error short-circuits WITHOUT calling LLM
+            err_item = core.classify_incoming_message(
+                audio_msg, task_id=tid, for_role="coordinator", voice_result={"ok": False, "error": "empty audio", "duration_label": "6s"}
+            )
+            sent_cards.clear()
+            with (
+                mock.patch.object(bridge, "run_agy_cli_turn", side_effect=AssertionError("LLM must not run on voice error")),
+                mock.patch.object(core, "send_role_feishu_message", side_effect=fake_send),
+            ):
+                bridge.execute_role_turn(tdir, "coordinator", [err_item])
+            self.assertEqual(len(sent_cards), 1)
+            self.assertEqual(sent_cards[0]["tag"], "VOICE_ERR")
+            self.assertIn("empty audio", sent_cards[0]["body"])
+
+    def test_coordinator_interrupt_controller_and_confirm_header(self) -> None:
+        ctrl = bridge.CoordinatorInterruptController()
+        ctrl.begin_turn(["om_1"])
+        # Self-message seen by main loop must NOT interrupt its own turn
+        self.assertFalse(ctrl.notify_new_human_message("om_1"))
+        self.assertFalse(ctrl.interrupt_event.is_set())
+        # Newer human message DOES interrupt active turn
+        self.assertTrue(ctrl.notify_new_human_message("om_2"))
+        self.assertTrue(ctrl.interrupt_event.is_set())
+        ctrl.end_turn()
+
+        # Confirm header formatting: single plain text -> "", single voice -> single blockquote, 2+ -> numbered list
+        m_txt = {"message_id": "om_t1", "source": "human", "body": "现在进度如何？"}
+        m_v1 = {
+            "message_id": "om_v1",
+            "source": "human",
+            "via": "feishu_voice",
+            "body": "先查下进度",
+            "voice_meta": {"ok": True, "duration_label": "6s", "transcript": "先查下进度"},
+        }
+        m_v2 = {
+            "message_id": "om_v2",
+            "source": "human",
+            "via": "feishu_voice",
+            "body": "顺便看看MR状态",
+            "voice_meta": {"ok": True, "duration_label": "4s", "transcript": "顺便看看MR状态"},
+        }
+        self.assertEqual(bridge.build_human_confirm_header([m_txt]), "")
+        self.assertEqual(bridge.build_human_confirm_header([m_v1]), "> 🎤 **语音转写（6s）**：先查下进度")
+        multi_hdr = bridge.build_human_confirm_header([m_v1, m_v2], was_preempted=True)
+        self.assertIn("已一并收到（2 条）", multi_hdr)
+        self.assertIn("1. 🎤（6s）先查下进度", multi_hdr)
+        self.assertIn("2. 🎤（4s）顺便看看MR状态", multi_hdr)
+
+    def test_agy_stream_json_user_input_ack_and_preemption(self) -> None:
+        import os
+        import stat
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin = td_path / "bin"
+            fake_bin.mkdir()
+            fake_agy = fake_bin / "agy"
+            fake_agy.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, pathlib, signal, sys, time\n"
+                "mode = os.environ.get('FAKE_AGY_MODE', 'commit_then_sleep')\n"
+                "ready = pathlib.Path(os.environ['FAKE_AGY_READY'])\n"
+                "def _on_sig(signum, frame):\n"
+                "    print(json.dumps({'event':'result','result':{'conversation_id':'sid_live_1','status':'ERROR','error':'interrupted'}}), flush=True)\n"
+                "    sys.exit(1)\n"
+                "signal.signal(signal.SIGINT, _on_sig)\n"
+                "print(json.dumps({'event':'init','conversation_id':'sid_live_1'}), flush=True)\n"
+                "if mode in ('commit_then_sleep', 'stale_step_then_sleep'):\n"
+                "    print(json.dumps({'event':'step_update','step_update':{'conversation_id':'sid_live_1','step_index':12,'state':'DONE','step_type':'user_input'}}), flush=True)\n"
+                "    ready.write_text('ready')\n"
+                "    time.sleep(10)\n"
+                "elif mode == 'cold_sleep':\n"
+                "    ready.write_text('ready')\n"
+                "    time.sleep(10)\n",
+                encoding="utf-8",
+            )
+            fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IEXEC)
+
+            def _run_case(mode: str, last_idx: int) -> tuple[str, str, dict]:
+                ready_file = td_path / f"ready_{mode}_{last_idx}.flag"
+                if ready_file.exists():
+                    ready_file.unlink()
+                env = dict(os.environ)
+                env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+                env["FAKE_AGY_MODE"] = mode
+                env["FAKE_AGY_READY"] = str(ready_file)
+                evt = threading.Event()
+
+                def _trigger_once_ready() -> None:
+                    import time as _t
+                    deadline = _t.monotonic() + 5.0
+                    while _t.monotonic() < deadline and not ready_file.exists():
+                        _t.sleep(0.02)
+                    _t.sleep(0.15)
+                    evt.set()
+
+                trig = threading.Thread(target=_trigger_once_ready, daemon=True)
+                trig.start()
+                try:
+                    with mock.patch.object(core, "enriched_env", return_value=env):
+                        return bridge.run_agy_cli_turn(
+                            td_path,
+                            "hello",
+                            "sid_live_1",
+                            "agy-cli:gemini-4-neon-high",
+                            interrupt_event=evt,
+                            last_user_input_step_index=last_idx,
+                        )
+                finally:
+                    trig.join(timeout=2.0)
+
+            # Case A: user_input DONE with step_index=12 > -1 -> committed=True
+            sid_a, reply_a, meta_a = _run_case("commit_then_sleep", -1)
+            self.assertEqual(sid_a, "sid_live_1")
+            self.assertEqual(reply_a, "")
+            self.assertTrue(meta_a["interrupted"])
+            self.assertTrue(meta_a["user_input_committed"])
+            self.assertEqual(meta_a["last_user_input_step_index"], 12)
+
+            # Case B: killed during cold startup before user_input DONE -> committed=False
+            _, _, meta_b = _run_case("cold_sleep", -1)
+            self.assertTrue(meta_b["interrupted"])
+            self.assertFalse(meta_b["user_input_committed"])
+
+            # Case C: stale step_index <= last_user_input_step_index (12 <= 12) -> committed=False
+            _, _, meta_c = _run_case("stale_step_then_sleep", 12)
+            self.assertTrue(meta_c["interrupted"])
+            self.assertFalse(meta_c["user_input_committed"])
+
+    def test_execute_role_turn_preemption_suppresses_partial_and_confirms_both_on_followup(self) -> None:
+        tid = "t_pre001"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tdir = root / "20261204_1400_preempt"
+            manifest = {
+                "schema_version": 2,
+                "mode": "feishu_single_bot",
+                "task_id": tid,
+                "initial_slug": tdir.name,
+                "status": "active",
+                "autonomy": "branch_and_mr",
+                "description": "preempt test",
+                "feishu": {"chat_id": "oc_pre", "bot_app_id": core.DEFAULT_BOT_APP_ID, "owner_open_id": core.DEFAULT_OWNER_OPEN_ID},
+                "roles": {
+                    "coordinator": core.validate_role_spec("coordinator", "antigravity", "BOE-CN", "", tid),
+                    "worker": core.validate_role_spec("worker", "codex", "BOE-CN", "", tid),
+                    "auditor": core.validate_role_spec("auditor", "none", "mac", "", tid),
+                },
+                "repos": [],
+                "protected_paths": [],
+                "files": dict(core.DEFAULT_FILES),
+                "created_at": core.now_iso(),
+                "updated_at": core.now_iso(),
+            }
+            core.init_task_files_locally(tdir, manifest)
+
+            m1 = {
+                "message_id": "om_p1",
+                "source": "human",
+                "via": "feishu_voice",
+                "from_role": "human",
+                "to_role": "coordinator",
+                "tag": "USER_VOICE",
+                "body": "先看下当前进度",
+                "voice_meta": {"ok": True, "duration_label": "5s", "transcript": "先看下当前进度"},
+            }
+            m2 = {
+                "message_id": "om_p2",
+                "source": "human",
+                "via": "feishu_voice",
+                "from_role": "human",
+                "to_role": "coordinator",
+                "tag": "USER_VOICE",
+                "body": "顺便把MR链接也发我",
+                "voice_meta": {"ok": True, "duration_label": "4s", "transcript": "顺便把MR链接也发我"},
+            }
+            ctrl = bridge.CoordinatorInterruptController()
+            sent_cards: list[dict] = []
+
+            # Turn 1 interrupted after user_input committed -> MUST NOT post partial card, MUST save session_id
+            with (
+                mock.patch.object(
+                    bridge,
+                    "run_agy_cli_turn",
+                    return_value=("sid_pre_1", "", {"interrupted": True, "user_input_committed": True, "last_user_input_step_index": 7}),
+                ),
+                mock.patch.object(core, "send_role_feishu_message", side_effect=lambda *a, **kw: sent_cards.append(kw)),
+            ):
+                r1 = bridge.execute_role_turn(tdir, "coordinator", [m1], interrupt_ctrl=ctrl)
+            self.assertTrue(r1["interrupted"])
+            self.assertTrue(r1["user_input_committed"])
+            self.assertEqual(len(sent_cards), 0)
+            self.assertEqual(ctrl.last_user_input_step_index, 7)
+
+            # Turn 2 passes ONLY m2 to prompt (since m1 committed), with prior_unreplied_human_msgs=[m1] -> 1 final card confirms both
+            seen_prompts: list[str] = []
+
+            def fake_turn2(workdir, prompt, sid, route, **kwargs):
+                seen_prompts.append(prompt)
+                return ("sid_pre_1", "FEISHU_POST: SEND\nNEXT_TARGET: @user\n进度正常，MR链接如下。", {"interrupted": False, "user_input_committed": True, "last_user_input_step_index": 11})
+
+            with (
+                mock.patch.object(bridge, "run_agy_cli_turn", side_effect=fake_turn2),
+                mock.patch.object(core, "send_role_feishu_message", side_effect=lambda chat_id, **kw: sent_cards.append(kw)),
+            ):
+                r2 = bridge.execute_role_turn(
+                    tdir,
+                    "coordinator",
+                    [m2],
+                    interrupt_ctrl=ctrl,
+                    prior_unreplied_human_msgs=[m1],
+                )
+            self.assertFalse(r2["interrupted"])
+            self.assertEqual(len(seen_prompts), 1)
+            self.assertNotIn("先看下当前进度", seen_prompts[0])
+            self.assertIn("顺便把MR链接也发我", seen_prompts[0])
+            self.assertIn("上一轮处理用户前一条消息时被本条新消息打断", seen_prompts[0])
+            self.assertEqual(len(sent_cards), 1)
+            self.assertIn("已一并收到（2 条）", sent_cards[0]["body"])
+            self.assertIn("1. 🎤（5s）先看下当前进度", sent_cards[0]["body"])
+            self.assertIn("2. 🎤（4s）顺便把MR链接也发我", sent_cards[0]["body"])
+
+    def test_zero_to_n_workers_persistent_guard_and_new_session_cmd(self) -> None:
+        tid = "t_conc01"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tdir = root / "20261204_1430_a2a-concierge"
+            manifest = {
+                "schema_version": 2,
+                "kind": "concierge",
+                "persistent": True,
+                "bus_driver": "hub",
+                "mode": "feishu_single_bot",
+                "task_id": tid,
+                "initial_slug": tdir.name,
+                "status": "active",
+                "autonomy": "branch_and_mr",
+                "description": "A2A 总控台",
+                "feishu": {"chat_id": "oc_conc1", "bot_app_id": core.DEFAULT_BOT_APP_ID, "owner_open_id": core.DEFAULT_OWNER_OPEN_ID},
+                "roles": {
+                    "coordinator": core.validate_role_spec("coordinator", "antigravity", "BOE-CN", "", tid),
+                    "worker": core.validate_role_spec("worker", "none", "BOE-CN", "", tid),
+                    "auditor": core.validate_role_spec("auditor", "none", "mac", "", tid),
+                },
+                "repos": [],
+                "protected_paths": [],
+                "files": dict(core.DEFAULT_FILES),
+                "created_at": core.now_iso(),
+                "updated_at": core.now_iso(),
+            }
+            manifest["roles"]["coordinator"]["cli_session_id"] = "sid_old_123"
+            core.init_task_files_locally(tdir, manifest)
+
+            # 0 workers -> coordinator default patrol is 0.0 (pure event-driven)
+            self.assertEqual(core.list_active_workers(manifest), [])
+            self.assertEqual(bridge.default_patrol_minutes("coordinator", manifest), 0.0)
+
+            # Dynamically attach worker-1 and worker-fe (0..N workers) in hub mode without touching tmux
+            import io
+            from contextlib import redirect_stdout
+
+            for wname in ("worker-1", "worker-fe"):
+                buf = io.StringIO()
+                with (
+                    mock.patch.object(core, "current_host_kind", return_value="BOE-CN"),
+                    mock.patch.object(
+                        sys,
+                        "argv",
+                        ["a2a_botmux.py", "--root", str(root), "attach-role", tid, "--role", wname,
+                         "--agent", "codex", "--host", "BOE-CN", "--model", "codex-modelhub", "--no-start-tmux"],
+                    ),
+                    redirect_stdout(buf),
+                ):
+                    core.main()
+                res = json.loads(buf.getvalue())
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["role"], wname)
+
+            reloaded = core.find_task(root, tid)
+            self.assertEqual(sorted(core.list_active_workers(reloaded["_manifest"])), ["worker-1", "worker-fe"])
+            self.assertEqual(bridge.default_patrol_minutes("coordinator", reloaded["_manifest"]), 15.0)
+
+            # Routing `/worker-fe` hits ONLY worker-fe
+            msg_wfe = {"message_id": "om_wfe", "msg_type": "text", "sender": {"id": "ou_u1"}, "content": "/worker-fe 修下按钮样式"}
+            self.assertIsNone(core.classify_incoming_message(msg_wfe, task_id=tid, for_role="worker-1"))
+            hit_wfe = core.classify_incoming_message(msg_wfe, task_id=tid, for_role="worker-fe")
+            self.assertIsNotNone(hit_wfe)
+            self.assertEqual(hit_wfe["body"], "修下按钮样式")
+
+            # `/new` archives old cli_session_id and resets without killing anything
+            sent: list[dict] = []
+            ctrl = bridge.CoordinatorInterruptController()
+            ctrl.sync_step_tracker("sid_old_123", 19)
+            with mock.patch.object(core, "send_role_feishu_message", side_effect=lambda *a, **kw: sent.append(kw)):
+                ok_new = bridge.handle_fast_control_command(
+                    tdir, root, reloaded["_manifest"], reloaded["_manifest"]["roles"]["coordinator"], "new", interrupt_ctrl=ctrl
+                )
+            self.assertTrue(ok_new)
+            after_new = core.find_task(root, tid)["_manifest"]["roles"]["coordinator"]
+            self.assertEqual(after_new["cli_session_id"], "")
+            self.assertIn("sid_old_123", after_new["previous_session_ids"])
+            self.assertEqual(ctrl.last_user_input_step_index, -1)
+            self.assertEqual(sent[-1]["tag"], "NEW_SESSION")
+
+            # Persistent room blocks `/stop` in chat
+            sent.clear()
+            with mock.patch.object(core, "send_role_feishu_message", side_effect=lambda *a, **kw: sent.append(kw)):
+                ok_stop = bridge.handle_fast_control_command(
+                    tdir, root, reloaded["_manifest"], reloaded["_manifest"]["roles"]["coordinator"], "stop"
+                )
+            self.assertTrue(ok_stop)
+            self.assertEqual(sent[-1]["tag"], "PERSISTENT")
+            self.assertEqual(core.find_task(root, tid)["status"], "active")
+
+    def test_a2a_hub_ws_normalization_isolation_and_routing(self) -> None:
+        # 1. Normalized WS event strips @_user_1 and handles flattened lark-cli schema
+        ws_txt = {
+            "chat_id": "oc_hub1",
+            "message_id": "om_ws1",
+            "message_type": "text",
+            "content": "@_user_1 /status",
+            "sender_id": "ou_u1",
+            "sender_type": "user",
+            "create_time": "1733290000000",
+        }
+        norm = hub_mod.normalize_ws_event_to_msg(ws_txt)
+        self.assertIsNotNone(norm)
+        self.assertEqual(norm["content"], "/status")
+        self.assertEqual(norm["msg_type"], "text")
+
+        ws_audio = {
+            "chat_id": "oc_hub1",
+            "message_id": "om_ws_aud",
+            "message_type": "audio",
+            "content": '<audio key="file_v3_ws" duration="7s"/>',
+            "sender_id": "ou_u1",
+            "sender_type": "user",
+        }
+        norm_a = hub_mod.normalize_ws_event_to_msg(ws_audio)
+        self.assertIsNotNone(norm_a)
+        self.assertIsNotNone(fvoice.extract_audio_metadata(norm_a))
+
+        # 2. Hub isolates hub-managed rooms from legacy rooms and dedupes message_ids
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Legacy task (must be ignored by default Hub)
+            leg_dir = root / "20261203_1000_legacy"
+            leg_manifest = {
+                "schema_version": 2,
+                "mode": "feishu_single_bot",
+                "task_id": "t_leg001",
+                "initial_slug": leg_dir.name,
+                "status": "active",
+                "autonomy": "branch_and_mr",
+                "description": "legacy",
+                "feishu": {"chat_id": "oc_legacy", "bot_app_id": core.DEFAULT_BOT_APP_ID, "owner_open_id": core.DEFAULT_OWNER_OPEN_ID},
+                "roles": {
+                    "coordinator": core.validate_role_spec("coordinator", "antigravity", "BOE-CN", "", "t_leg001"),
+                    "worker": core.validate_role_spec("worker", "codex", "BOE-CN", "", "t_leg001"),
+                    "auditor": core.validate_role_spec("auditor", "none", "mac", "", "t_leg001"),
+                },
+                "repos": [],
+                "protected_paths": [],
+                "files": dict(core.DEFAULT_FILES),
+                "created_at": core.now_iso(),
+                "updated_at": core.now_iso(),
+            }
+            core.init_task_files_locally(leg_dir, leg_manifest)
+
+            # Hub-managed room
+            hub_dir = root / "20261204_1430_hubroom"
+            hub_manifest = dict(leg_manifest)
+            hub_manifest["task_id"] = "t_hub001"
+            hub_manifest["initial_slug"] = hub_dir.name
+            hub_manifest["bus_driver"] = "hub"
+            hub_manifest["persistent"] = True
+            hub_manifest["feishu"] = {"chat_id": "oc_hub1", "bot_app_id": core.DEFAULT_BOT_APP_ID, "owner_open_id": core.DEFAULT_OWNER_OPEN_ID}
+            hub_manifest["roles"] = {
+                "coordinator": core.validate_role_spec("coordinator", "antigravity", "BOE-CN", "", "t_hub001"),
+                "worker": core.validate_role_spec("worker", "none", "BOE-CN", "", "t_hub001"),
+                "auditor": core.validate_role_spec("auditor", "none", "mac", "", "t_hub001"),
+            }
+            core.init_task_files_locally(hub_dir, hub_manifest)
+
+            hub = hub_mod.A2AHub(root, host_kind="BOE-CN")
+            hub.refresh_rooms()
+            self.assertIn("t_hub001", hub._tasks_by_id)
+            self.assertNotIn("t_leg001", hub._tasks_by_id)
+
+            # Message to legacy room is ignored
+            leg_msg = hub_mod.normalize_ws_event_to_msg({**ws_txt, "chat_id": "oc_legacy", "message_id": "om_leg_1"})
+            self.assertEqual(hub.handle_incoming_msg(leg_msg), [])
+
+            # `/status` to hub room executes fast-path and dedupes second delivery
+            sent: list[dict] = []
+            with mock.patch.object(core, "send_role_feishu_message", side_effect=lambda *a, **kw: sent.append(kw)):
+                d1 = hub.handle_incoming_msg(norm)
+                d2 = hub.handle_incoming_msg(norm)
+            self.assertEqual(len(d1), 1)
+            self.assertEqual(d1[0]["tag"], "CMD:/status")
+            self.assertEqual(d2, [])
+            self.assertEqual(len(sent), 1)
+
+    def test_ack_reaction_lifecycle_and_fast_concierge_kickoff(self) -> None:
+        tid = "t_react1"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tdir = root / "20261204_1450_concierge"
+            manifest = {
+                "schema_version": 2,
+                "kind": "concierge",
+                "persistent": True,
+                "bus_driver": "hub",
+                "mode": "feishu_single_bot",
+                "task_id": tid,
+                "initial_slug": tdir.name,
+                "status": "active",
+                "autonomy": "branch_and_mr",
+                "description": "A2A 总控台",
+                "feishu": {"chat_id": "oc_r1", "bot_app_id": core.DEFAULT_BOT_APP_ID, "owner_open_id": core.DEFAULT_OWNER_OPEN_ID},
+                "roles": {
+                    "coordinator": core.validate_role_spec("coordinator", "antigravity", "BOE-CN", "", tid),
+                    "worker": core.validate_role_spec("worker", "none", "BOE-CN", "", tid),
+                    "auditor": core.validate_role_spec("auditor", "none", "mac", "", tid),
+                },
+                "repos": [],
+                "protected_paths": [],
+                "files": dict(core.DEFAULT_FILES),
+                "created_at": core.now_iso(),
+                "updated_at": core.now_iso(),
+            }
+            core.init_task_files_locally(tdir, manifest)
+
+            # Fast concierge kickoff must NOT force reading SKILL.md on normal Turn 1
+            kickoff = bridge.build_kickoff_preamble(manifest, "coordinator", tdir)
+            self.assertIn("无需先读取任何技能文档", kickoff)
+            self.assertNotIn("请先读取并严格遵循", kickoff)
+
+            # Reaction lifecycle: preserved when Turn 1 is interrupted, cleared for BOTH msgs when Turn 2 completes
+            m1 = {
+                "message_id": "om_r1",
+                "source": "human",
+                "from_role": "human",
+                "to_role": "coordinator",
+                "tag": "USER",
+                "body": "第一句",
+                "_ack_reaction_id": "rid_1",
+            }
+            m2 = {
+                "message_id": "om_r2",
+                "source": "human",
+                "from_role": "human",
+                "to_role": "coordinator",
+                "tag": "USER",
+                "body": "第二句",
+                "_ack_reaction_id": "rid_2",
+            }
+            deleted: list[tuple[str, str]] = []
+            ctrl = bridge.CoordinatorInterruptController()
+
+            with (
+                mock.patch.object(
+                    bridge,
+                    "run_agy_cli_turn",
+                    return_value=("sid_r1", "", {"interrupted": True, "user_input_committed": True, "last_user_input_step_index": 5}),
+                ),
+                mock.patch.object(core, "delete_message_reaction", side_effect=lambda mid, rid: deleted.append((mid, rid)) or True),
+                mock.patch.object(core, "send_role_feishu_message"),
+            ):
+                bridge.execute_role_turn(tdir, "coordinator", [m1], interrupt_ctrl=ctrl)
+            # Still working (interrupted) -> reaction NOT cleared yet
+            self.assertEqual(deleted, [])
+
+            with (
+                mock.patch.object(
+                    bridge,
+                    "run_agy_cli_turn",
+                    return_value=("sid_r1", "FEISHU_POST: SEND\nNEXT_TARGET: @user\n两条都处理完毕。", {"interrupted": False, "user_input_committed": True, "last_user_input_step_index": 9}),
+                ),
+                mock.patch.object(core, "delete_message_reaction", side_effect=lambda mid, rid: deleted.append((mid, rid)) or True),
+                mock.patch.object(core, "send_role_feishu_message"),
+            ):
+                bridge.execute_role_turn(tdir, "coordinator", [m2], interrupt_ctrl=ctrl, prior_unreplied_human_msgs=[m1])
+            self.assertEqual(deleted, [("om_r1", "rid_1"), ("om_r2", "rid_2")])
+
+
+if __name__ == "__main__":
+    unittest.main()

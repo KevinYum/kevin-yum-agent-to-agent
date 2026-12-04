@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "target_host": "BOE-CN",
+  "portable_skills": [
+    "_bytedance-infra",
+    "agent-to-agent-botmux",
+    "agent-to-agent-botmux-pending",
+    "aida-api-test",
+    "argos",
+    "bits-pipeline",
+    "bytedance-aeolus",
+    "bytedance-aeolus-dashboard",
+    "bytedance-es",
+    "bytedance-gymhub",
+    "bytedance-meego",
+    "bytedance-rds",
+    "bytedance-redis",
+    "bytedance-tcc",
+    "bytedance-tce",
+    "bytedance-tos",
+    "bytedance-webshell",
+    "bytedcli",
+    "commit-gate",
+    "fornax-cli",
+    "git",
+    "lark-base",
+    "lark-contact",
+    "lark-doc",
+    "lark-drive",
+    "lark-event",
+    "lark-im",
+    "lark-markdown",
+    "lark-shared",
+    "lark-sheets",
+    "lark-task",
+    "lark-wiki",
+    "model-resource-registry",
+    "oncall",
+    "run-codex-docker",
+    "skill-maintainer",
+    "structured-review",
+    "tmux-service-management"
+  ],
+  "repo_linked_skills": {
+    "agent-to-agent": [
+      "workspace/kevin-yum-agent-to-agent/skills/agent-to-agent"
+    ],
+    "rl-case-creator": [
+      "workspace/procurement-mock-service/.agents/skills/rl-case-creator",
+      "workspace/procurement-rl/.agent/skills/rl-case-creator"
+    ],
+    "run-nh-local": [
+      "workspace/procurement-mock-service/.agents/skills/run-nh-local"
+    ],
+    "run-nh-gymhub": [
+      "workspace/procurement-mock-service/.agents/skills/run-nh-gymhub"
+    ],
+    "nh-rollout-viewer": [
+      "workspace/procurement-mock-service/.agents/skills/nh-rollout-viewer"
+    ],
+    "evoale_harbor_nh_devbox": [
+      "workspace/procurement-rl/.agent/skills/evoale_harbor_nh_devbox"
+    ],
+    "question-qc-with-env": [
+      "workspace/procurement-rl/.agent/skills/question-qc-with-env"
+    ],
+    "rubrics-qc": [
+      "workspace/procurement-rl/.agent/skills/rubrics-qc"
+    ],
+    "harbor-task-creator": [
+      "workspace/procurement-rl/.agent/skills/harbor-task-creator"
+    ]
+  },
+  "mac_only_exclude": [
+    "clash-verge-proxy",
+    "codex-ferry",
+    "evoale-harbor-nh-local",
+    "install-cc",
+    "lark-msg-send-as-user",
+    "work-log-generation"
+  ]
+}
