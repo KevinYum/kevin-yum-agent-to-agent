@@ -16,7 +16,7 @@ description: Coordinate multi-role engineering tasks and persistent Devbox conci
    - 任意旧群只需保留目录与 `manifest.json`，随时发消息按 `chat_id` 秒级 `--resume` 唤醒；一条 `a2a.py hub restart --host BOE-CN` 即可一键恢复全机所有群。
 2. **角色灵活热插拔（不再强制绑定 Worker）**
    - **`coordinator`（必选，蓝卡）**：常驻入口，默认 `antigravity(agy-cli:gemini-4-neon-high)@BOE-CN`。
-     - **0 个活跃 Worker 时（如 `A2A 总控台`）**：自动 `patrol=0m` 纯事件驱动，首轮免强制读文档，可直接回答问题、查代码、动手改简单文件/脚本，并可用 `list`/`inspect`/`say` 统筹其他 A2A 任务；**只有用户明确要求新开独立 A2A 任务群或本群挂 Worker 时**，才发极简 Step 0 确认单，待用户确认后再建群/挂载。
+     - **0 个活跃 Worker 时（如 `A2A 总控台`）**：自动 `patrol=0m` 纯事件驱动，首轮免强制读文档，可直接回答问题、查代码、动手改简单文件/脚本，并可用 `list`/`inspect`/`say` 统筹其他 A2A 任务；需要委派或并行干活时可**直接 `attach-role` 热挂载 Worker（无需用户二次确认）**，仅**新建独立飞书任务群（`summon`）**需先发 Step 0 确认单待用户批准。
      - **≥1 个活跃 Worker 时**：自动进入工程协同模式（15m 巡检、亲读真实 `diff`/报告/MR/CI、写 `decisions.md`、`D-xxx` 分派、遵循对应 `skill-playbooks/<skill>.md` 与业务 Skill 原文）。
    - **`worker` / `worker-<name>`（0–N 个，绿卡，随时热挂载/卸载）**：默认 `codex(codex-modelhub)@BOE-CN`，纯事件驱动；同机 Coordinator → Worker 与 Worker → Coordinator 交棒由 Hub 进程内直达（0 群内过程日志刷屏）。
    - **`auditor`（0–1 个，橙卡，随时热挂载/卸载）**：默认 `claude-code(claude-proxy:opus)@mac`（严禁在 `BOE-CN` 安装或运行），独立单向旁路巡检，不与 Coordinator 来回对话。

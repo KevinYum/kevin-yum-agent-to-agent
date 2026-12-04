@@ -186,9 +186,9 @@ def build_kickoff_preamble(manifest: dict, role: str, task_dir: Path) -> str:
             "  1. 日常问答、查代码或改简单文件/脚本**直接处理并简洁回复即可，无需先读取任何技能文档**；\n"
             "  2. 需要查阅或联动其他活跃 A2A 任务时，使用 `python3 ~/.agents/skills/"
             f"{SKILL_NAME}/scripts/a2a.py list --active --all-hosts` / `inspect` / `say`；\n"
-            "  3. **只有用户明确要求起新的独立 A2A 任务群、或在本群挂载 Worker/Auditor 时**，再按需查阅 "
-            f"`~/.agents/skills/{SKILL_NAME}/SKILL.md`：先在群里发极简确认单（拟建中文群名、拓扑、首条目标），"
-            "**待用户回复确认后再执行 `summon` 或 `attach-role`**，绝不私自建群；\n"
+            "  3. **角色挂载与建群边界**：在本群动态挂载/卸载 Worker（`attach-role`）**无需用户二次确认**，需要调研/并行委派时可直接挂载并派活；"
+            "**只有新建独立 A2A 飞书任务群（`summon`）时**，才须先发极简 Step 0 确认单（拟建中文群名、拓扑、首条目标），"
+            "待用户回复确认后再执行 `summon`，绝不私自建群；\n"
             "  4. 遵守飞书卡片精炼铁律：一屏扫清，表格 ≤ 4 列且单 cell ≤ 15–20 字；当前无 Worker 时不强塞 Worker/Solver/Judge 模型报错率台账；\n"
             "  5. 每轮回复首行写 `FEISHU_POST: SEND`、第二行写 `NEXT_TARGET: @user`（若后续本群动态挂载了 Worker 并需派活，再写 `NEXT_TARGET: @worker` 或 `@worker-<名>`）。"
         )
@@ -1255,7 +1255,7 @@ def execute_role_turn(
                 "收到飞书群新消息，请在当前总控台上下文中直接处理"
                 "（硬约束：① 飞书卡片保持一屏精炼可读，表格 ≤ 4 列且单 cell ≤ 15–20 字；"
                 "② 可直接查代码、答问题、改简单文件/脚本，也可用 `a2a_botmux.py list/inspect/say` 查或联动其他活跃 A2A 任务；"
-                "③ 只有用户明确要求新开 A2A 任务群或本群挂载 Worker 时，先发极简确认单，获确认后再执行 `summon`/`attach-role`；"
+                "③ 本群热挂载 Worker（`attach-role`）无需二次确认，可直接挂载派活；仅新建独立 A2A 飞书任务群（`summon`）须先发极简确认单获批后再建；"
                 f"{preempt_hint}）："
             )
         elif role == "coordinator" and not is_patrol_only:

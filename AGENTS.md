@@ -27,8 +27,8 @@
 
 1. **单主机单一监听（Single WebSocket Hub）**：飞书模式下每台主机只运行 **1 个** `a2a_hub` 进程（`tmux a2a_hub`），禁止为每个群单独常驻轮询进程，彻底杜绝孤儿监听进程与飞书 QPS 频控。
 2. **角色灵活热插拔（`1 Coordinator + 0–N Worker + 0–1 Auditor`）**：
-   - `coordinator` 必选；`worker` / `worker-<name>`（0–N 个）与 `auditor`（0–1 个）均可随时通过 `attach-role` 热挂载或卸载；
-   - 当前无活跃 Worker 时自动 `patrol=0m`（纯事件驱动），Coordinator 可直接查代码、回答问题、改简单文件；只有用户明确要求新开独立 A2A 任务群或本群挂 Worker 时，才按 Step 0 确认单流程执行。
+   - `coordinator` 必选；`worker` / `worker-<name>`（0–N 个）与 `auditor`（0–1 个）均可随时通过 `attach-role` 热挂载或卸载，**本群热挂载 Worker 无需用户二次确认**；
+   - 当前无活跃 Worker 时自动 `patrol=0m`（纯事件驱动），Coordinator 可直接查代码、回答问题、改简单文件；**仅新建独立飞书任务群（`summon`）**需先发 Step 0 确认单待用户批准。
 3. **语音与交互体验不变量**：
    - 人类在飞书群发文字或语音时，Hub `<300ms` 贴 `OnIt` 表情确认，本轮回复完成（或转写失败回卡）后自动撤销该表情；
    - 语音消息仅由 Coordinator 下载转写与缓存，绝不触发 `/stop`/`/close` 等不可逆控制命令；
