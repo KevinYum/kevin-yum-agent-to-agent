@@ -41,8 +41,10 @@ patterns = [
     ("private_key", re.compile(r"BEGIN (?:OPENSSH|RSA|EC) PRIVATE KEY")),
     ("ark_key", re.compile(r"\bark-[0-9a-f]{20,}\b")),
     ("openai_sk", re.compile(r"\bsk-[A-Za-z0-9]{20,}\b")),
+    ("feishu_webhook", re.compile(r"https?://[^\s\"'<>]+/open-apis/bot/v2/hook/[A-Za-z0-9_-]+")),
+    ("feishu_app_secret", re.compile(r"""A2A_FEISHU_APP_SECRET[\"']?\s*[:=]\s*[\"']?(?![$\s\"'])([A-Za-z0-9_-]{8,})""")),
 ]
-files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+files = subprocess.check_output(["git", "ls-files", "--cached", "--others", "--exclude-standard"], text=True).splitlines()
 for f in files:
     if f == "scripts/ci.sh":
         continue
@@ -52,9 +54,9 @@ for f in files:
         continue
     for label, rx in patterns:
         if rx.search(text):
-            print(f"FAIL: potential secret ({label}) found in tracked file: {f}", file=sys.stderr)
+            print(f"FAIL: potential secret ({label}) found in source file: {f}", file=sys.stderr)
             sys.exit(1)
-print(f"hygiene OK ({len(files)} tracked files scanned)")
+print(f"hygiene OK ({len(files)} source files scanned)")
 PY
 fi
 
@@ -65,4 +67,39 @@ echo "[CI 5/5] CLI thin-shim smoke check"
 python3 "$REPO_ROOT/skills/agent-to-agent/scripts/a2a.py" --help >/dev/null
 python3 "$REPO_ROOT/skills/agent-to-agent/scripts/a2a_hub.py" --help >/dev/null
 
-echo "[CI PASS] All 5 local CI gates passed."
+GO_BIN="${GO_BIN:-$(command -v go || true)}"
+if [ -z "$GO_BIN" ]; then
+  for candidate in "$HOME/sdk/go1.25.0/bin/go" /opt/homebrew/bin/go /usr/local/go/bin/go; do
+    if [ -x "$candidate" ]; then
+      GO_BIN="$candidate"
+      break
+    fi
+  done
+fi
+if [ -z "$GO_BIN" ]; then
+  echo "FAIL: Go is required for the v2 CI gates" >&2
+  exit 1
+fi
+export GOTOOLCHAIN="${GOTOOLCHAIN:-go1.25.0}"
+GOFMT="$("$GO_BIN" env GOROOT)/bin/gofmt"
+
+echo "[Go 1/4] Formatting check"
+UNFORMATTED="$("$GOFMT" -l cmd internal)"
+if [ -n "$UNFORMATTED" ]; then
+  echo "FAIL: gofmt required: $UNFORMATTED" >&2
+  exit 1
+fi
+
+echo "[Go 2/4] Static analysis"
+"$GO_BIN" vet ./...
+
+echo "[Go 3/4] Race-enabled offline tests"
+"$GO_BIN" test -race ./...
+
+echo "[Go 4/4] CGO-free cross-platform builds"
+BUILD_DIR="$(mktemp -d)"
+trap 'rm -rf "$BUILD_DIR"' EXIT
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 "$GO_BIN" build -o "$BUILD_DIR/linux/" ./cmd/...
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 "$GO_BIN" build -o "$BUILD_DIR/darwin/" ./cmd/...
+
+echo "[CI PASS] All 5 Python and 4 Go gates passed."

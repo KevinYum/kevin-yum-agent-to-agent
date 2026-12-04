@@ -33,6 +33,22 @@ Feishu Groups (1..N rooms, text & voice)
 
 ---
 
+## 运行期进程清单（A2A v2 Go 控制面 · 详见 [docs/architecture-v2.md](docs/architecture-v2.md)）
+
+A2A v2 将控制面（`BOE-CN` 唯一）与执行节点（`BOE-CN` + `Mac`）彻底解耦，**零每群轮询进程、默认零定时 LLM 巡检**，整套体系在两台机器上的全部进程如下：
+
+| 主机 | 进程 / 任务 | 托管方式 | 数量 | 职责 | 异常恢复 |
+| --- | --- | --- | --- | --- | --- |
+| **`BOE-CN`** | `a2a hub` | `tmux a2a_hub` | **全局唯一 1 个** | 唯一飞书 Bot WS（`oapi-sdk-go/v3`）、SQLite WAL 账本、单一 Reconciler、Node Broker、Admin Unix Socket | `a2a-guardian` 自动拉起；重启**零中断**在途 Turn |
+| **`BOE-CN`** | `a2a node` (`boe-cn`) | `tmux a2a_node_boe` | **1 个** | 执行派给 `boe-cn` 的 CLI 子进程、本地 `runs.jsonl` 与结果 outbox 缓存、孤儿清理 | 独立于 Hub，重连自动对账接续 |
+| **`BOE-CN`** | `a2a-guardian` | `tmux a2a_guardian` | **全局唯一 1 个** | 纯标准库零耦合看门狗：liveness 探活、承接安全重启、10m `last_good` 晋升与回滚、Webhook 红卡告警 | `cron` 每分钟 + `@reboot` `flock` 保活 |
+| **`BOE-CN`** | `cron` 保活项 | 用户 crontab | 1 条 | 保活 `a2a-guardian` 与 `a2a_node_boe`（`BOE-CN` `systemd --user` `Linger=no`） | OS 级兜底 |
+| **`BOE-CN`** | `agy` / `codex` | 按轮临时子进程 | 0..N | 执行单个 Turn（独立 `pgid`），结束即退出 | 由 `a2a node` 追踪与清理 |
+| **`Mac`** | `a2a node` (`mac`) | `launchd` / `tmux` | **0 或 1 个** | **仅需调度 Mac 角色时启动**：直连 `BOE-CN` WSS（证书指纹固定 + Bearer Token，`Proxy: nil` 绕过公网代理）、10s 心跳、执行本机 CLI | 合盖/断 VPN 自动离线，恢复后重连对账 |
+| **`Mac`** | `claude-proxy` / `agy` / `codex` | 按轮临时子进程 | 0..N | 执行单个 Mac Turn（独立 `pgid`），结束即退出 | 由 `a2a node` 追踪与清理 |
+
+---
+
 ## 安装与双机部署
 
 ### 1. Mac 与 `BOE-CN` 软链全局 Skill `agent-to-agent`
@@ -44,11 +60,22 @@ ln -sfn "../../.agents/skills/agent-to-agent" ~/.codex/skills/agent-to-agent
 ln -sfn "../../.agents/skills/agent-to-agent" ~/.claude/skills/agent-to-agent
 ```
 
-### 2. 前置权限（飞书开放平台 Bot 应用）
+### 2. 飞书 Bot 应用与权限（仅记录非敏感 App ID，严禁入库 App Secret）
+
+| 环境 | Bot 名称 | App ID | 控制台直达（基础信息 / 权限 / 事件 / 版本） |
+| --- | --- | --- | --- |
+| **生产** | `生产埃尔文`（原 `俞文康的飞书 CLI`） | `cli_a97c5685d978dbd6` | [baseinfo](https://open.larkoffice.com/app/cli_a97c5685d978dbd6/baseinfo) · [auth](https://open.larkoffice.com/app/cli_a97c5685d978dbd6/auth) · [event](https://open.larkoffice.com/app/cli_a97c5685d978dbd6/event) · [version](https://open.larkoffice.com/app/cli_a97c5685d978dbd6/version) |
+| **测试** | `阿尔敏`（A2A v2 联调隔离专用，`lark-cli --profile armin-test`） | `cli_ab9863c054b85cc9` | [baseinfo](https://open.larkoffice.com/app/cli_ab9863c054b85cc9/baseinfo) · [auth](https://open.larkoffice.com/app/cli_ab9863c054b85cc9/auth) · [event](https://open.larkoffice.com/app/cli_ab9863c054b85cc9/event) · [version](https://open.larkoffice.com/app/cli_ab9863c054b85cc9/version) |
+
+> **安全边界**：`App Secret` 与看门狗 Webhook URL 仅存本机 `0600` 配置文件，严禁写入代码或提交 Git；测试与生产严禁共用同一 `App ID`（飞书同 App 多 WS 会负载均衡抢消息）。
+
+必需权限（飞书开放平台 Bot 应用）：
+- `im:message`、`im:message:send_as_bot`（发消息与卡片）
 - `im:message.group_msg`（接收群内全部消息，含不 `@Bot` 的文字与语音条）
 - `im:resource`（下载语音附件）
 - `speech_to_text:speech`（调用飞书语音识别）
 - `im:message:update`、`im:message.pins:write_only`（状态卡原位刷新与置顶）
+- `im:message.reactions:write_only`（贴/撤 `OnIt` 表情确认）
 - `im:chat:update`（一次性任务完成/恢复时同步群名）
 - 事件订阅：长连接模式 + `im.message.receive_v1`
 

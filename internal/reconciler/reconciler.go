@@ -1,0 +1,784 @@
+package reconciler
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/broker"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
+	"github.com/google/uuid"
+)
+
+type request struct {
+	kind     string
+	inbox    model.InboxEvent
+	turn     model.Turn
+	node     string
+	envelope model.Envelope
+	job      job
+	failure  error
+	reply    chan error
+}
+
+type job struct {
+	kind  model.MessageType
+	start model.Start
+}
+
+type Reconciler struct {
+	Store        *store.Store
+	Broker       *broker.Broker
+	OwnerOpenID  string
+	Budget       int
+	RestartReady chan struct{}
+	requests     chan request
+	wake         chan struct{}
+	stopped      chan struct{}
+}
+
+func New(database *store.Store, transport *broker.Broker, owner string) *Reconciler {
+	reconciler := &Reconciler{Store: database, Broker: transport, OwnerOpenID: owner, Budget: 20,
+		RestartReady: make(chan struct{}, 1), requests: make(chan request, 128), wake: make(chan struct{}, 1), stopped: make(chan struct{})}
+	transport.Handle = reconciler.Handle
+	transport.Changed = reconciler.Wake
+	return reconciler
+}
+
+func (reconciler *Reconciler) Wake() {
+	select {
+	case reconciler.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (reconciler *Reconciler) call(ctx context.Context, input request) error {
+	input.reply = make(chan error, 1)
+	select {
+	case reconciler.requests <- input:
+	case <-reconciler.stopped:
+		return context.Canceled
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case err := <-input.reply:
+		return err
+	case <-reconciler.stopped:
+		return context.Canceled
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (reconciler *Reconciler) Ingest(ctx context.Context, event model.InboxEvent) error {
+	return reconciler.call(ctx, request{kind: "inbox", inbox: event})
+}
+
+func (reconciler *Reconciler) Dispatch(ctx context.Context, turn model.Turn) error {
+	return reconciler.call(ctx, request{kind: "dispatch", turn: turn})
+}
+
+func (reconciler *Reconciler) Tick(ctx context.Context) error {
+	return reconciler.call(ctx, request{kind: "tick"})
+}
+
+func (reconciler *Reconciler) PendingRestart(ctx context.Context, turnID string) error {
+	return reconciler.call(ctx, request{kind: "restart", turn: model.Turn{TurnID: turnID}})
+}
+
+func (reconciler *Reconciler) Handle(ctx context.Context, node string, envelope model.Envelope) error {
+	return reconciler.call(ctx, request{kind: "node", node: node, envelope: envelope})
+}
+
+func (reconciler *Reconciler) Run(ctx context.Context) error {
+	defer close(reconciler.stopped)
+	if err := reconciler.Store.Write(ctx, func(transaction *store.Tx) error {
+		pending, err := transaction.Meta("pending_restart")
+		if err != nil {
+			return err
+		}
+		if pending == "ready" {
+			if err := transaction.SetMeta("pending_restart", ""); err != nil {
+				return err
+			}
+		}
+		return addEvent(transaction, "", "", "HubRestarted", nil)
+	}); err != nil {
+		return err
+	}
+	work := make(chan job)
+	workerContext, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	defer func() { cancel(); workers.Wait() }()
+	for range 4 {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for {
+				select {
+				case <-workerContext.Done():
+					return
+				case task := <-work:
+					var err error
+					if task.kind == model.StartTurn {
+						err = reconciler.Broker.Start(workerContext, task.start)
+					} else {
+						err = reconciler.Broker.Cancel(workerContext, task.start.Agent.Node, task.start.TurnID, task.start.SessionEpoch)
+					}
+					if err != nil {
+						select {
+						case reconciler.requests <- request{kind: "io_error", job: task, failure: err}:
+						case <-workerContext.Done():
+							return
+						}
+					}
+				}
+			}
+		}()
+	}
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+	var backlog []job
+	previous := make(map[string]model.Readiness)
+	reconciler.Wake()
+	for {
+		var output chan job
+		var next job
+		if len(backlog) != 0 {
+			output, next = work, backlog[0]
+		}
+		var input request
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case output <- next:
+			backlog = backlog[1:]
+			continue
+		case input = <-reconciler.requests:
+		case <-reconciler.wake:
+		case <-ticker.C:
+		}
+		states := reconciler.Broker.States()
+		var decisions []job
+		restartReady := false
+		err := reconciler.Store.Write(ctx, func(transaction *store.Tx) error {
+			for name, status := range states {
+				old, exists := previous[name]
+				if (exists && old != status.State) || (!exists && status.State == model.Ready) {
+					if err := addEvent(transaction, "", "", "Node"+string(status.State), name); err != nil {
+						return err
+					}
+				}
+			}
+			if err := reconciler.apply(transaction, input, &decisions); err != nil {
+				return err
+			}
+			if err := reconciler.reconcile(transaction, states, &decisions); err != nil {
+				return err
+			}
+			pending, err := transaction.Meta("pending_restart")
+			if err != nil {
+				return err
+			}
+			if strings.HasPrefix(pending, "waiting:") {
+				turn, err := transaction.Turn(strings.TrimPrefix(pending, "waiting:"))
+				if err != nil {
+					return err
+				}
+				if turn.Phase.Terminal() {
+					if err = transaction.SetMeta("pending_restart", "ready"); err != nil {
+						return err
+					}
+					restartReady = true
+				}
+			} else {
+				restartReady = pending == "ready"
+			}
+			return transaction.CleanupEvents(time.Now())
+		})
+		if err == nil {
+			backlog = append(backlog, decisions...)
+			for name, status := range states {
+				previous[name] = status.State
+			}
+			if restartReady {
+				select {
+				case reconciler.RestartReady <- struct{}{}:
+				default:
+				}
+			}
+		}
+		if input.reply != nil {
+			input.reply <- err
+		} else if err != nil {
+			return err
+		}
+	}
+}
+
+func addEvent(transaction *store.Tx, roomID, turnID, kind string, payload any) error {
+	data, _ := json.Marshal(payload)
+	return transaction.AddEvent(model.Event{ID: uuid.NewString(), RoomID: roomID, TurnID: turnID,
+		Kind: kind, Payload: data, CreatedAt: time.Now().Unix()})
+}
+
+func notice(transaction *store.Tx, roomID, turnID, kind, key string, payload any) error {
+	data, _ := json.Marshal(payload)
+	return transaction.PutOutbox(model.OutboxItem{OutboxID: uuid.NewString(), RoomID: roomID, TurnID: turnID,
+		Kind: kind, FeishuUUID: uuid.NewSHA1(uuid.NameSpaceOID, []byte(turnID+":"+key)).String(), Payload: data, State: "pending"})
+}
+
+func (reconciler *Reconciler) apply(transaction *store.Tx, input request, jobs *[]job) error {
+	switch input.kind {
+	case "inbox":
+		event := input.inbox
+		if event.CreatedAt == 0 {
+			event.CreatedAt = time.Now().UnixMilli()
+		}
+		if event.TargetRole == "" {
+			event.TargetRole = "coordinator"
+		}
+		if event.SenderOpenID != reconciler.OwnerOpenID || reconciler.OwnerOpenID == "" {
+			event.State = "superseded"
+		} else {
+			event.State = "pending"
+		}
+		inserted, err := transaction.InsertInbox(event)
+		if err != nil || !inserted || event.State != "pending" {
+			return err
+		}
+	case "dispatch":
+		turn := input.turn
+		if turn.Trigger != "dispatch" || turn.CauseID == "" || turn.TurnID == "" {
+			return errors.New("dispatch requires turn_id, cause_id and trigger=dispatch")
+		}
+		if _, err := transaction.Turn(turn.TurnID); err == nil {
+			return nil
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		agent, err := transaction.Agent(turn.RoomID, turn.RoleID)
+		if err != nil {
+			return err
+		}
+		turn.Phase, turn.SessionEpoch, turn.CreatedAt = model.Queued, agent.SessionEpoch, time.Now().UnixMilli()
+		turn.Preemptible = false
+		if agent.RoleType == "worker" {
+			if _, err := transaction.Exec("UPDATE rooms SET status='active' WHERE room_id=? AND status='paused'", turn.RoomID); err != nil {
+				return err
+			}
+		}
+		return reconciler.automatic(transaction, turn)
+	case "restart":
+		if input.turn.TurnID == "" {
+			return transaction.SetMeta("pending_restart", "ready")
+		}
+		if _, err := transaction.Turn(input.turn.TurnID); err != nil {
+			return err
+		}
+		return transaction.SetMeta("pending_restart", "waiting:"+input.turn.TurnID)
+	case "io_error":
+		turn, err := transaction.Turn(input.job.start.TurnID)
+		if err != nil {
+			return err
+		}
+		if turn.Phase != model.Running || turn.Result != nil {
+			return nil
+		}
+		if input.job.kind == model.StartTurn && turn.Reason == "dispatching" {
+			if errors.Is(input.failure, broker.ErrNotReady) {
+				turn.Phase, turn.Reason = model.Queued, "waiting_node"
+			} else {
+				turn.Reason = "Unknown"
+			}
+			if err := transaction.PutTurn(turn); err != nil {
+				return err
+			}
+			if turn.Phase == model.Queued {
+				return addEvent(transaction, turn.RoomID, turn.TurnID, "DeliveryDeferred", input.failure.Error())
+			}
+		}
+		return addEvent(transaction, turn.RoomID, turn.TurnID, "DeliveryUnknown", input.failure.Error())
+	case "node":
+		switch input.envelope.Type {
+		case model.Hello:
+			var inventory model.NodeHello
+			if err := json.Unmarshal(input.envelope.Payload, &inventory); err != nil {
+				return err
+			}
+			for _, result := range inventory.Results {
+				if err := reconciler.result(transaction, input.node, result); err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						if err := addEvent(transaction, "", result.TurnID, "UnknownNodeTurn", input.node); err != nil {
+							return err
+						}
+						continue
+					}
+					return err
+				}
+			}
+			for _, running := range inventory.RunningTurns {
+				turn, err := assigned(transaction, input.node, running.TurnID, running.SessionEpoch)
+				if err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						if err := addEvent(transaction, "", running.TurnID, "UnknownNodeTurn", input.node); err != nil {
+							return err
+						}
+						continue
+					}
+					return err
+				}
+				if turn.Phase == model.Running && turn.Request != nil {
+					if turn.Reason != "cancel_pending" {
+						turn.Reason = ""
+						if err := transaction.PutTurn(turn); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			turns, err := transaction.Turns("WHERE phase='Running'")
+			if err != nil {
+				return err
+			}
+			for _, turn := range turns {
+				if turn.Request == nil || turn.Request.Agent.Node != input.node ||
+					slices.ContainsFunc(inventory.RunningTurns, func(running model.RunningTurn) bool { return running.TurnID == turn.TurnID }) ||
+					slices.ContainsFunc(inventory.Results, func(result model.Result) bool { return result.TurnID == turn.TurnID }) {
+					continue
+				}
+				if turn.Reason != "cancel_pending" {
+					turn.Reason = "dispatching"
+				}
+				if err := transaction.PutTurn(turn); err != nil {
+					return err
+				}
+				*jobs = append(*jobs, job{kind: model.StartTurn, start: *turn.Request})
+			}
+		case model.Accepted:
+			turn, err := assigned(transaction, input.node, input.envelope.TurnID, input.envelope.SessionEpoch)
+			if err != nil {
+				return err
+			}
+			if turn.Phase == model.Running && turn.Reason != "cancel_pending" {
+				turn.Reason = ""
+				return transaction.PutTurn(turn)
+			}
+		case model.TurnResult:
+			var result model.Result
+			if err := json.Unmarshal(input.envelope.Payload, &result); err != nil {
+				return err
+			}
+			if result.TurnID != input.envelope.TurnID || result.SessionEpoch != input.envelope.SessionEpoch {
+				return errors.New("result envelope mismatch")
+			}
+			return reconciler.result(transaction, input.node, result)
+		default:
+			return errors.New("unsupported node event")
+		}
+	}
+	return nil
+}
+
+func assigned(transaction *store.Tx, node, turnID string, epoch int64) (model.Turn, error) {
+	turn, err := transaction.Turn(turnID)
+	if err != nil {
+		return turn, err
+	}
+	if turn.Request == nil || turn.Request.Agent.Node != node || turn.SessionEpoch != epoch {
+		return turn, errors.New("node result does not match assignment")
+	}
+	return turn, nil
+}
+
+func cancelTurn(transaction *store.Tx, turn model.Turn, jobs *[]job) error {
+	if turn.Phase == model.Running && turn.Request != nil && turn.Reason != "cancel_pending" {
+		turn.Reason = "cancel_pending"
+		if err := transaction.PutTurn(turn); err != nil {
+			return err
+		}
+		*jobs = append(*jobs, job{kind: model.CancelTurn, start: *turn.Request})
+	}
+	return nil
+}
+
+func (reconciler *Reconciler) control(transaction *store.Tx, event model.InboxEvent, jobs *[]job) error {
+	room, err := transaction.Room(event.RoomID)
+	if err != nil {
+		return err
+	}
+	command := strings.TrimSpace(event.Body)
+	if room.Persistent && (command == "/stop" || command == "/close") {
+		if err := notice(transaction, room.RoomID, event.MessageID, "status_card", "protected", "Persistent room cannot be closed"); err != nil {
+			return err
+		}
+		return transaction.InputState([]string{event.MessageID}, "committed", "")
+	}
+	if command == "/resume" {
+		if room.Status != "closed" {
+			room.Status = "active"
+		}
+		if err := transaction.SetMeta("room_state:"+room.RoomID, "RESUME"); err != nil {
+			return err
+		}
+	} else {
+		if command == "/new" {
+			if _, err = transaction.Exec("UPDATE agents SET session_epoch=session_epoch+1,session_id='',step_index=-1 WHERE room_id=?", room.RoomID); err != nil {
+				return err
+			}
+		} else if command == "/pause" {
+			room.Status = "paused"
+		} else {
+			room.Status = "closed"
+		}
+		turns, err := transaction.Turns("WHERE room_id=? AND phase IN ('Queued','Running')", room.RoomID)
+		if err != nil {
+			return err
+		}
+		for _, turn := range turns {
+			if turn.Phase == model.Queued {
+				turn.Phase, turn.Reason = model.Interrupted, command
+				if err := transaction.PutTurn(turn); err != nil {
+					return err
+				}
+			} else if err := cancelTurn(transaction, turn, jobs); err != nil {
+				return err
+			}
+		}
+		if _, err := transaction.Exec("UPDATE inbox_events SET state='superseded' WHERE room_id=? AND state='pending' AND message_id!=?", room.RoomID, event.MessageID); err != nil {
+			return err
+		}
+		if _, err := transaction.Exec("DELETE FROM timers WHERE room_id=?", room.RoomID); err != nil {
+			return err
+		}
+	}
+	if err := transaction.PutRoom(room); err != nil {
+		return err
+	}
+	return transaction.InputState([]string{event.MessageID}, "committed", "")
+}
+
+func (reconciler *Reconciler) automatic(transaction *store.Tx, turn model.Turn) error {
+	count, err := transaction.AutomaticCount(turn.CauseID)
+	if err != nil {
+		return err
+	}
+	if count >= reconciler.Budget {
+		if _, err := transaction.Exec("UPDATE rooms SET status='paused' WHERE room_id=?", turn.RoomID); err != nil {
+			return err
+		}
+		if _, err := transaction.Exec("DELETE FROM timers WHERE room_id=?", turn.RoomID); err != nil {
+			return err
+		}
+		if err := addEvent(transaction, turn.RoomID, turn.ParentTurnID, "BudgetExceeded", turn.CauseID); err != nil {
+			return err
+		}
+		return notice(transaction, turn.RoomID, turn.CauseID, "alert", "budget", map[string]string{
+			"tag": "BudgetExceeded", "to_role": "user", "owner_open_id": reconciler.OwnerOpenID})
+	}
+	return transaction.PutTurn(turn)
+}
+
+func (reconciler *Reconciler) result(transaction *store.Tx, node string, result model.Result) error {
+	turn, err := assigned(transaction, node, result.TurnID, result.SessionEpoch)
+	if err != nil {
+		return err
+	}
+	if turn.Result != nil {
+		return nil
+	}
+	agent, err := transaction.Agent(turn.RoomID, turn.RoleID)
+	if err != nil {
+		return err
+	}
+	if result.SessionEpoch != agent.SessionEpoch {
+		_, err := transaction.Settle(model.Result{TurnID: turn.TurnID, SessionEpoch: turn.SessionEpoch,
+			Phase: model.Interrupted, Reason: "stale_epoch", InputEvidence: "Unknown"})
+		return err
+	}
+	if !result.Phase.Terminal() || (result.InputEvidence != "Exact" && result.InputEvidence != "Unknown") {
+		return errors.New("invalid terminal result")
+	}
+	for _, id := range result.CommittedInputIDs {
+		if result.InputEvidence != "Exact" || !slices.Contains(turn.InputIDs, id) {
+			return errors.New("invalid committed input cursor")
+		}
+	}
+	unknown := result.Phase == model.Interrupted && result.InputEvidence == "Unknown"
+	result.Health.Error = result.Phase == model.Failed
+	result.Health.Interrupted = result.Phase == model.Interrupted
+	changed, err := transaction.Settle(result)
+	if err != nil || !changed {
+		return err
+	}
+	if unknown {
+		if _, err := transaction.Exec("UPDATE turns SET reason='Unknown' WHERE turn_id=?", turn.TurnID); err != nil {
+			return err
+		}
+	}
+	if result.ClearSession {
+		if err := addEvent(transaction, turn.RoomID, turn.TurnID, "SessionFlagged", agent.SessionID); err != nil {
+			return err
+		}
+		agent.SessionID, agent.StepIndex = "", -1
+	} else {
+		if result.SessionID != "" {
+			if result.SessionID != agent.SessionID {
+				agent.StepIndex = -1
+			}
+			agent.SessionID = result.SessionID
+		}
+		agent.StepIndex = max(agent.StepIndex, result.StepIndex)
+	}
+	if err := transaction.PutAgent(agent); err != nil {
+		return err
+	}
+	if err := transaction.InputState(result.CommittedInputIDs, "committed", turn.TurnID); err != nil {
+		return err
+	}
+	if result.Phase != model.Interrupted {
+		if err := transaction.InputState(turn.InputIDs, "superseded", turn.TurnID); err != nil {
+			return err
+		}
+	}
+	if err := transaction.AddHealth(turn.Request.Agent, result.Health, time.Now()); err != nil {
+		return err
+	}
+	if err := addEvent(transaction, turn.RoomID, turn.TurnID, "Turn"+string(result.Phase), result.Reason); err != nil {
+		return err
+	}
+	if result.Phase == model.Failed || unknown {
+		if err := notice(transaction, turn.RoomID, turn.TurnID, "alert", "error", map[string]string{
+			"tag": "ROLE_ERROR", "to_role": "user", "color": "red", "reason": result.Reason, "input_evidence": result.InputEvidence}); err != nil {
+			return err
+		}
+	}
+	if err := notice(transaction, turn.RoomID, turn.TurnID, "reaction", "clear", map[string]any{
+		"action": "remove", "input_ids": turn.InputIDs}); err != nil {
+		return err
+	}
+	if agent.RoleType == "coordinator" {
+		if result.Phase == model.Succeeded {
+			if err := applyReplyState(transaction, turn.RoomID, result.Reply); err != nil {
+				return err
+			}
+			return notice(transaction, turn.RoomID, turn.TurnID, "reply", "reply", result.Reply)
+		}
+		return nil
+	}
+	room, err := transaction.Room(turn.RoomID)
+	if err != nil || room.Status != "active" {
+		return err
+	}
+	coordinator, err := transaction.Agent(turn.RoomID, "coordinator")
+	if err != nil {
+		return err
+	}
+	if !coordinator.Enabled {
+		return nil
+	}
+	callback := model.Turn{TurnID: uuid.NewString(), RoomID: turn.RoomID, RoleID: coordinator.RoleID,
+		Phase: model.Queued, CauseID: turn.CauseID, ParentTurnID: turn.TurnID, SessionEpoch: coordinator.SessionEpoch,
+		Trigger: "dispatch_result", Prompt: fmt.Sprintf("%s: %s\n%s", turn.RoleID, result.Phase, result.Reply),
+		CreatedAt: time.Now().UnixMilli()}
+	return reconciler.automatic(transaction, callback)
+}
+
+func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string]model.NodeStatus, jobs *[]job) error {
+	if err := reconciler.controls(transaction, jobs); err != nil {
+		return err
+	}
+	pendingRestart, err := transaction.Meta("pending_restart")
+	if err != nil {
+		return err
+	}
+	if pendingRestart != "" {
+		return nil
+	}
+	cancelling, err := transaction.Turns("WHERE phase='Running' AND reason='cancel_pending'")
+	if err != nil {
+		return err
+	}
+	for _, turn := range cancelling {
+		if turn.Request != nil && states[turn.Request.Agent.Node].State == model.Ready {
+			*jobs = append(*jobs, job{kind: model.CancelTurn, start: *turn.Request})
+		}
+	}
+	timers, err := transaction.DueTimers(time.Now().Unix())
+	if err != nil {
+		return err
+	}
+	for _, timer := range timers {
+		agent, err := transaction.Agent(timer.RoomID, timer.RoleID)
+		if err != nil {
+			return err
+		}
+		turn := model.Turn{TurnID: uuid.NewString(), RoomID: timer.RoomID, RoleID: timer.RoleID, Phase: model.Queued,
+			CauseID: timer.CauseID, SessionEpoch: agent.SessionEpoch, Trigger: "timer", Prompt: timer.Body, CreatedAt: time.Now().UnixMilli()}
+		if err := reconciler.automatic(transaction, turn); err != nil {
+			return err
+		}
+		timer.Remaining--
+		timer.DueAt = time.Now().Unix() + max(timer.Interval, 1)
+		room, err := transaction.Room(timer.RoomID)
+		if err != nil {
+			return err
+		}
+		if room.Status == "active" {
+			if err := transaction.PutTimer(timer); err != nil {
+				return err
+			}
+		}
+	}
+	if err := reconciler.mergeInputs(transaction, jobs); err != nil {
+		return err
+	}
+	turns, err := transaction.Turns("WHERE phase='Queued'")
+	if err != nil {
+		return err
+	}
+	for _, turn := range turns {
+		agent, err := transaction.Agent(turn.RoomID, turn.RoleID)
+		if err != nil {
+			return err
+		}
+		turn.Preemptible = turn.Trigger == "human" && agent.Runner == "agy"
+		room, err := transaction.Room(turn.RoomID)
+		if err != nil {
+			return err
+		}
+		if room.Status == "closed" || turn.SessionEpoch != agent.SessionEpoch {
+			turn.Phase, turn.Reason = model.Interrupted, "superseded"
+		} else if !agent.Enabled || (room.Status == "paused" && turn.Trigger != "human") {
+			turn.Reason = "paused"
+		} else {
+			busy, err := transaction.Turns(`WHERE room_id=? AND role_id=? AND
+(phase='Running' OR (session_epoch=? AND phase='Interrupted' AND reason='Unknown'))`, turn.RoomID, turn.RoleID, turn.SessionEpoch)
+			if err != nil {
+				return err
+			}
+			agent.Workdir = filepath.Clean(agent.Workdir)
+			workdirBusy, err := transaction.WorkdirBusy(agent)
+			if err != nil {
+				return err
+			}
+			switch {
+			case len(busy) > 0:
+				turn.Reason = "waiting_turn"
+			case workdirBusy:
+				turn.Reason = "waiting_workdir"
+			case states[agent.Node].State != model.Ready:
+				turn.Reason = "waiting_node"
+				if err := notice(transaction, turn.RoomID, turn.TurnID, "status_card", "waiting_node", agent.Node+" is NotReady"); err != nil {
+					return err
+				}
+			default:
+				turn.Phase, turn.Reason = model.Running, "dispatching"
+				turn.Request = &model.Start{TurnID: turn.TurnID, SessionEpoch: turn.SessionEpoch,
+					Agent: agent, Prompt: turn.Prompt, InputIDs: turn.InputIDs}
+				*jobs = append(*jobs, job{kind: model.StartTurn, start: *turn.Request})
+				if err := addEvent(transaction, turn.RoomID, turn.TurnID, "TurnStarted", agent.Node); err != nil {
+					return err
+				}
+			}
+		}
+		if err := transaction.PutTurn(turn); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (reconciler *Reconciler) mergeInputs(transaction *store.Tx, jobs *[]job) error {
+	pending, err := transaction.PendingInbox()
+	if err != nil {
+		return err
+	}
+	turns, err := transaction.Turns("WHERE phase IN ('Queued','Running') OR (phase='Interrupted' AND reason='Unknown')")
+	if err != nil {
+		return err
+	}
+	occupied := make(map[string]bool)
+	groups := make(map[string][]model.InboxEvent)
+	var order []string
+	for _, turn := range turns {
+		for _, id := range turn.InputIDs {
+			occupied[id] = true
+		}
+	}
+	for _, event := range pending {
+		if occupied[event.MessageID] {
+			continue
+		}
+		key := event.RoomID + "\x00" + event.TargetRole
+		if _, exists := groups[key]; !exists {
+			order = append(order, key)
+		}
+		groups[key] = append(groups[key], event)
+	}
+	for _, key := range order {
+		inputs := groups[key]
+		first := inputs[0]
+		agent, err := transaction.Agent(first.RoomID, first.TargetRole)
+		if err != nil {
+			return err
+		}
+		var queued *model.Turn
+		for _, turn := range turns {
+			if turn.RoomID != first.RoomID || turn.RoleID != first.TargetRole || turn.SessionEpoch != agent.SessionEpoch {
+				continue
+			}
+			if turn.Phase == model.Running && turn.Preemptible && agent.Runner == "agy" {
+				if err := cancelTurn(transaction, turn, jobs); err != nil {
+					return err
+				}
+			}
+			if turn.Phase == model.Queued && turn.Trigger == "human" {
+				copy := turn
+				queued = &copy
+			}
+		}
+		if queued == nil {
+			queued = &model.Turn{TurnID: uuid.NewString(), RoomID: first.RoomID, RoleID: first.TargetRole,
+				Phase: model.Queued, CauseID: first.MessageID, SessionEpoch: agent.SessionEpoch,
+				Trigger: "human", Preemptible: agent.Runner == "agy", CreatedAt: time.Now().UnixMilli()}
+		}
+		for _, event := range inputs {
+			queued.InputIDs = append(queued.InputIDs, event.MessageID)
+		}
+		selected := queued.InputIDs
+		queued.InputIDs, queued.Prompt = nil, ""
+		for _, event := range pending {
+			if !slices.Contains(selected, event.MessageID) {
+				continue
+			}
+			queued.InputIDs = append(queued.InputIDs, event.MessageID)
+			if queued.Prompt != "" {
+				queued.Prompt += "\n\n"
+			}
+			queued.Prompt += event.Body
+		}
+		parents, err := transaction.Turns("WHERE room_id=? AND role_id=? AND session_epoch=? AND phase='Interrupted'", first.RoomID, first.TargetRole, agent.SessionEpoch)
+		if err != nil {
+			return err
+		}
+		for _, parent := range parents {
+			if len(queued.InputIDs) > 0 && slices.Contains(parent.InputIDs, queued.InputIDs[0]) {
+				queued.ParentTurnID, queued.CauseID = parent.TurnID, parent.CauseID
+			}
+		}
+		if err := transaction.PutTurn(*queued); err != nil {
+			return err
+		}
+	}
+	return nil
+}

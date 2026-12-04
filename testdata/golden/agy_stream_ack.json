@@ -1,0 +1,12 @@
+{
+  "source": ["tests/test_a2a.py:test_agy_stream_json_user_input_ack_and_preemption", "src/a2a/bridge.py:run_agy_cli_turn"],
+  "cases": [
+    {"name":"fresh","last":-1,"events":[{"event":"step_update","step_update":{"conversation_id":"sid_live_1","step_index":12,"state":"DONE","step_type":"user_input"}}],"committed":true,"step":12},
+    {"name":"cold_start","last":-1,"events":[],"committed":false,"step":-1},
+    {"name":"stale","last":12,"events":[{"event":"step_update","step_update":{"step_index":12,"state":"DONE","step_type":"user_input"}}],"committed":false,"step":12},
+    {"name":"running_is_not_done","last":7,"events":[{"event":"step_update","step_update":{"step_index":13,"state":"RUNNING","step_type":"user_input"}}],"committed":false,"step":7},
+    {"name":"increment_only","last":7,"events":[{"event":"step_update","step_update":{"step_index":11,"state":"DONE","step_type":"user_input"}},{"event":"step_update","step_update":{"step_index":9,"state":"DONE","step_type":"user_input"}}],"committed":true,"step":11},
+    {"name":"missing_index_v1_fallback","last":12,"events":[{"event":"step_update","step_update":{"state":"DONE","step_type":"user_input"}}],"committed":true,"step":13},
+    {"name":"tool_not_input","last":-1,"events":[{"event":"step_update","step_update":{"step_index":12,"state":"DONE","step_type":"run_command"}}],"committed":false,"step":-1}
+  ]
+}

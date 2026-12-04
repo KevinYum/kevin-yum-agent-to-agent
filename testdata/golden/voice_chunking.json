@@ -1,0 +1,20 @@
+{
+  "source":["src/a2a/voice.py:split_pcm_chunks","src/a2a/voice.py:make_feishu_file_id","tests/test_a2a.py:test_feishu_voice_metadata_chunking_and_cache"],
+  "bytes_per_second":32000,
+  "max_single_seconds":55,
+  "chunk_seconds":50,
+  "cases":[
+    {"bytes":0,"lengths":[]},
+    {"bytes":320000,"lengths":[320000]},
+    {"bytes":1760000,"lengths":[1760000]},
+    {"bytes":1760002,"lengths":[1600000,160002]},
+    {"bytes":3840000,"lengths":[1600000,1600000,640000]},
+    {"bytes":1,"lengths":[1]}
+  ],
+  "file_ids":[
+    {"seed":"a2a_voice","index":0,"expected":"8519685cf259751e"},
+    {"seed":"om_voice","index":1,"expected":"b9a620e7816bc699"},
+    {"seed":"语音","index":2,"expected":"13a2d168cdd31dd8"}
+  ],
+  "file_id_rule":"sha256(UTF-8(seed + ':' + decimal(index))).hexdigest()[:16]"
+}

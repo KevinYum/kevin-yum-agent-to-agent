@@ -1,0 +1,513 @@
+package reconciler
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/broker"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+)
+
+type harness struct {
+	reconciler *Reconciler
+	database   *store.Store
+	transport  *broker.Broker
+	server     *httptest.Server
+	ctx        context.Context
+}
+
+type testPeer struct {
+	connection *websocket.Conn
+	starts     chan model.Start
+	cancels    chan model.Envelope
+	acks       chan model.Envelope
+}
+
+func setup(t *testing.T, budget int) *harness {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "a2a.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = database.Write(ctx, func(transaction *store.Tx) error {
+		if err := transaction.PutRoom(model.Room{RoomID: "room", Slug: "test", ChatID: "chat", Kind: "task", Status: "active"}); err != nil {
+			return err
+		}
+		for _, role := range []string{"coordinator", "worker-one", "worker-two", "worker-review"} {
+			roleType := "worker"
+			if role == "coordinator" {
+				roleType = "coordinator"
+			}
+			if err := transaction.PutAgent(model.Agent{RoomID: "room", RoleID: role, RoleType: roleType, Node: "mac",
+				Runner: "agy", Workdir: "/work/" + role, StepIndex: -1, Enabled: true, Readonly: role == "worker-review"}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport, _ := broker.New([]model.NodeConfig{{Name: "mac", Token: "mac"}, {Name: "boe-cn", Token: "boe"}})
+	reconciler := New(database, transport, "owner")
+	reconciler.Budget = budget
+	server := httptest.NewServer(transport)
+	done := make(chan error, 1)
+	go func() { done <- reconciler.Run(ctx) }()
+	t.Cleanup(func() { transport.Close(); cancel(); <-done; server.Close(); database.Close() })
+	return &harness{reconciler: reconciler, database: database, transport: transport, server: server, ctx: ctx}
+}
+
+func await(t *testing.T, check func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !check() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition timed out")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (test *harness) peer(t *testing.T, inventory model.NodeHello) *testPeer {
+	t.Helper()
+	connection, _, err := websocket.Dial(test.ctx, "ws"+strings.TrimPrefix(test.server.URL, "http")+"?node=mac",
+		&websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer mac"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := &testPeer{connection: connection, starts: make(chan model.Start, 50), cancels: make(chan model.Envelope, 100), acks: make(chan model.Envelope, 100)}
+	t.Cleanup(func() { connection.CloseNow() })
+	if err := wsjson.Write(test.ctx, connection, model.Wrap(model.Hello, "", 0, inventory)); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			var envelope model.Envelope
+			if err := wsjson.Read(test.ctx, connection, &envelope); err != nil {
+				return
+			}
+			switch envelope.Type {
+			case model.StartTurn:
+				var start model.Start
+				if json.Unmarshal(envelope.Payload, &start) != nil {
+					return
+				}
+				peer.starts <- start
+			case model.CancelTurn:
+				peer.cancels <- envelope
+			case model.ResultAck:
+				peer.acks <- envelope
+			}
+		}
+	}()
+	await(t, func() bool { return test.transport.Status("mac").State == model.Ready })
+	return peer
+}
+
+func nextStart(t *testing.T, peer *testPeer) model.Start {
+	t.Helper()
+	select {
+	case start := <-peer.starts:
+		return start
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing StartTurn")
+		return model.Start{}
+	}
+}
+
+func (test *harness) ingest(t *testing.T, id, body string) {
+	t.Helper()
+	if err := test.reconciler.Ingest(test.ctx, model.InboxEvent{MessageID: id, RoomID: "room", SenderOpenID: "owner", Source: "human", Body: body}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (test *harness) finish(t *testing.T, start model.Start, phase model.Phase, evidence string, committed []string) {
+	t.Helper()
+	result := model.Result{TurnID: start.TurnID, SessionEpoch: start.SessionEpoch, Phase: phase, InputEvidence: evidence, CommittedInputIDs: committed,
+		SessionID: "session", StepIndex: 12, Reply: "done"}
+	if err := test.reconciler.Handle(test.ctx, start.Agent.Node, model.Wrap(model.TurnResult, start.TurnID, start.SessionEpoch, result)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (test *harness) turns(t *testing.T) []model.Turn {
+	t.Helper()
+	var turns []model.Turn
+	if err := test.database.Write(test.ctx, func(transaction *store.Tx) error {
+		var err error
+		turns, err = transaction.Turns("")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return turns
+}
+
+func (test *harness) dispatch(t *testing.T, id, role, cause string) {
+	t.Helper()
+	if err := test.reconciler.Dispatch(test.ctx, model.Turn{TurnID: id, RoomID: "room", RoleID: role, Trigger: "dispatch", CauseID: cause, Prompt: "work"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOfflineMergingRestoreAndIdempotentSettlement(t *testing.T) {
+	test := setup(t, 20)
+	test.ingest(t, "one", "first")
+	test.ingest(t, "two", "second")
+	test.ingest(t, "three", "third")
+	test.ingest(t, "one", "duplicate")
+	turns := test.turns(t)
+	if len(turns) != 1 || turns[0].Phase != model.Queued || turns[0].Reason != "waiting_node" || len(turns[0].InputIDs) != 3 {
+		t.Fatal(turns)
+	}
+	peer := test.peer(t, model.NodeHello{})
+	start := nextStart(t, peer)
+	if start.Prompt != "first\n\nsecond\n\nthird" {
+		t.Fatal(start)
+	}
+	test.finish(t, start, model.Succeeded, "Exact", start.InputIDs)
+	test.finish(t, start, model.Succeeded, "Exact", start.InputIDs)
+	var replies, health int
+	if err := test.database.ReadDB.QueryRow("SELECT COUNT(*) FROM outbox WHERE kind='reply'").Scan(&replies); err != nil {
+		t.Fatal(err)
+	}
+	if err := test.database.ReadDB.QueryRow("SELECT SUM(turns) FROM model_health").Scan(&health); err != nil {
+		t.Fatal(err)
+	}
+	if replies != 1 || health != 1 {
+		t.Fatalf("replies=%d health=%d", replies, health)
+	}
+	if len(test.turns(t)) != 1 {
+		t.Fatal("input was replayed")
+	}
+}
+
+func TestPreemptionUsesOnlyTerminalCursor(t *testing.T) {
+	for _, committed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "uncommitted", true: "committed"}[committed], func(t *testing.T) {
+			test := setup(t, 20)
+			peer := test.peer(t, model.NodeHello{})
+			test.ingest(t, "one", "first")
+			first := nextStart(t, peer)
+			test.ingest(t, "two", "second")
+			if turn := test.turns(t)[0]; !turn.Preemptible || turn.Reason != "cancel_pending" {
+				t.Fatal("agy preemption was deferred", turn)
+			}
+			test.ingest(t, "three", "third")
+			select {
+			case <-peer.cancels:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no preemption")
+			}
+			var cursor []string
+			if committed {
+				cursor = first.InputIDs
+			}
+			test.finish(t, first, model.Interrupted, "Exact", cursor)
+			second := nextStart(t, peer)
+			expected := []string{"one", "two", "three"}
+			if committed {
+				expected = []string{"two", "three"}
+			}
+			if !reflect.DeepEqual(second.InputIDs, expected) {
+				t.Fatalf("%v != %v", second.InputIDs, expected)
+			}
+			if second.Agent.SessionID != "session" || second.Agent.StepIndex != 12 {
+				t.Fatal(second)
+			}
+			if !committed {
+				turns := test.turns(t)
+				if turns[len(turns)-1].ParentTurnID != first.TurnID {
+					t.Fatal(turns)
+				}
+			}
+		})
+	}
+}
+
+func TestNewFencesLateResult(t *testing.T) {
+	test := setup(t, 20)
+	peer := test.peer(t, model.NodeHello{})
+	test.ingest(t, "new", "/new")
+	test.ingest(t, "three", "fresh")
+	fresh := nextStart(t, peer)
+	if fresh.SessionEpoch != 1 || fresh.Agent.SessionID != "" || !reflect.DeepEqual(fresh.InputIDs, []string{"three"}) {
+		t.Fatal(fresh)
+	}
+	test.ingest(t, "new-again", "/new")
+	test.ingest(t, "four", "fresh again")
+	test.finish(t, fresh, model.Succeeded, "Exact", fresh.InputIDs)
+	newest := nextStart(t, peer)
+	if newest.SessionEpoch != 2 || newest.Agent.SessionID != "" {
+		t.Fatal("old session polluted new epoch", newest)
+	}
+	turns := test.turns(t)
+	for _, turn := range turns {
+		if turn.TurnID == fresh.TurnID && turn.Reason != "stale_epoch" {
+			t.Fatal(turn)
+		}
+	}
+}
+
+func TestNonAgyHumanMessagesQueueWithoutPreemptionOrLoss(t *testing.T) {
+	for _, runner := range []string{"codex", "claude"} {
+		t.Run(runner, func(t *testing.T) {
+			test := setup(t, 20)
+			if err := test.database.Write(test.ctx, func(transaction *store.Tx) error {
+				_, err := transaction.Exec("UPDATE agents SET runner=? WHERE role_id='coordinator'", runner)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			peer := test.peer(t, model.NodeHello{})
+			test.ingest(t, "one", "first")
+			first := nextStart(t, peer)
+			test.ingest(t, "two", "second")
+			test.ingest(t, "three", "third")
+			turns := test.turns(t)
+			if len(turns) != 2 || turns[0].Phase != model.Running || turns[0].Preemptible ||
+				turns[1].Phase != model.Queued || turns[1].Reason != "waiting_turn" || turns[1].Preemptible {
+				t.Fatal(turns)
+			}
+			select {
+			case cancel := <-peer.cancels:
+				t.Fatal("non-agy was preempted", cancel)
+			default:
+			}
+			test.finish(t, first, model.Succeeded, "Unknown", nil)
+			second := nextStart(t, peer)
+			if !reflect.DeepEqual(second.InputIDs, []string{"two", "three"}) || second.Prompt != "second\n\nthird" {
+				t.Fatal("queued inputs lost or replayed", second)
+			}
+			test.finish(t, second, model.Succeeded, "Unknown", nil)
+			if err := test.reconciler.Tick(test.ctx); err != nil {
+				t.Fatal(err)
+			}
+			for _, turn := range test.turns(t) {
+				if turn.Phase != model.Succeeded {
+					t.Fatal("room remains locked", turn)
+				}
+			}
+		})
+	}
+}
+
+func TestWorkdirMutexReadonlyAndCallbackBudget(t *testing.T) {
+	test := setup(t, 2)
+	if err := test.database.Write(test.ctx, func(transaction *store.Tx) error {
+		for _, role := range []string{"worker-one", "worker-two", "worker-review"} {
+			agent, err := transaction.Agent("room", role)
+			if err != nil {
+				return err
+			}
+			agent.Workdir = "/shared/worktree"
+			if err := transaction.PutAgent(agent); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	peer := test.peer(t, model.NodeHello{})
+	test.dispatch(t, "worker1", "worker-one", "cause1")
+	first := nextStart(t, peer)
+	test.dispatch(t, "worker2", "worker-two", "cause2")
+	test.dispatch(t, "review", "worker-review", "cause3")
+	review := nextStart(t, peer)
+	if review.TurnID != "review" {
+		t.Fatal("writer mutex failed", review)
+	}
+	for _, turn := range test.turns(t) {
+		if turn.TurnID == "worker2" && (turn.Phase != model.Queued || turn.Reason != "waiting_workdir") {
+			t.Fatal(turn)
+		}
+	}
+	test.finish(t, first, model.Succeeded, "Unknown", nil)
+	starts := []model.Start{nextStart(t, peer), nextStart(t, peer)}
+	var callback model.Start
+	for _, start := range starts {
+		if start.Agent.RoleType == "coordinator" {
+			callback = start
+		}
+	}
+	if callback.TurnID == "" {
+		t.Fatal("missing worker callback", starts)
+	}
+	test.finish(t, first, model.Succeeded, "Unknown", nil)
+	var count int
+	if err := test.database.ReadDB.QueryRow("SELECT COUNT(*) FROM turns WHERE parent_turn_id=?", first.TurnID).Scan(&count); err != nil || count != 1 {
+		t.Fatal(count, err)
+	}
+	test.dispatch(t, "over-budget", "worker-one", "cause1")
+	var status string
+	if err := test.database.ReadDB.QueryRow("SELECT status FROM rooms WHERE room_id='room'").Scan(&status); err != nil || status != "paused" {
+		t.Fatal(status, err)
+	}
+	if err := test.database.ReadDB.QueryRow("SELECT COUNT(*) FROM events WHERE kind='BudgetExceeded'").Scan(&count); err != nil || count != 1 {
+		t.Fatal(count, err)
+	}
+}
+
+func TestNonHumanNotPreemptedPersistentVoiceAndOwner(t *testing.T) {
+	test := setup(t, 20)
+	peer := test.peer(t, model.NodeHello{})
+	if err := test.database.Write(test.ctx, func(transaction *store.Tx) error {
+		room, err := transaction.Room("room")
+		if err != nil {
+			return err
+		}
+		room.Persistent = true
+		return transaction.PutRoom(room)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	test.dispatch(t, "auto", "coordinator", "cause")
+	start := nextStart(t, peer)
+	test.ingest(t, "human", "hello")
+	test.ingest(t, "stop", "/stop")
+	if err := test.reconciler.Ingest(test.ctx, model.InboxEvent{MessageID: "foreign", RoomID: "room", SenderOpenID: "stranger", Source: "human", Body: "/close"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := test.reconciler.Ingest(test.ctx, model.InboxEvent{MessageID: "voice", RoomID: "room", SenderOpenID: "owner", Source: "voice", Body: "/close"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case envelope := <-peer.cancels:
+		t.Fatal("ordinary human or protected command preempted automatic turn", envelope)
+	default:
+	}
+	test.finish(t, start, model.Succeeded, "Unknown", nil)
+	human := nextStart(t, peer)
+	if human.Prompt != "hello\n\n/close" {
+		t.Fatal(human)
+	}
+	var status string
+	if err := test.database.ReadDB.QueryRow("SELECT status FROM rooms").Scan(&status); err != nil || status != "active" {
+		t.Fatal(status, err)
+	}
+	test.ingest(t, "pause", "/pause")
+	select {
+	case <-peer.cancels:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pause must cancel")
+	}
+	test.finish(t, human, model.Interrupted, "Exact", human.InputIDs)
+	test.ingest(t, "paused-human", "answer while paused")
+	paused := nextStart(t, peer)
+	if paused.Prompt != "answer while paused" {
+		t.Fatal(paused)
+	}
+}
+
+func TestLeaseLossAndReconnectNeverRestartRunning(t *testing.T) {
+	test := setup(t, 20)
+	peer := test.peer(t, model.NodeHello{})
+	test.ingest(t, "one", "hello")
+	start := nextStart(t, peer)
+	test.transport.Disconnect("mac")
+	await(t, func() bool { return test.transport.Status("mac").State == model.NotReady })
+	for range 3 {
+		if err := test.reconciler.Tick(test.ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if turns := test.turns(t); len(turns) != 1 || turns[0].Phase != model.Running {
+		t.Fatal(turns)
+	}
+	reconnected := test.peer(t, model.NodeHello{RunningTurns: []model.RunningTurn{{TurnID: start.TurnID, SessionEpoch: start.SessionEpoch}}})
+	if err := test.reconciler.Tick(test.ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case received := <-reconnected.starts:
+		t.Fatal("running turn restarted", received)
+	default:
+	}
+	test.finish(t, start, model.Succeeded, "Exact", start.InputIDs)
+}
+
+func TestPendingRestartWaitsForRequestingTurn(t *testing.T) {
+	test := setup(t, 20)
+	peer := test.peer(t, model.NodeHello{})
+	test.ingest(t, "one", "restart after me")
+	start := nextStart(t, peer)
+	if err := test.reconciler.PendingRestart(test.ctx, start.TurnID); err != nil {
+		t.Fatal(err)
+	}
+	test.ingest(t, "two", "wait")
+	select {
+	case <-test.reconciler.RestartReady:
+		t.Fatal("restarted before requesting turn finished")
+	default:
+	}
+	test.finish(t, start, model.Succeeded, "Exact", start.InputIDs)
+	select {
+	case <-test.reconciler.RestartReady:
+	case <-time.After(5 * time.Second):
+		t.Fatal("restart not ready")
+	}
+	var marker string
+	if err := test.database.ReadDB.QueryRow("SELECT value FROM meta WHERE key='pending_restart'").Scan(&marker); err != nil || marker != "ready" {
+		t.Fatal(marker, err)
+	}
+	select {
+	case start := <-peer.starts:
+		t.Fatal("dispatched while pending restart", start)
+	default:
+	}
+}
+
+func TestRefusalClearsSessionWithoutRetryAndTimersPause(t *testing.T) {
+	test := setup(t, 20)
+	peer := test.peer(t, model.NodeHello{})
+	test.ingest(t, "one", "request")
+	start := nextStart(t, peer)
+	result := model.Result{TurnID: start.TurnID, Phase: model.Failed, Reason: "claude_safeguard_refusal", ClearSession: true, InputEvidence: "Unknown"}
+	if err := test.reconciler.Handle(test.ctx, "mac", model.Wrap(model.TurnResult, start.TurnID, 0, result)); err != nil {
+		t.Fatal(err)
+	}
+	if err := test.reconciler.Tick(test.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(test.turns(t)) != 1 {
+		t.Fatal("refusal retried")
+	}
+	if err := test.database.Write(test.ctx, func(transaction *store.Tx) error {
+		agent, err := transaction.Agent("room", "coordinator")
+		if err != nil {
+			return err
+		}
+		if agent.SessionID != "" {
+			t.Fatal(agent)
+		}
+		return transaction.PutTimer(model.Timer{ID: "timer", RoomID: "room", RoleID: "coordinator", CauseID: "timer-cause", Body: "scheduled", DueAt: time.Now().Unix(), Remaining: 2, Interval: 300})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := test.reconciler.Tick(test.ctx); err != nil {
+		t.Fatal(err)
+	}
+	timed := nextStart(t, peer)
+	if timed.Prompt != "scheduled" {
+		t.Fatal(timed)
+	}
+	test.ingest(t, "pause", "/pause")
+	var count int
+	if err := test.database.ReadDB.QueryRow("SELECT COUNT(*) FROM timers").Scan(&count); err != nil || count != 0 {
+		t.Fatal(count, err)
+	}
+}

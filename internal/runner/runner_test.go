@@ -1,0 +1,350 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
+)
+
+func fixture(t *testing.T, name string, target any) {
+	t.Helper()
+	file, err := os.Open(filepath.Join("..", "..", "testdata", "golden", name+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	decoder := json.NewDecoder(file)
+	decoder.UseNumber()
+	if err := decoder.Decode(target); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestACKGolden(t *testing.T) {
+	var golden struct {
+		Cases []struct {
+			Name      string
+			Last      int64
+			Events    []map[string]any
+			Committed bool
+			Step      int64
+		}
+	}
+	fixture(t, "agy_stream_ack", &golden)
+	for _, test := range golden.Cases {
+		t.Run(test.Name, func(t *testing.T) {
+			tracker := NewACKTracker(test.Last)
+			for _, event := range test.Events {
+				tracker.Observe(event)
+			}
+			if tracker.Committed != test.Committed || tracker.StepIndex != test.Step {
+				t.Fatalf("%+v", tracker)
+			}
+		})
+	}
+}
+
+func TestRefusalGolden(t *testing.T) {
+	var golden struct{ Notices, Controls []string }
+	fixture(t, "claude_refusal", &golden)
+	for _, notice := range golden.Notices {
+		if !ClaudeRefusal(notice) {
+			t.Error(notice)
+		}
+	}
+	for _, control := range golden.Controls {
+		if ClaudeRefusal(control) {
+			t.Error(control)
+		}
+	}
+}
+
+func TestHealthGolden(t *testing.T) {
+	var golden struct {
+		Ignored, Signals []map[string]any
+		Stderr           []string
+		Counts           model.HealthSignals
+		Timelines        [][]struct {
+			At    int
+			Event map[string]any
+		}
+		Duration  int
+		MaxWait   int `json:"max_wait"`
+		SlowCount int `json:"slow_count"`
+	}
+	fixture(t, "model_health", &golden)
+	start := time.Now()
+	health := NewHealth(start)
+	for _, event := range golden.Ignored {
+		health.Observe(event, start)
+	}
+	if health.sample.Signals.Total != 0 {
+		t.Fatal(health.sample.Signals)
+	}
+	for _, event := range golden.Signals {
+		health.Observe(event, start)
+	}
+	for _, signal := range golden.Stderr {
+		health.Signal(signal)
+	}
+	actual := health.Finish(start).Signals
+	if len(actual.Samples) != 5 {
+		t.Fatal(actual)
+	}
+	actual.Samples = nil
+	if !reflect.DeepEqual(actual, golden.Counts) {
+		t.Fatalf("%+v != %+v", actual, golden.Counts)
+	}
+	for _, timeline := range golden.Timelines {
+		health = NewHealth(start)
+		for _, point := range timeline {
+			health.Observe(point.Event, start.Add(time.Duration(point.At)*time.Second))
+		}
+		sample := health.Finish(start.Add(time.Duration(golden.Duration) * time.Second))
+		if sample.Duration != float64(golden.Duration) || sample.MaxWait != float64(golden.MaxWait) || sample.SlowWaitCount != golden.SlowCount {
+			t.Fatal(sample)
+		}
+	}
+	health = NewHealth(start)
+	health.Observe(map[string]any{"type": "item.started", "item": map[string]any{"type": "command_execution", "id": "tool"}}, start.Add(45*time.Second))
+	sample := health.Finish(start.Add(400 * time.Second))
+	if sample.MaxWait != 45 || sample.SlowWaitCount != 0 {
+		t.Fatal(sample)
+	}
+}
+
+func TestVoiceGolden(t *testing.T) {
+	var golden struct {
+		Cases []struct {
+			Bytes   int
+			Lengths []int
+		}
+		FileIDs []struct {
+			Seed     string
+			Index    int
+			Expected string
+		} `json:"file_ids"`
+	}
+	fixture(t, "voice_chunking", &golden)
+	for _, test := range golden.Cases {
+		chunks := VoiceChunks(test.Bytes, "a2a_voice")
+		lengths := []int{}
+		offset := 0
+		for _, chunk := range chunks {
+			if chunk.Offset != offset || len(chunk.FileID) != 16 {
+				t.Fatal(chunk)
+			}
+			lengths = append(lengths, chunk.Length)
+			offset += chunk.Length
+		}
+		if !reflect.DeepEqual(lengths, test.Lengths) {
+			t.Fatalf("%v != %v", lengths, test.Lengths)
+		}
+	}
+	for _, test := range golden.FileIDs {
+		if FileID(test.Seed, test.Index) != test.Expected {
+			t.Fatal(test)
+		}
+	}
+}
+
+func script(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "cli")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestRunnerDrainsLateACKAndSignalsGroup(t *testing.T) {
+	ready := filepath.Join(t.TempDir(), "ready")
+	executable := script(t, `trap 'printf "%s\n" '\''{"event":"step_update","step_update":{"step_type":"user_input","state":"DONE","step_index":12,"conversation_id":"live"}}'\''; exit 0' INT
+printf '%s\n' '{"event":"init","conversation_id":"live"}'
+echo ready > '`+ready+`'
+while :; do sleep 0.02; done`)
+	executor := Runner{Executables: map[string]string{"agy": executable}, Grace: 50 * time.Millisecond}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan int, 1)
+	finished := make(chan model.Result, 1)
+	go func() {
+		finished <- executor.Run(ctx, model.Start{TurnID: "late", InputIDs: []string{"one", "two"},
+			Agent: model.Agent{Runner: "agy", Node: "mac", StepIndex: -1, Workdir: t.TempDir()}},
+			func(pid, pgid int) error { started <- pgid; return nil })
+	}()
+	pgid := <-started
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("CLI did not become ready")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case result := <-finished:
+		if result.Phase != model.Interrupted || result.InputEvidence != "Exact" || result.StepIndex != 12 || len(result.CommittedInputIDs) != 2 {
+			t.Fatalf("%+v", result)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancellation hung")
+	}
+	if err := syscall.Kill(-pgid, 0); err == nil {
+		t.Fatal("process group survived")
+	}
+}
+
+func TestRunnerRefusalMacOnlyAndNoRetry(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	executable := script(t, "echo run >> '"+counter+"'\nprintf '%s\\n' '{\"session_id\":\"poison\",\"result\":\"Our safeguards flagged this session.\",\"is_error\":false}'")
+	executor := Runner{Executables: map[string]string{"claude": executable}}
+	start := model.Start{TurnID: "refusal", Agent: model.Agent{Runner: "claude", Node: "boe-cn"}}
+	result := executor.Run(context.Background(), start, func(int, int) error { return nil })
+	if result.Phase != model.Failed || !strings.Contains(result.Reason, "only allowed") {
+		t.Fatal(result)
+	}
+	if _, err := os.Stat(counter); !os.IsNotExist(err) {
+		t.Fatal("claude executed outside mac")
+	}
+	start.Agent.Node = "mac"
+	result = executor.Run(context.Background(), start, func(int, int) error { return nil })
+	if result.Phase != model.Failed || !result.ClearSession || result.SessionID != "" || result.Reason != "claude_safeguard_refusal" || result.InputEvidence != "Unknown" {
+		t.Fatal(result)
+	}
+	calls, _ := os.ReadFile(counter)
+	if string(calls) != "run\n" {
+		t.Fatalf("retried: %q", calls)
+	}
+}
+
+func TestRunnerEscalationJSONErrorAndCodex(t *testing.T) {
+	executable := script(t, "trap '' INT TERM\nwhile :; do sleep 0.02; done")
+	executor := Runner{Executables: map[string]string{"agy": executable}, Grace: 20 * time.Millisecond}
+	ctx, cancel := context.WithCancel(context.Background())
+	result := executor.Run(ctx, model.Start{Agent: model.Agent{Runner: "agy"}}, func(int, int) error {
+		time.AfterFunc(50*time.Millisecond, cancel)
+		return nil
+	})
+	cancel()
+	if result.Phase != model.Interrupted || result.ExitCode == 0 {
+		t.Fatal(result)
+	}
+	for _, test := range []struct {
+		body, runner string
+		phase        model.Phase
+	}{
+		{"printf 'not-json\\n'", "agy", model.Failed},
+		{"printf '%s\\n' '{\"event\":\"result\",\"result\":{\"error\":\"HTTP 429\"}}'", "agy", model.Failed},
+		{"printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"thread\"}' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"done\"}}'", "codex", model.Succeeded},
+		{"printf '%s\\n' '{\"result\":\"HTTP 503 queued\",\"is_error\":false}'", "claude", model.Succeeded},
+		{"printf '%s\\n' '{\"result\":\"HTTP 503 queued\",\"is_error\":true}'", "claude", model.Failed},
+	} {
+		executor.Executables[test.runner] = script(t, test.body)
+		result := executor.Run(context.Background(), model.Start{Agent: model.Agent{Runner: test.runner, Node: "mac"}}, func(int, int) error { return nil })
+		if result.Phase != test.phase {
+			t.Fatal(result)
+		}
+		if test.runner == "codex" && (result.SessionID != "thread" || result.Reply != "done" || result.InputEvidence != "Unknown") {
+			t.Fatal(result)
+		}
+		if test.runner == "claude" && result.Health.Signals.HTTP != boolCount(test.phase == model.Failed) {
+			t.Fatal(result)
+		}
+	}
+}
+
+func boolCount(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
+}
+
+func TestFreshSessionZeroStepAndObservedACKSurvivesMalformedTail(t *testing.T) {
+	executor := Runner{Executables: map[string]string{"agy": script(t, `printf '%s\n' '{"event":"step_update","step_update":{"step_type":"user_input","state":"DONE","step_index":0,"conversation_id":"fresh"}}'
+printf 'malformed tail\n'`)}}
+	result := executor.Run(context.Background(), model.Start{InputIDs: []string{"message"}, Agent: model.Agent{Runner: "agy"}}, nil)
+	if result.Phase != model.Succeeded || result.InputEvidence != "Exact" || result.StepIndex != 0 || len(result.CommittedInputIDs) != 1 {
+		t.Fatal(result)
+	}
+}
+
+func TestAgyBannerAndEmptyStreams(t *testing.T) {
+	for _, test := range []struct {
+		body  string
+		phase model.Phase
+	}{
+		{`printf '%s\n' 'WARNING: credentials refreshed' '{"event":"result","result":{"response":"done"}}' 'banner'`, model.Succeeded},
+		{`printf '%s\n' 'warning only'`, model.Failed},
+		{`printf ''`, model.Failed},
+		{`printf '%s\n' 'null'`, model.Failed},
+	} {
+		executor := Runner{Executables: map[string]string{"agy": script(t, test.body)}}
+		result := executor.Run(context.Background(), model.Start{Agent: model.Agent{Runner: "agy"}}, nil)
+		if result.Phase != test.phase || (test.phase == model.Failed && !strings.HasPrefix(result.Reason, "invalid_json:")) {
+			t.Fatal(result)
+		}
+	}
+}
+
+func TestCodexResumeArgumentOrderProviderAndChildEnvironment(t *testing.T) {
+	t.Setenv("A2A_NODE_TOKEN", "private-node")
+	t.Setenv("A2A_FEISHU_APP_SECRET", "private-app")
+	t.Setenv("A2A_ROOM_ID", "old-room")
+	t.Setenv("A2A_TURN_ID", "old-turn")
+	executor := Runner{}
+	for _, session := range []string{"", "session-123"} {
+		start := model.Start{TurnID: "new-turn", Prompt: "continue task", Agent: model.Agent{
+			Runner: "codex", Model: "model-name", Provider: "provider-name", SessionID: session, RoomID: "new-room"}}
+		command, output, err := executor.command(start)
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Remove(output)
+		expected := []string{"exec"}
+		if session != "" {
+			expected = append(expected, "resume")
+		}
+		expected = append(expected, "--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check",
+			"-o", output, "-c", "model_provider=provider-name", "--model", "model-name")
+		if session != "" {
+			expected = append(expected, session)
+		}
+		expected = append(expected, start.Prompt)
+		if !reflect.DeepEqual(command.Args[1:], expected) {
+			t.Fatal(command.Args)
+		}
+	}
+	for _, name := range []string{"agy", "codex", "claude"} {
+		command, output, err := executor.command(model.Start{TurnID: "new-turn", Agent: model.Agent{Runner: name, Node: "mac", RoomID: "new-room"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if output != "" {
+			os.Remove(output)
+		}
+		env := strings.Join(command.Env, "\n")
+		if strings.Contains(env, "A2A_NODE_TOKEN=") || strings.Contains(env, "A2A_FEISHU_APP_SECRET=") ||
+			strings.Contains(env, "old-room") || strings.Contains(env, "old-turn") {
+			t.Fatal("child inherited node credentials or stale turn identity")
+		}
+		if !strings.Contains(env, "A2A_TURN_ID=new-turn") || !strings.Contains(env, "A2A_ROOM_ID=new-room") {
+			t.Fatal("missing child turn identity")
+		}
+		if strings.Contains(strings.Join(command.Args, " "), "model_provider=") {
+			t.Fatal("provider override without configured provider")
+		}
+	}
+}

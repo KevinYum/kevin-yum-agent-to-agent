@@ -1,0 +1,257 @@
+package feishu
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
+	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
+	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
+	"github.com/larksuite/oapi-sdk-go/v3/ws"
+)
+
+type Adapter struct {
+	Store        *store.Store
+	Bot          *Bot
+	Owner        string
+	Wake         func()
+	StateChanged func()
+	FFmpeg       string
+	connected    atomic.Bool
+	catchup      chan struct{}
+	inbound      chan struct{}
+	outbound     chan struct{}
+}
+
+func New(database *store.Store, bot *Bot, owner string, wake func()) *Adapter {
+	return &Adapter{Store: database, Bot: bot, Owner: owner, Wake: wake, FFmpeg: "ffmpeg",
+		catchup: make(chan struct{}, 1), inbound: make(chan struct{}, 1), outbound: make(chan struct{}, 1)}
+}
+
+func (adapter *Adapter) Notify() {
+	for _, channel := range []chan struct{}{adapter.inbound, adapter.outbound} {
+		select {
+		case channel <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (adapter *Adapter) Connected() bool { return adapter.connected.Load() }
+
+func (adapter *Adapter) ConnectionChanged(connected bool) {
+	changed := adapter.connected.Swap(connected) != connected
+	if changed && adapter.StateChanged != nil {
+		adapter.StateChanged()
+	}
+	if connected {
+		select {
+		case adapter.catchup <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (adapter *Adapter) WS(appID, secret string) (*ws.Client, error) {
+	if strings.TrimSpace(appID) == "" || strings.TrimSpace(secret) == "" {
+		return nil, errors.New("app ID and secret are required")
+	}
+	ready := func() { adapter.ConnectionChanged(true) }
+	disconnected := func() { adapter.ConnectionChanged(false) }
+	handler := dispatcher.NewEventDispatcher("", "").OnP2MessageReceiveV1(adapter.Handle)
+	return ws.NewClient(appID, secret, ws.WithEventHandler(handler),
+		ws.WithOnReady(ready), ws.WithOnReconnected(ready),
+		ws.WithOnReconnecting(disconnected), ws.WithOnDisconnected(disconnected),
+		ws.WithOnError(func(err error) {
+			disconnected()
+			slog.Warn("Feishu WebSocket error", "error", err)
+		})), nil
+}
+
+func value(pointer *string) string {
+	if pointer == nil {
+		return ""
+	}
+	return *pointer
+}
+
+func (adapter *Adapter) Handle(ctx context.Context, incoming *larkim.P2MessageReceiveV1) error {
+	if adapter.Store == nil {
+		return errors.New("probe does not acknowledge messages")
+	}
+	if incoming == nil || incoming.Event == nil || incoming.Event.Message == nil ||
+		incoming.Event.Sender == nil || incoming.Event.Sender.SenderId == nil {
+		return nil
+	}
+	message, sender := incoming.Event.Message, incoming.Event.Sender
+	if value(sender.SenderType) != "user" {
+		return nil
+	}
+	return adapter.Receive(ctx, value(message.MessageId), value(message.ChatId),
+		value(sender.SenderId.OpenId), value(message.MessageType), value(message.Content), value(message.CreateTime))
+}
+
+var leadingMentions = regexp.MustCompile(`^(?:\s*@_user_[0-9]+\s*)+`)
+
+func (adapter *Adapter) Receive(ctx context.Context, id, chat, sender, kind, content, created string) error {
+	if id == "" || (kind != "text" && kind != "audio") {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var roomID string
+	err := adapter.Store.ReadDB.QueryRowContext(ctx, "SELECT room_id FROM rooms WHERE chat_id=? AND status!='closed'", chat).Scan(&roomID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var body struct {
+		Text    string `json:"text"`
+		FileKey string `json:"file_key"`
+	}
+	if err := json.Unmarshal([]byte(content), &body); err != nil {
+		return err
+	}
+	timestamp, err := strconv.ParseInt(created, 10, 64)
+	if err != nil {
+		return err
+	}
+	event := model.InboxEvent{MessageID: id, RoomID: roomID, SenderOpenID: sender,
+		Source: "human", TargetRole: "coordinator", Body: leadingMentions.ReplaceAllString(body.Text, ""), CreatedAt: timestamp}
+	if sender != adapter.Owner || adapter.Owner == "" {
+		event.State = "superseded"
+	}
+	if kind == "audio" {
+		event.Source, event.Body = "voice", body.FileKey
+	}
+	err = adapter.Store.Write(ctx, func(transaction *store.Tx) error {
+		inserted, err := transaction.InsertInbox(event)
+		if err != nil || !inserted {
+			return err
+		}
+		if kind == "audio" {
+			_, err = transaction.ExecContext(ctx, "UPDATE inbox_events SET prepared=0 WHERE message_id=?", id)
+		}
+		return err
+	})
+	if err == nil {
+		adapter.Wake()
+		adapter.Notify()
+	}
+	return err
+}
+
+func (adapter *Adapter) CatchupActiveRooms(ctx context.Context) error {
+	rooms, err := adapter.Store.Rooms(ctx)
+	if err != nil {
+		return err
+	}
+	var failures []error
+rooms:
+	for _, room := range rooms {
+		if room.Status == "closed" {
+			continue
+		}
+		page := ""
+		for {
+			var result struct {
+				Items []struct {
+					MessageID  string `json:"message_id"`
+					MsgType    string `json:"msg_type"`
+					CreateTime string `json:"create_time"`
+					Sender     struct {
+						ID         string `json:"id"`
+						SenderType string `json:"sender_type"`
+					} `json:"sender"`
+					Body struct {
+						Content string `json:"content"`
+					} `json:"body"`
+				} `json:"items"`
+				HasMore   bool   `json:"has_more"`
+				PageToken string `json:"page_token"`
+			}
+			_, err := adapter.Bot.request(ctx, "GET", "/im/v1/messages", url.Values{
+				"container_id_type": {"chat"}, "container_id": {room.ChatID},
+				"start_time": {strconv.FormatInt(max(0, room.LastSeenCreateTime/1000-1), 10)},
+				"sort_type":  {"ByCreateTimeAsc"}, "page_size": {"50"}, "page_token": {page},
+			}, nil, &result)
+			if err != nil {
+				slog.Warn("Feishu room catchup failed", "room", room.RoomID, "error", err)
+				failures = append(failures, err)
+				continue rooms
+			}
+			for _, message := range result.Items {
+				if message.Sender.SenderType != "user" {
+					continue
+				}
+				if err := adapter.Receive(ctx, message.MessageID, room.ChatID, message.Sender.ID,
+					message.MsgType, message.Body.Content, message.CreateTime); err != nil {
+					slog.Warn("Feishu room catchup failed", "room", room.RoomID, "error", err)
+					failures = append(failures, err)
+					continue rooms
+				}
+			}
+			if !result.HasMore {
+				break
+			}
+			if result.PageToken == "" || result.PageToken == page {
+				err := errors.New("catchup pagination did not advance")
+				slog.Warn("Feishu room catchup failed", "room", room.RoomID, "error", err)
+				failures = append(failures, err)
+				continue rooms
+			}
+			page = result.PageToken
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (adapter *Adapter) Run(ctx context.Context) {
+	var workers sync.WaitGroup
+	for _, work := range []func(context.Context){adapter.messages, adapter.reactions, adapter.voices} {
+		workers.Add(1)
+		go func() { defer workers.Done(); work(ctx) }()
+	}
+	defer workers.Wait()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-adapter.catchup:
+			for attempts := 0; ; attempts++ {
+				err := adapter.CatchupActiveRooms(ctx)
+				if err == nil || ctx.Err() != nil {
+					break
+				}
+				slog.Warn("Feishu catchup failed", "error", err)
+				if !wait(ctx, RetryDelay(err, attempts)) {
+					return
+				}
+			}
+		}
+	}
+}
+
+func wait(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}

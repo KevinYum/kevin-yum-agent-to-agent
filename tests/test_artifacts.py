@@ -41,7 +41,7 @@ class TestArtifacts(unittest.TestCase):
                 "drive", "+import", "--as", "user", "--file", "./Research notes.md",
                 "--folder-token", "date_folder", "--name", "Research notes", "--type", "docx",
             ])
-            self.assertEqual(run.call_args.kwargs["cwd"], root)
+            self.assertEqual(run.call_args.kwargs["cwd"], root.resolve())
             cache = json.loads((root / ".artifact-folders.json").read_text())
             self.assertEqual(cache, {"folder_token": "root_folder", "dates": {"2026-12-04": "date_folder"}})
 
