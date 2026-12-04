@@ -4,7 +4,7 @@
 
 ## 仓库与 Git 约定
 
-- **个人仓库直推 `main`**：本仓为个人仓库（`origin: github.com/KevinYum/kevin-yum-agent-to-agent`），**所有改动验证通过后直接 `git commit` 并 `git push origin main`**，无需开 PR/MR 或等他人审批。
+- **个人仓库改动必直推 `main`（不留本地未推变更）**：本仓为个人仓库（`origin: github.com/KevinYum/kevin-yum-agent-to-agent`），**凡本仓任何代码、Skill 或文档改动，跑通本地 CI 后必须立即 `git commit` 并 `git push origin main`**，无需开 PR/MR 或等他人审批；改完即推并完成运行态切新，严禁改完只留本地或新旧双轨混跑。
 - **严禁提交密钥与运行态数据**：
   - 严禁提交任何 API Key、Token、SSH 私钥、飞书凭据或个人敏感日志；
   - `tasks/` 目录已加入 `.gitignore`，统一存放本机 A2A 任务与常驻群运行态（`manifest.json`、`decisions.md`、`state.md`、`media/` 语音缓存、聊天归档），严禁强行 `git add -f`。
@@ -37,19 +37,30 @@
    - `persistent: true` 常驻群（如 `A2A 总控台`）屏蔽群内 `/stop`/`/close`，仅允许 `/new` 归档旧会话开新上下文；
    - `claude-code` 严禁在 `BOE-CN` 安装或运行，只能在 `mac` 经 `~/.local/bin/claude-proxy` 启动。
 
-## 本地 CI 与双机同步流程
+## 本地 CI、强制推送与已有 Task 切新流程
 
 > 本仓库托管在个人 GitHub 且**无 GitHub Actions CI 额度**，禁止添加 `.github/workflows/`；所有验证统一走本仓 **`bash scripts/ci.sh`**（涵盖语法编译、Skill 薄壳与配置完整性、密钥/运行态卫生扫描、全量离线单测、CLI 冒烟）。
 
-每次改动提交前**必须**执行：
+每次改动本仓后**必须完整走完以下闭环**（改完必推、退旧重启、已有活跃 Task 全切新）：
 ```bash
 # 1. 本地 CI 全门禁（必须全绿才允许 commit & push）
 bash scripts/ci.sh
 
-# 2. 个人仓直接提交并推送 main
+# 2. 个人仓立即提交并推送 main（绝不留本地未推提交）
 git add <files> && git commit -m "<concise English summary>" && git push origin main
 
-# 3. 同步到 BOE-CN Devbox（如有 Hub 代码变动，一条命令热重启全局 Hub）
+# 3. 另一端同步拉取最新 main（如在 Mac 改动则同步 BOE-CN，反之亦然）
 ssh BOE-CN 'cd ~/workspace/kevin-yum-agent-to-agent && git pull --ff-only'
+
+# 4. 涉及 src/a2a 或 Hub/Bridge 逻辑变更时，重启全局 Hub 退掉旧进程
 python3 skills/agent-to-agent/scripts/a2a.py hub restart --host BOE-CN
 ```
+
+### 已有活跃 Task 统一切换到新 A2A（防双轨漏管 / WS 抢消息）
+
+凡升级或切换本仓，**必须排查并迁移所有既有活跃旧 Task**，绝不允许旧 `agent-to-agent-botmux` 的每群常驻轮询会话与全局 `a2a_hub` 并存（同一 Bot App 同时连两条 WebSocket 会导致飞书随机分流丢消息）：
+
+1. **全量扫描旧源**：检查 `~/workspace/_coordination/tasks/*/manifest.json` 中 `status != "closed"` 的任务，以及 `tmux ls` 中残留的 `a2a_t_*` 每群会话；
+2. **停旧退会话**：先停掉旧任务对应的 `a2a_<task_id>_{coord,worker}` `tmux` 会话（确保其子进程中的重复 `lark-cli event consume` 退出），同时记录各角色既有 `cli_session_id`；
+3. **迁目录保 worktree 不断链**：将活跃任务目录实移至 `<repo>/tasks/<slug>/`，在原 `~/workspace/_coordination/tasks/<slug>` 留兼容软链（旧脚本自动忽略软链，已恢复会话内历史路径仍可访问）；若含 `worktrees/<repo>`，对主仓执行 `git -C <repo> worktree repair <repo>/tasks/<slug>/worktrees/<repo>`；
+4. **切 `bus_driver: "hub"` 接入全局 Hub**：更新 `manifest.json` 写入 `"bus_driver": "hub"`、回填各角色 `cli_session_id` 与 `tmux_session: "a2a_hub"`；等待 `a2a_hub` 30s 自动发现（或执行 `hub restart`）后，用 `a2a.py list --active --all-hosts` 与 `a2a.py hub status --host BOE-CN` 核验全部活跃任务均已入库且无孤儿旧会话，再续跑被中断的在途轮次。

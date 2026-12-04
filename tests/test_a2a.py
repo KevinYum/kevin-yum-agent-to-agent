@@ -658,7 +658,8 @@ class TestA2ABotmux(unittest.TestCase):
             self.assertEqual(skipped[0]["path"], "worktrees/repo-dirty")
             self.assertEqual(skipped[0]["reason"], "dirty_uncommitted_changes")
 
-    def test_local_mode_plan_and_summon_skip_feishu_and_default_current_gui(self):
+    @mock.patch.object(core, "current_host_kind", return_value="mac")
+    def test_local_mode_plan_and_summon_skip_feishu_and_default_current_gui(self, _mock_host):
         import io
         from contextlib import redirect_stdout
 
@@ -729,7 +730,8 @@ class TestA2ABotmux(unittest.TestCase):
             self.assertIn("跑通本地模式", items[0]["body"])
             self.assertEqual(core.poll_local_inbox(task_dir, "worker"), [])
 
-    def test_local_mode_dispatch_and_append_decision_inbox_roundtrip(self):
+    @mock.patch.object(core, "current_host_kind", return_value="mac")
+    def test_local_mode_dispatch_and_append_decision_inbox_roundtrip(self, _mock_host):
         import io
         from contextlib import redirect_stdout
 
@@ -796,7 +798,8 @@ class TestA2ABotmux(unittest.TestCase):
             self.assertEqual(a_msgs[0]["tag"], "AUDIT-1")
             self.assertEqual(a_msgs[0]["body"], "复核缓存边界条件")
 
-    def test_local_mode_execute_role_turn_reuses_session_id_and_rotates_on_reset(self):
+    @mock.patch.object(core, "current_host_kind", return_value="mac")
+    def test_local_mode_execute_role_turn_reuses_session_id_and_rotates_on_reset(self, _mock_host):
         import io
         from contextlib import redirect_stdout
 
@@ -862,7 +865,8 @@ class TestA2ABotmux(unittest.TestCase):
             self.assertEqual(sig["seq"], 3)
             self.assertEqual(sig["session_id"], "22222222-2222-2222-2222-222222222222")
 
-    def test_local_mode_inspect_and_close_skip_feishu_and_devbox_when_mac_only(self):
+    @mock.patch.object(core, "current_host_kind", return_value="mac")
+    def test_local_mode_inspect_and_close_skip_feishu_and_devbox_when_mac_only(self, _mock_host):
         import io
         from contextlib import redirect_stdout
 
