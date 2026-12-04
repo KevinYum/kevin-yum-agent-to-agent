@@ -18,6 +18,7 @@
 | `src/a2a/hub.py` | **单主机全局 WebSocket Hub 守护进程**（整机仅 1 个 `tmux a2a_hub` + 1 条 `lark-cli event consume im.message.receive_v1 --as bot` 长连接，0 每群轮询、闲置/暂停群 0 消耗） |
 | `src/a2a/bridge.py` | 角色执行器（`agy --output-format stream-json` 实时 `user_input` ACK 与 `SIGINT` 抢占打断、`codex`、`claude-proxy`）、单卡 Confirm 回显、`/new`、常驻群 `/stop` 护栏 |
 | `src/a2a/voice.py` | 飞书语音下载（`im +messages-resources-download`）、`imageio-ffmpeg` Opus→16kHz PCM 转码、飞书 `speech_to_text/v1/speech/file_recognize` 分片转写与原子缓存 |
+| `src/a2a/artifacts.py` | `publish-artifact` 产物发布：以 user 身份定位/创建 `A2A 产物/YYYY-MM-DD/`，Markdown 导入云文档、其他文件上传，目录 token 缓存至 `tasks/.artifact-folders.json`（不入 Git） |
 | `src/a2a/sync_skills.py` | 便携 Skill 跨机同步工具 |
 | `skills/agent-to-agent/` | 全局 `agent-to-agent` Skill 本体（`SKILL.md`、`references/`、`skill-playbooks/` 与指向 `src/a2a/` 的薄壳 `scripts/`，**禁止在此复制业务源码**） |
 | `tests/test_a2a.py` | 全量离线单元测试 |
@@ -39,6 +40,7 @@
 4. **常驻群保护与安全边界**：
    - `persistent: true` 常驻群（如 `A2A 总控台`）屏蔽群内 `/stop`/`/close`，仅允许 `/new` 归档旧会话开新上下文；
    - `claude-code` 严禁在 `BOE-CN` 安装或运行，只能在 `mac` 经 `~/.local/bin/claude-proxy` 启动。
+5. **面向用户的产物交付**：飞书模式下，所有角色的报告/调研产物必须先通过 `a2a.py publish-artifact <文件>` 发布到飞书云空间 `A2A 产物/<YYYY-MM-DD>/`，再在回复卡片附真实可点击飞书链接；`.md` 转云文档，其他格式上传文件，严禁只给本机路径。`--mode local` 保持零飞书调用。
 
 ## 本地 CI、强制推送与已有 Task 切新流程
 

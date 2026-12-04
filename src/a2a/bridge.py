@@ -31,6 +31,12 @@ import time
 from a2a import botmux as core
 
 SKILL_NAME = core.SKILL_NAME
+ARTIFACT_DELIVERY_RULE = (
+    "【产物交付铁律】所有面向用户的报告/调研产物必须先用 "
+    f"`python3 ~/.agents/skills/{SKILL_NAME}/scripts/a2a.py publish-artifact <文件>` "
+    "发布到飞书云空间 `A2A 产物/<YYYY-MM-DD>/`（.md 转云文档，其他文件上传），"
+    "并在回复卡片附真实可点击飞书链接，严禁只给本机路径。\n"
+)
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 POST_DIRECTIVE_RE = re.compile(r"^\s*FEISHU_POST:\s*(SEND|SKIP)\b[ \t]*\n?", re.IGNORECASE | re.MULTILINE)
 NEXT_TARGET_RE = re.compile(
@@ -127,6 +133,7 @@ def build_kickoff_preamble(manifest: dict, role: str, task_dir: Path) -> str:
     tid = manifest["task_id"]
     slug = manifest.get("initial_slug", task_dir.name)
     local_bus = core.is_local_mode(manifest)
+    artifact_rule = "" if local_bus else ARTIFACT_DELIVERY_RULE
     chat_id = (manifest.get("feishu") or {}).get("chat_id", "")
     bus_ctx = "模式=local（本地/跨机文件总线，无飞书群）" if local_bus else f"飞书群 chat_id={chat_id}"
     repos = ", ".join(manifest.get("repos") or []) or str(task_dir)
@@ -165,6 +172,7 @@ def build_kickoff_preamble(manifest: dict, role: str, task_dir: Path) -> str:
             "  3. 检测是否存在并行度退化（自创全局独占锁/单路串行压低并发）或冗余检查层（`decisions_sha256`/厚重 `owner·admission·pins` 包装）；若命中业务 `skill-playbooks/<skill>.md`，按其专属核查与清理清单检查；\n"
             "  4. 每次巡检将结果追加写入本机 `audit-reports.md`（无变化写单行，有发现按「1.实测核验 2.P0/P1/P2风险+文件行号+建议 3.下轮关注」三段写）。\n"
             f"{post_rule}"
+            f"\n{artifact_rule}"
         )
 
     if core.is_worker_role(role):
@@ -175,6 +183,7 @@ def build_kickoff_preamble(manifest: dict, role: str, task_dir: Path) -> str:
             "Coordinator 的 D-xxx 裁决与用户直接指令即正式持续授权（后续决策自然覆盖早期写域）；"
             "Auditor 是独立旁路巡检，你只执行 Coordinator 的 D-xxx 与用户的直接指令，无需停工等待 Auditor 审批；"
             "执行断点写入本机任务目录 state.md，完成阶段工作或遇真实阻塞时输出清晰结论与可点击资源 URL。"
+            f"\n{artifact_rule}"
         )
 
     active_workers = core.list_active_workers(manifest)
@@ -191,6 +200,7 @@ def build_kickoff_preamble(manifest: dict, role: str, task_dir: Path) -> str:
             "待用户回复确认后再执行 `summon`，绝不私自建群；\n"
             "  4. 遵守飞书卡片精炼铁律：一屏扫清，表格 ≤ 4 列且单 cell ≤ 15–20 字；当前无 Worker 时不强塞 Worker/Solver/Judge 模型报错率台账；\n"
             "  5. 每轮回复首行写 `FEISHU_POST: SEND`、第二行写 `NEXT_TARGET: @user`（若后续本群动态挂载了 Worker 并需派活，再写 `NEXT_TARGET: @worker` 或 `@worker-<名>`）。"
+            f"\n{artifact_rule}"
         )
 
     return (
@@ -215,6 +225,7 @@ def build_kickoff_preamble(manifest: dict, role: str, task_dir: Path) -> str:
         "  3. 【自动暂停与紫色卡片规则（必守，零空转）】：\n"
         "     - 当你判定**任务已全部完成、进入待用户验收状态**（不再有活跃 Worker 推进项）：追加一行 `TASK_STATE: DONE_PAUSED`（系统自动将三端置为 `paused` 停掉 15 分钟空巡检，仍随时响应用户群内提问）；\n"
         "     - 当存在**必须由用户拍板/补充信息**才能继续的事项：追加一行 `TASK_STATE: NEED_INPUT`（系统自动将三端置为 `paused` 并以**紫色卡片**醒目发群提示；用户回复后你继续推进时下发 `@worker` 或写 `TASK_STATE: RESUME` 即自动恢复三端）。"
+        f"\n{artifact_rule}"
     )
 
 
@@ -1440,7 +1451,8 @@ def execute_role_turn(
             )
         else:
             header = "收到定时主动巡检唤醒：" if is_patrol_only else "收到飞书任务群新消息，请在当前任务上下文中继续处理："
-        prompt = f"{header}\n\n{body_block}"
+        artifact_rule = "" if local_bus else ARTIFACT_DELIVERY_RULE
+        prompt = f"{header}\n\n{artifact_rule}\n{body_block}"
 
     agent = spec["agent"]
     trig = "PATROL" if is_patrol_only else f"MSG({len(incoming_batch)})"

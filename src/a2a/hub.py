@@ -250,6 +250,8 @@ class RoleRuntime:
                 finally:
                     self.hub.mark_active_turn(self.task_id, self.role, False)
 
+                task = self.hub.resolve_task_by_id(self.task_id) or task
+
                 if self.role == "coordinator" and isinstance(res, dict) and res.get("interrupted"):
                     turn_humans = [m for m in batch if m.get("source") == "human" and not m.get("control_cmd")]
                     seen_u = {str(m.get("message_id") or "") for m in self.unreplied_human_msgs if m.get("message_id")}
@@ -283,13 +285,14 @@ class RoleRuntime:
                 elif core.is_worker_role(self.role) and isinstance(res, dict) and res.get("ok") and res.get("reply"):
                     # Same-host worker finished autonomous turn -> wake Coordinator in-process (0 Feishu spam!)
                     has_human = any(m.get("source") == "human" for m in batch)
-                    if not has_human:
+                    if (not has_human) or (str(res.get("reply_to") or "").lower() == "coordinator"):
+                        delivery = "已在飞书群回复绿卡" if has_human else "已静默完成本轮执行（未刷飞书群）"
                         self.hub.dispatch_in_process_handoff(
                             task,
                             from_role=self.role,
                             to_role="coordinator",
                             body=(
-                                f"[同机 {self.role} 已静默完成本轮执行（未刷飞书群），请亲读 state.md 与真实产物并由你统一发蓝卡同步精炼进展]\n\n"
+                                f"[同机 {self.role} {delivery}，请亲读 state.md 与真实产物并由你统一发蓝卡同步精炼进展]\n\n"
                                 + str(res["reply"])
                             ),
                             tag="WORKER_DONE_LOCAL",

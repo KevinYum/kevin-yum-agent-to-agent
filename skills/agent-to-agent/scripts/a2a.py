@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Thin entrypoint shim into kevin-yum-agent-to-agent/src/a2a/botmux.py."""
+"""Thin CLI entrypoint, including publish-artifact, into src/a2a/botmux.py."""
 from __future__ import annotations
 
 from pathlib import Path

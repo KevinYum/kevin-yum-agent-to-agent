@@ -95,7 +95,15 @@ python3 "$A2A" say <query> --body "现在进度如何？" --wait 90
 # 6. 单测与语音测试
 python3 -m unittest discover -s tests -p "test_*.py" -v
 python3 "$A2A" transcribe-audio /path/to/sample.opus
+
+# 7. 发布产物到飞书 A2A 产物/YYYY-MM-DD/
+python3 "$A2A" publish-artifact /path/to/report.md --name "调研报告"
+python3 "$A2A" publish-artifact /path/to/report.pdf --date 2026-12-04
 ```
+
+飞书模式下，所有面向用户的报告/调研产物必须先发布，再在卡片附真实飞书链接，严禁只给本机路径。`publish-artifact` 使用 user 身份；`.md` 导入云文档，其他格式上传文件；默认本机日期，根/日期目录 token 缓存在 `tasks/.artifact-folders.json`（全局 `--root` / `A2A_TASKS_ROOT` 可覆盖，不入 Git）。同目录批量导入串行执行；若导入仍在处理中，按报错提示查询原 ticket，不重复上传。`--mode local` 不强制发布，保持零飞书调用。
+
+同机交棒不依赖 Bot 自发卡片的 WebSocket 回声：人类或 `say` 触发 Worker 后，即使已回复绿卡，只要回复目标是 Coordinator，仍由 Hub 直接唤醒；同轮 `attach-role` 后先刷新 manifest 再派活。
 
 ### 飞书群内快捷命令
 - 直接发文字 / 🎤 语音：发给 Coordinator（连发自动打断前轮，`<300ms` 贴 `OnIt` 表情、完成自动取消）

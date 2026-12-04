@@ -1,6 +1,6 @@
 ---
 name: agent-to-agent
-description: Coordinate multi-role engineering tasks and persistent Devbox concierge rooms (1 Coordinator + 0..N hot-pluggable Workers + 0..1 Auditor) across Mac and BOE-CN Devbox over Feishu (single host-wide WebSocket Hub `a2a_hub`, 0 per-room polling, Feishu voice ASR via `speech_to_text`, instant `OnIt` reaction ACK/clear, zero-debounce Coordinator preemption with `user_input` ACK, `/new` context reset) or zero-Feishu local file bus (`--mode local`). Backed by repo `~/workspace/kevin-yum-agent-to-agent` (tasks stored under gitignored `<repo>/tasks/`). Use whenever the user asks for a2a / agent-to-agent coordination, Feishu voice/text rooms, checking or syncing running A2A tasks (`list`/`inspect`/`say`), dynamically attaching Workers (`attach-role`), or starting/restarting the single host Hub (`hub`).
+description: Coordinate multi-role engineering tasks and persistent Devbox concierge rooms (1 Coordinator + 0..N hot-pluggable Workers + 0..1 Auditor) across Mac and BOE-CN Devbox over Feishu (single host-wide WebSocket Hub `a2a_hub`, 0 per-room polling, Feishu voice ASR via `speech_to_text`, instant `OnIt` reaction ACK/clear, zero-debounce Coordinator preemption with `user_input` ACK, `/new` context reset) or zero-Feishu local file bus (`--mode local`). Backed by repo `~/workspace/kevin-yum-agent-to-agent` (tasks stored under its gitignored `tasks/`). Use whenever the user asks for a2a / agent-to-agent coordination, Feishu voice/text rooms, checking or syncing running A2A tasks (`list`/`inspect`/`say`), publishing reports to Feishu Drive (`publish-artifact`), dynamically attaching Workers (`attach-role`), or starting/restarting the single host Hub (`hub`).
 ---
 
 # agent-to-agent（单主机 WebSocket Hub 跨机多角色协同协议）
@@ -41,7 +41,7 @@ description: Coordinate multi-role engineering tasks and persistent Devbox conci
 
 1. **业务 Skill 双加载**：工程 Task 命中 [skill-playbooks/README.md](skill-playbooks/README.md)（如 `rl-case-creator`、`mock-service-development`）时，同时加载对应 playbook 与业务 Skill 原文，原样遵守其汇报与清理要求。
 2. **严禁私自建群**：新建独立 A2A 任务群必须先发极简 Step 0 确认单（中文群名、拓扑、首条目标），获用户明确确认后再 `summon --yes-user-confirmed`。
-3. **卡片精简铁律**：一屏扫清，表格 ≤ 4 列且单 cell ≤ 15–20 字，详尽明细落盘 `.md` 附短链接。
+3. **卡片精简与产物交付铁律**：一屏扫清，表格 ≤ 4 列且单 cell ≤ 15–20 字。飞书模式下，所有面向用户的报告/调研产物必须先用 `publish-artifact` 发布到飞书云空间 `A2A 产物/<YYYY-MM-DD>/`，在卡片附真实可点击飞书文档/文件链接，严禁只给本机路径；`--mode local` 保持零飞书调用。
 4. **已知模型防呆**：`claude-code` 仅限 `mac` 经 `claude-proxy` 且全程用软件工程 QA 话术；`codex` Worker 决策首句自动注入反过度防御提醒；同仓并行只用原生 `git worktree`（禁桌面 MCP `create_worktree`）。
 5. **6 类不可逆红线停等确认**：① 未预批准合入 `main`；② 改白名单外外部/上游仓；③ `force-push`/改写历史；④ 删远端分支或共享基础镜像/他人资源；⑤ 改密钥/凭据/安全配置；⑥ 改 `protected_paths` 或向本群外发消息。
 
@@ -77,9 +77,16 @@ python3 "$A2A" list --active --all-hosts
 python3 "$A2A" inspect <task_id|slug|中文群名关键词>
 python3 "$A2A" say <query> --body "现在进度如何？" --wait 90
 
+# 发布面向用户的报告（.md 导入云文档，其他格式上传文件）
+python3 "$A2A" publish-artifact /path/to/report.md --name "调研报告"
+# 可指定归档日期；默认本机日期
+python3 "$A2A" publish-artifact /path/to/report.pdf --date 2026-12-04
+
 # 结项清理与归档（一次性工程 Task）
 python3 "$A2A" close <task_id> --merge-to-devbox --kill-tmux
 ```
+
+`publish-artifact` 使用 `lark-cli --as user`，自动查找/创建云空间根文件夹 `A2A 产物` 与日期子目录，并返回 JSON 中的 `url`。根/日期目录 token 缓存于 `tasks/.artifact-folders.json`（随全局 `--root` / `A2A_TASKS_ROOT`，仅本机运行态、不入 Git）。发布前读取 `lark-drive` / `lark-doc` 对应导入规范；同目录批量导入串行执行。若 CLI 返回导入处理中，按提示查询原 ticket，不重复上传；权限错误按 `lark-shared` 处理，不自动切身份。
 
 ---
 

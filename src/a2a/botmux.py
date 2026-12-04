@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime
 import fcntl
 import fnmatch
 import html
@@ -894,12 +894,13 @@ def classify_incoming_message(
     }
 
 
-def run_lark_json(argv: list[str], *, check: bool = True) -> dict:
+def run_lark_json(argv: list[str], *, check: bool = True, cwd: Path | None = None) -> dict:
     proc = subprocess.run(
         ["lark-cli", *argv],
         env=enriched_env(),
         text=True,
         capture_output=True,
+        cwd=cwd,
     )
     out = proc.stdout.strip() or proc.stderr.strip()
     try:
@@ -3093,6 +3094,11 @@ def main() -> None:
     parser.add_argument("--root", type=Path, default=default_tasks_root(), help="Local tasks root directory.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
+    p_artifact = sub.add_parser("publish-artifact", help="Publish a report/file to Feishu Drive A2A artifacts/YYYY-MM-DD and return its URL.")
+    p_artifact.add_argument("file", type=Path, help="Local artifact (.md imports as a cloud document; other files upload as-is).")
+    p_artifact.add_argument("--name", default="", help="Cloud document title or uploaded filename.")
+    p_artifact.add_argument("--date", type=date.fromisoformat, default=None, help="Archive date YYYY-MM-DD (default: local date).")
+
     p_plan = sub.add_parser("plan", help="Step 0 pre-summon topology validation & preflight confirmation card (read-only).")
     p_plan.add_argument("name", help="Task short slug.")
     p_plan.add_argument("--chat-name", default="", help="Chinese Feishu group title (auto-prefixed with '[A2A] ').")
@@ -3231,6 +3237,12 @@ def main() -> None:
     args = parser.parse_args()
     args.root = args.root.expanduser().resolve()
     try:
+        if args.cmd == "publish-artifact":
+            from a2a.artifacts import publish_artifact
+
+            result = publish_artifact(args.file, root=args.root, name=args.name, archive_date=args.date)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return
         if args.cmd == "hub":
             cmd_hub(args)
             return

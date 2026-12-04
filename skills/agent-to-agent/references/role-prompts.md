@@ -2,6 +2,8 @@
 
 > 本参考文件定义 `agent-to-agent-botmux` 的启动前确认单、单 Bot 飞书群消息协议头、以及 Coordinator / Worker / Optional Auditor 的首轮开机与持续续跑模板。
 
+**全角色产物交付约束（含原生 resume 续轮）**：飞书模式下，所有面向用户的报告/调研产物必须先用 `python3 ~/.agents/skills/agent-to-agent/scripts/a2a.py publish-artifact <文件>` 发布到飞书云空间 `A2A 产物/<YYYY-MM-DD>/`，在回复卡片附真实可点击飞书链接，严禁只给本机路径。`.md` 转云文档，其他文件上传；local 模式保持零飞书调用。
+
 ---
 
 ## 0. Step 0 启动前确认单（Pre-Summon Confirmation Gate，必经步骤）

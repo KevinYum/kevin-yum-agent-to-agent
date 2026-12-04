@@ -2028,5 +2028,125 @@ class TestA2ABotmux(unittest.TestCase):
                 self.assertIsNone(core.classify_incoming_message(fake_msg, task_id=tid, for_role=r, bot_app_id=core.DEFAULT_BOT_APP_ID))
 
 
+class TestArtifactDeliveryAndHandoffs(unittest.TestCase):
+    def make_task(self, root: Path, *, worker_enabled: bool = True) -> Path:
+        task_dir = root / "20261204_1800_handoff"
+        task_id = "t_handoff"
+        manifest = {
+            "schema_version": 2,
+            "mode": "feishu_single_bot",
+            "bus_driver": "hub",
+            "task_id": task_id,
+            "initial_slug": task_dir.name,
+            "status": "active",
+            "autonomy": "branch_and_mr",
+            "description": "handoff test",
+            "feishu": {"chat_id": "oc_handoff"},
+            "roles": {
+                "coordinator": core.validate_role_spec("coordinator", "codex", "BOE-CN", "tcc-sol", task_id),
+                "worker": core.validate_role_spec("worker", "codex" if worker_enabled else "none", "BOE-CN", "", task_id),
+                "auditor": core.validate_role_spec("auditor", "codex", "BOE-CN", "tcc-sol", task_id),
+            },
+            "repos": [],
+            "protected_paths": [],
+            "files": dict(core.DEFAULT_FILES),
+            "created_at": core.now_iso(),
+            "updated_at": core.now_iso(),
+        }
+        core.init_task_files_locally(task_dir, manifest)
+        return task_dir
+
+    def test_worker_human_reply_wakes_coordinator(self) -> None:
+        """Human/say Worker replies used to miss handoff because bot cards have no WS echo."""
+        for role in ("worker", "worker-research"):
+            for source, reply_to, expected in (
+                ("human", "coordinator", True),
+                ("human", "COORDINATOR", True),
+                ("human", "user", False),
+                ("agent", "coordinator", True),
+            ):
+                with self.subTest(role=role, source=source, reply_to=reply_to), tempfile.TemporaryDirectory() as temp_dir:
+                    root = Path(temp_dir)
+                    self.make_task(root)
+                    task = core.find_task(root, "t_handoff")
+                    task["_manifest"]["roles"][role] = dict(task["_manifest"]["roles"]["worker"])
+                    core.save_manifest(task)
+                    hub = hub_mod.A2AHub(root, host_kind="BOE-CN")
+                    runtime = hub_mod.RoleRuntime(hub, "t_handoff", role)
+                    runtime.queue.append({"source": source, "body": "report progress"})
+                    recipient = mock.Mock()
+                    with (
+                        mock.patch.object(bridge, "execute_role_turn", return_value={"ok": True, "reply": "ready", "reply_to": reply_to}),
+                        mock.patch.object(hub, "get_runtime", return_value=recipient) as get_runtime,
+                    ):
+                        runtime._drain_loop()
+                    if expected:
+                        get_runtime.assert_called_once_with("t_handoff", "coordinator")
+                        recipient.enqueue.assert_called_once()
+                        body = recipient.enqueue.call_args.args[0]["body"]
+                        self.assertIn("已在飞书群回复绿卡" if source == "human" else "未刷飞书群", body)
+                    else:
+                        recipient.enqueue.assert_not_called()
+
+    def test_coordinator_handoff_uses_roles_attached_during_turn(self) -> None:
+        """Same-turn attach-role used a stale manifest, dropping the first dispatch."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            self.make_task(root, worker_enabled=False)
+            hub = hub_mod.A2AHub(root, host_kind="BOE-CN")
+            runtime = hub_mod.RoleRuntime(hub, "t_handoff", "coordinator")
+            runtime.queue.append({"source": "human", "body": "attach a worker and dispatch"})
+
+            def attach_during_turn(*args, **kwargs):
+                task = core.find_task(root, "t_handoff")
+                task["_manifest"]["roles"]["worker-new"] = core.validate_role_spec("worker-new", "codex", "BOE-CN", "", "t_handoff")
+                core.save_manifest(task)
+                return {"ok": True, "reply": "D-001: do the work", "reply_to": "worker-new"}
+
+            recipient = mock.Mock()
+            with (
+                mock.patch.object(bridge, "execute_role_turn", side_effect=attach_during_turn),
+                mock.patch.object(hub, "get_runtime", return_value=recipient) as get_runtime,
+            ):
+                runtime._drain_loop()
+            get_runtime.assert_called_once_with("t_handoff", "worker-new")
+            recipient.enqueue.assert_called_once()
+            self.assertEqual(recipient.enqueue.call_args.args[0]["body"], "D-001: do the work")
+
+    def test_all_feishu_role_kickoffs_require_published_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            task_dir = self.make_task(root)
+            manifest = core.find_task(root, "t_handoff")["_manifest"]
+            for worker_enabled in (True, False):
+                manifest["roles"]["worker"]["enabled"] = worker_enabled
+                for role in ("coordinator", "worker", "worker-research", "auditor"):
+                    with self.subTest(worker_enabled=worker_enabled, role=role):
+                        prompt = bridge.build_kickoff_preamble(manifest, role, task_dir)
+                        self.assertIn("publish-artifact", prompt)
+                        self.assertIn("严禁只给本机路径", prompt)
+                        manifest["mode"] = "local_files"
+                        self.assertNotIn("publish-artifact", bridge.build_kickoff_preamble(manifest, role, task_dir))
+                        manifest["mode"] = "feishu_single_bot"
+
+    def test_resumed_roles_receive_artifact_delivery_rule(self) -> None:
+        for role in ("coordinator", "worker", "auditor"):
+            for mode in ("feishu_single_bot", "local_files"):
+                with self.subTest(role=role, mode=mode), tempfile.TemporaryDirectory() as temp_dir:
+                    root = Path(temp_dir)
+                    task_dir = self.make_task(root)
+                    task = core.find_task(root, "t_handoff")
+                    task["_manifest"]["mode"] = mode
+                    task["_manifest"]["roles"][role]["cli_session_id"] = "existing-session"
+                    core.save_manifest(task)
+                    with (
+                        mock.patch.object(bridge, "run_codex_turn", return_value=("existing-session", "FEISHU_POST: SKIP\nDone")) as run,
+                        mock.patch.object(core, "send_role_feishu_message"),
+                    ):
+                        bridge.execute_role_turn(task_dir, role, [{"source": "agent", "from_role": "coordinator", "body": "continue"}])
+                    prompt = run.call_args.args[2]
+                    self.assertEqual("publish-artifact" in prompt, mode == "feishu_single_bot")
+
+
 if __name__ == "__main__":
     unittest.main()
