@@ -206,7 +206,7 @@ def build_kickoff_preamble(manifest: dict, role: str, task_dir: Path) -> str:
         "- 【汇报可读性与精炼格式铁律（必守，反啰嗦、反刷屏）】：\n"
         "  - 严格遵守本任务所涉业务 Skill（及对应 `skill-playbooks/<skill>.md`）的 SOP 与汇报格式（如 `rl-case-creator` 的 3 行 `> **【Skill 状态】**` 引用块与 S5R 同口径双表）：凡业务 Skill 已明确规定闭环流程的事项（如 Mock/CLI 缺陷修完提 MR 过 CI 换不可变镜像 digest），直接决策推进，绝不把标准流程抛给用户裁定；\n"
         "  - **飞书卡片篇幅与单元格红线（用户不会点展开）**：整卡保持一屏可读，**表格 ≤ 4 列且单个 cell ≤ 15–20 字**，严禁在一个 cell 里塞长句或多条说明；需用户拍板的事项改用简短分点（每点 1–2 行、选项明确），明细放 `.md` 用短链接引用。\n"
-        "  - 每次汇报保持极简可读：① 按对应 `skill-playbooks/<skill>.md` 与业务 Skill 原样输出 `【Skill 状态】` 声明块；② 紧凑进度表（S5R 准出期按同口径双表）；③ **必留 1 行极简模型可用性/错误率（严禁省略，也严禁堆原始日志或展开写同机其他任务流水账）**，格式：`模型可用性：Worker 0% err · Solver 0% err · Judge 429 5.5%（428/503 0%）`（仅当某通道 err > 10% 或出现 428/503/401 时附 1 句预警）；④ 待审 MR / 进行中 MR 两栏。\n"
+        "  - 每次汇报保持极简可读：① 按对应 `skill-playbooks/<skill>.md` 与业务 Skill 原样输出 `【Skill 状态】` 声明块；② 紧凑进度表（S5R 准出期按同口径双表）；③ **必留 1 行模型健康摘要**：读取本任务 `model-health.jsonl`，区分显式失败与 fair-share/排队/重连，附纯模型慢步峰值与 >45s 步数（Claude 为整轮兜底），无数据写 N/A，不把被打断轮次算模型错误；如 `模型可用性：Worker 0% err · FS/排队/重连 1/2/1 · 慢步峰值 62s（>45s 1步）· Solver/Judge N/A`，不堆原始日志或无关任务；④ 待审 MR / 进行中 MR 两栏。\n"
         "- 【飞书群发送与路由规则（必守）】：\n"
         "  1. 第一行写 `FEISHU_POST: SEND` 或 `FEISHU_POST: SKIP`：若是 15 分钟定时巡检或收到 Auditor 单向意见卡，经核实无需立刻下发新 `D-xxx` 也无新阶段完成/待审 MR，只更本机 `coordinator-log.md` 一行并输出 `FEISHU_POST: SKIP`（**绝不专门发卡片回复、反驳或寒暄 Auditor**）；凡有实质新决策、阶段完成/Ready MR 或回复用户提问，写 `FEISHU_POST: SEND`。\n"
         "  2. 当 `FEISHU_POST: SEND` 时，第二行写明下一跳目标（仅限 `@worker` 或 `@user`，**不再 `@auditor` 对话**）：\n"
@@ -229,7 +229,7 @@ def build_patrol_prompt(role: str, patrol_minutes: float) -> str:
     return (
         f"[定时主动巡检唤醒 · 每 {int(patrol_minutes)} 分钟] 请执行 Coordinator 主动巡检：\n"
         "1. 亲自检查 Worker 真实进展（`state.md`、真实 `diff`/产物、MR 与 CI 状态、会话是否卡死/空转/低并发）及任何未处理的审计问题；\n"
-        "2. 核查本任务（Worker / Solver / Judge）模型可用性与错误率，在汇报中**固定保留 1 行极简摘要**（如 `模型可用性：Worker 0% err · Solver 0% err · Judge 429 5.5%（428/503 0%）`；严禁省略，也严禁堆砌原始计数或展开汇报同机无关任务，仅当错误率 >10% 或出现 428/503/401 时附 1 句处理建议）；\n"
+        "2. 读取本任务 `model-health.jsonl` 并核查 Worker / Solver / Judge 实际日志，**固定保留 1 行模型健康摘要**：显式错误率（排除 interrupted 轮次）+ fair-share/排队/重连次数 + 纯模型慢步峰值及 >45s 步数（Claude 整轮兜底），无数据写 N/A；成功轮次也可能排队或重连，慢步不直接等同限流，严禁只凭 exit=0 报全健康；仅异常时附 1 句处理建议，不堆日志或无关任务；\n"
         "3. 向本机 `coordinator-log.md` 追加一行巡检台账（含模型健康摘要）；\n"
         "4. 自判是否发群与暂停：若一切正常推进中、无增量风险、无模型高频报错、无需下发新 `D-xxx` 且无新完成里程碑/待审 MR，首行写 `FEISHU_POST: SKIP` 保持群静默；"
         "若判定**全部完成待用户验收**则写 `FEISHU_POST: SEND` + `TASK_STATE: DONE_PAUSED`（自动暂停巡检、保留随时答复用户）；"
@@ -380,6 +380,127 @@ def _unpack_turn_result(raw_res: tuple) -> tuple[str, str, dict]:
     }
 
 
+class ModelHealth:
+    slow_wait_threshold_sec = 45.0
+
+    def __init__(self) -> None:
+        self.started_at = time.monotonic()
+        self.wait_started_at: float | None = self.started_at
+        self.active_tools: set[str] = set()
+        self.max_model_wait_sec = 0.0
+        self.slow_wait_count = 0
+        self.error_queue_events = dict.fromkeys(
+            ("fair_share", "queue", "reconnect", "http_4xx_5xx", "timeout", "total"), 0
+        )
+        self.error_queue_events["samples"] = []
+
+    def observe_signal(self, text: str) -> None:
+        patterns = {
+            "fair_share": r"\bfair[ _-]share\b",
+            "queue": r"\b(?:queue|queued|rate[ _-]limit(?:ed|ing)?|too many requests|overloaded)\b",
+            "reconnect": r"\b(?:reconnecting|reconnect|stream_error)\b",
+            "http_4xx_5xx": r"\b(?:429|428|503|502|504)\b",
+            "timeout": r"\b(?:timed out|timeout)\b",
+        }
+        matched = [name for name, pattern in patterns.items() if re.search(pattern, text, re.IGNORECASE)]
+        if not matched:
+            return
+        self.error_queue_events["total"] += 1
+        for name in matched:
+            self.error_queue_events[name] += 1
+        samples = self.error_queue_events["samples"]
+        if len(samples) < 5:
+            samples.append(" ".join(text.split())[:300])
+
+    def _end_wait(self, now: float) -> None:
+        if self.wait_started_at is not None:
+            elapsed = now - self.wait_started_at
+            self.max_model_wait_sec = max(self.max_model_wait_sec, elapsed)
+            self.slow_wait_count += int(elapsed > self.slow_wait_threshold_sec)
+            self.wait_started_at = None
+
+    def observe_event(self, event: dict) -> None:
+        now = time.monotonic()
+        event_type = str(event.get("type") or event.get("event") or "").lower()
+        item = event.get("item") or {}
+        step = event.get("step_update") or {}
+        tool_id = ""
+        tool_done = False
+        if event_type in ("item.started", "item.updated", "item.completed") and item.get("type") in (
+            "command_execution", "mcp_tool_call", "dynamic_tool_call", "web_search", "file_change",
+        ):
+            tool_id = str(item.get("id") or item["type"])
+            tool_done = event_type == "item.completed"
+        elif event_type == "step_update" and step.get("step_type") not in (None, "", "user_input", "agent_response"):
+            tool_id = str(step.get("step_index", step["step_type"]))
+            tool_done = str(step.get("state") or "").upper() in ("DONE", "ERROR", "FAILED", "CANCELLED")
+        if tool_id:
+            if tool_done:
+                if tool_id in self.active_tools:
+                    self.active_tools.remove(tool_id)
+                    if not self.active_tools:
+                        self.wait_started_at = now
+            else:
+                self._end_wait(now)
+                self.active_tools.add(tool_id)
+            return
+        if event_type in ("turn.completed", "turn.failed", "result"):
+            self._end_wait(now)
+        elif event_type == "step_update" and step.get("step_type") == "agent_response" and step.get("state") == "DONE":
+            self._end_wait(now)
+            if not self.active_tools:
+                self.wait_started_at = now
+        signal_fields = ("message", "error", "status", "code", "status_code", "reason")
+        if event_type in ("error", "stream_error", "status", "warning", "reconnect", "reconnecting", "turn.failed"):
+            signal_text = {key: event[key] for key in signal_fields if key in event}
+            self.observe_signal(event_type + " " + json.dumps(signal_text, ensure_ascii=False))
+        elif event_type == "result":
+            result = event.get("result") or {}
+            if isinstance(result, dict) and result.get("error"):
+                self.observe_signal(str(result["error"]))
+        elif event_type == "step_update" and step.get("error"):
+            self.observe_signal(str(step["error"]))
+
+    def finish(self) -> dict:
+        now = time.monotonic()
+        self._end_wait(now)
+        return {
+            "duration_sec": round(now - self.started_at, 3),
+            "error_queue_events": self.error_queue_events,
+            "max_model_wait_sec": round(self.max_model_wait_sec, 3),
+            "slow_wait_count": self.slow_wait_count,
+            "slow_wait_threshold_sec": self.slow_wait_threshold_sec,
+        }
+
+
+def drain_stderr(proc: subprocess.Popen, lines: list[str]) -> None:
+    assert proc.stderr is not None
+    for line in proc.stderr:
+        lines.append(line.rstrip())
+
+
+def append_model_health(task_dir: Path, manifest: dict, role: str, spec: dict, meta: dict, started_at: float) -> None:
+    health = meta.get("model_health")
+    if health is None:
+        fallback = ModelHealth()
+        fallback.started_at = started_at
+        fallback.wait_started_at = started_at if spec["agent"] == "claude-code" else None
+        health = fallback.finish()
+    record = {
+        "ts": core.now_iso(),
+        "task_id": manifest["task_id"],
+        "role": role,
+        "agent": spec["agent"],
+        "model_route": spec.get("model_route", ""),
+        "exit_code": meta.get("exit_code", 0),
+        "ok": not (meta.get("error") or meta.get("interrupted") or meta.get("exit_code")),
+        "interrupted": bool(meta.get("interrupted")),
+        **health,
+    }
+    with (task_dir / "model-health.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
 def send_role_error_alert(
     chat_id: str,
     *,
@@ -390,6 +511,7 @@ def send_role_error_alert(
     detail: str = "",
     session_id: str = "",
     exit_code: int | None = None,
+    error_kind: str = "",
 ) -> dict | None:
     """Best-effort red Feishu alert card whenever any role (coordinator / worker-* / auditor) fails."""
     if not chat_id:
@@ -406,7 +528,10 @@ def send_role_error_alert(
     detail_clean = str(detail or "").strip()
     if detail_clean and detail_clean != summary_clean:
         lines.append(f"```\n{detail_clean[:900]}\n```")
-    lines.append("- **建议**：查看对应主机日志或重发指令/使用 `/new` 重置上下文。")
+    if error_kind == "claude_safeguard_refusal":
+        lines.append("- **建议**：核查服务返回的拒答说明；已归档并清空失效会话，本轮不自动重试，下次自然调用将开启新会话。")
+    else:
+        lines.append("- **建议**：查看对应主机日志或重发指令/使用 `/new` 重置上下文。")
     try:
         return core.send_role_feishu_message(
             chat_id,
@@ -430,7 +555,8 @@ def run_codex_turn(
     session_id: str,
     *,
     interrupt_event: threading.Event | None = None,
-) -> tuple[str, str] | tuple[str, str, dict]:
+) -> tuple[str, str, dict]:
+    health = ModelHealth()
     with tempfile.NamedTemporaryFile(prefix="a2a-codex-last-", suffix=".txt", delete=False) as tf:
         last_msg_file = Path(tf.name)
     try:
@@ -466,7 +592,7 @@ def run_codex_turn(
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE,
             env=core.enriched_env(),
             cwd=str(workdir),
             text=True,
@@ -487,6 +613,7 @@ def run_codex_turn(
                 except ValueError:
                     continue
                 if isinstance(evt, dict):
+                    health.observe_event(evt)
                     cand = evt.get("thread_id") or evt.get("session_id") or (evt.get("payload") or {}).get("id")
                     if isinstance(cand, str) and UUID_RE.fullmatch(cand.strip()):
                         state["sid"] = cand.strip()
@@ -495,14 +622,17 @@ def run_codex_turn(
                     if ev_t in ("error", "turn.failed"):
                         emsg = (
                             evt.get("message")
-                            or (evt.get("error") or {}).get("message")
+                            or ((evt.get("error") or {}).get("message") if isinstance(evt.get("error"), dict) else "")
                             or (evt.get("error") if isinstance(evt.get("error"), str) else "")
                         )
                         if isinstance(emsg, str) and emsg.strip():
                             state["error_msgs"].append(emsg.strip())
 
         reader = threading.Thread(target=_drain, daemon=True)
+        stderr_lines: list[str] = []
+        stderr_reader = threading.Thread(target=drain_stderr, args=(proc, stderr_lines), daemon=True)
         reader.start()
+        stderr_reader.start()
         interrupted = False
         while proc.poll() is None:
             if (interrupt_event is not None and interrupt_event.is_set()) or STOP_REQUESTED:
@@ -512,6 +642,12 @@ def run_codex_turn(
             time.sleep(0.15)
         rc = proc.wait()
         reader.join(timeout=3.0)
+        stderr_reader.join(timeout=3.0)
+        for line in stderr_lines:
+            health.observe_signal(line)
+        health_result = health.finish()
+        if proc.stderr is not None:
+            proc.stderr.close()
         if proc.stdout is not None:
             try:
                 proc.stdout.close()
@@ -519,14 +655,17 @@ def run_codex_turn(
                 pass
         discovered_sid = state["sid"]
         if interrupted:
-            meta = {"interrupted": True, "user_input_committed": False, "last_user_input_step_index": -1}
+            meta = {
+                "interrupted": True, "user_input_committed": False, "last_user_input_step_index": -1,
+                "exit_code": rc, "model_health": health_result,
+            }
             return discovered_sid, "", meta
         reply = last_msg_file.read_text(encoding="utf-8").strip() if last_msg_file.is_file() else ""
         err_msg = ""
         err_detail = ""
         if rc != 0:
             err_msg = (state["error_msgs"][-1] if state["error_msgs"] else f"codex exited with code {rc}")
-            err_detail = "\n".join(state["tail"][-10:])[:1200]
+            err_detail = "\n".join(stderr_lines[-10:] or state["tail"][-10:])[:1200]
         elif state["error_msgs"] and not reply:
             err_msg = state["error_msgs"][-1]
             err_detail = "\n".join(state["tail"][-10:])[:1200]
@@ -540,16 +679,28 @@ def run_codex_turn(
             "exit_code": rc,
             "error": err_msg,
             "error_detail": err_detail,
+            "model_health": health_result,
         }
-        if interrupt_event is not None or err_msg:
-            return discovered_sid, final_reply, meta
-        return discovered_sid, final_reply
+        return discovered_sid, final_reply, meta
     finally:
         if last_msg_file.exists():
             last_msg_file.unlink()
 
 
-def run_claude_proxy_turn(workdir: Path, prompt: str, session_id: str, model_route: str = "claude-proxy:opus") -> tuple[str, str]:
+def detect_claude_safeguard_refusal(text: str) -> bool:
+    """Recognize provider refusal notices even when the CLI reports success."""
+    normalized = " ".join(text.casefold().replace("\u2019", "'").split())
+    return any(marker in normalized for marker in (
+        "safeguards flagged this session",
+        "[frontier_llm]",
+        "can't respond to your last message",
+        "try rephrasing the request in a new session",
+        "anthropic.com/legal/aup",
+        "support.claude.com/en/articles/8106465",
+    ))
+
+
+def run_claude_proxy_turn(workdir: Path, prompt: str, session_id: str, model_route: str = "claude-proxy:opus") -> tuple[str, str, dict]:
     if core.current_host_kind() != "mac":
         raise RuntimeError("claude-code is strictly forbidden outside mac")
     claude_proxy = Path.home() / ".local/bin/claude-proxy"
@@ -565,6 +716,7 @@ def run_claude_proxy_turn(workdir: Path, prompt: str, session_id: str, model_rou
         cmd.extend(["--resume", session_id])
     cmd.append(prompt)
 
+    health = ModelHealth()
     proc = subprocess.run(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -588,22 +740,32 @@ def run_claude_proxy_turn(workdir: Path, prompt: str, session_id: str, model_rou
         reply = out
     err_msg = ""
     err_detail = ""
-    if proc.returncode != 0 or is_json_error:
+    error_kind = ""
+    refusal_text = "\n".join(part for part in (reply, proc.stderr) if part)
+    if detect_claude_safeguard_refusal(refusal_text):
+        error_kind = "claude_safeguard_refusal"
+        err_msg = "Claude safeguard refusal; turn not completed"
+        err_detail = refusal_text[:1200]
+    elif proc.returncode != 0 or is_json_error:
         err_detail = (proc.stderr or reply or out)[:1200]
         err_msg = (reply if is_json_error and reply else f"claude-proxy exited with code {proc.returncode}")
+    for line in proc.stderr.splitlines():
+        health.observe_signal(line)
+    if is_json_error:
+        health.observe_signal(reply)
     if proc.returncode != 0 and not reply:
         reply = f"FEISHU_POST: SEND\n⚠️ claude-proxy exited with code {proc.returncode}:\n```\n{err_detail}\n```"
     final_reply = reply or "(completed turn)"
-    if err_msg:
-        return discovered_sid, final_reply, {
-            "interrupted": False,
-            "user_input_committed": True,
-            "last_user_input_step_index": -1,
-            "exit_code": proc.returncode,
-            "error": err_msg,
-            "error_detail": err_detail,
-        }
-    return discovered_sid, final_reply
+    return discovered_sid, final_reply, {
+        "interrupted": False,
+        "user_input_committed": True,
+        "last_user_input_step_index": -1,
+        "exit_code": proc.returncode,
+        "error": err_msg,
+        "error_detail": err_detail,
+        "error_kind": error_kind,
+        "model_health": health.finish(),
+    }
 
 
 def run_agy_cli_turn(
@@ -614,13 +776,14 @@ def run_agy_cli_turn(
     *,
     interrupt_event: threading.Event | None = None,
     last_user_input_step_index: int = -1,
-) -> tuple[str, str] | tuple[str, str, dict]:
+) -> tuple[str, str, dict]:
     """Run one `agy -p` turn using `--output-format stream-json` with deterministic `user_input` ACK tracking.
 
     When `interrupt_event` is supplied, listens for preemption and interrupts via SIGINT on the
     process group, reporting exact `user_input_committed` (True iff `step_type=="user_input"`
     reached `state=="DONE"` with `step_index > last_user_input_step_index`).
     """
+    health = ModelHealth()
     cmd = ["agy", "-p", prompt, "--output-format", "stream-json", "--dangerously-skip-permissions"]
     if model_route.startswith("agy-cli:") and model_route.split(":", 1)[1].strip():
         cmd.extend(["--model", model_route.split(":", 1)[1].strip()])
@@ -662,6 +825,7 @@ def run_agy_cli_turn(
                 continue
             if not isinstance(evt, dict):
                 continue
+            health.observe_event(evt)
             cid = (
                 evt.get("conversation_id")
                 or evt.get("conversationId")
@@ -699,7 +863,10 @@ def run_agy_cli_turn(
                     state["reply"] = txt
 
     reader = threading.Thread(target=_drain_stdout, daemon=True)
+    stderr_lines: list[str] = []
+    stderr_reader = threading.Thread(target=drain_stderr, args=(proc, stderr_lines), daemon=True)
     reader.start()
+    stderr_reader.start()
 
     interrupted = False
     while proc.poll() is None:
@@ -711,17 +878,13 @@ def run_agy_cli_turn(
 
     rc = proc.wait()
     reader.join(timeout=3.0)
-    stderr_txt = ""
+    stderr_reader.join(timeout=3.0)
+    stderr_txt = "\n".join(stderr_lines).strip()
+    for line in stderr_lines:
+        health.observe_signal(line)
+    health_result = health.finish()
     if proc.stderr is not None:
-        try:
-            stderr_txt = proc.stderr.read().strip()
-        except Exception:
-            stderr_txt = ""
-        finally:
-            try:
-                proc.stderr.close()
-            except Exception:
-                pass
+        proc.stderr.close()
     if proc.stdout is not None:
         try:
             proc.stdout.close()
@@ -733,6 +896,8 @@ def run_agy_cli_turn(
         "interrupted": interrupted,
         "user_input_committed": bool(state["user_input_committed"]),
         "last_user_input_step_index": int(state["max_user_step_idx"]),
+        "exit_code": rc,
+        "model_health": health_result,
     }
     if interrupted:
         return discovered_sid, "", meta
@@ -755,9 +920,7 @@ def run_agy_cli_turn(
     meta["error"] = err_msg
     meta["error_detail"] = err_detail
     final_reply = reply or "(completed turn)"
-    if interrupt_event is not None or err_msg:
-        return discovered_sid, final_reply, meta
-    return discovered_sid, final_reply
+    return discovered_sid, final_reply, meta
 
 
 def write_local_worker_signal(task_dir: Path, summary: str, session_id: str) -> int:
@@ -1269,7 +1432,7 @@ def execute_role_turn(
                 "收到飞书任务群新消息，请在当前任务上下文中继续处理"
                 "（硬约束：① 一轮最多发 1 张清晰分点卡片，`append-decision` 禁加 `--post-feishu`；"
                 "② 每张对外汇报卡片**绝不可丢掉模型可用性/错误率**，固定保留 1 行极简格式："
-                "`模型可用性：Worker X% err · Solver Y% err · Judge 429 Z%（428/503 0%）`，严禁省略，也严禁堆原始数据或啰嗦汇报同机其他任务；"
+                "读取本任务 `model-health.jsonl`，报显式错误率（排除 interrupted）+ fair-share/排队/重连 + 慢步峰值及 >45s 步数（Claude 整轮兜底），Worker/Solver/Judge 无数据写 N/A，严禁只凭 exit=0 报全健康或堆无关任务日志；"
                 "③ **控制卡片篇幅（用户不会点展开）**：表格 ≤ 4 列且单 cell ≤ 15–20 字，长说明/拍板项改用简短分点列表，详情落盘 `.md` 附短链接；"
                 "④ 若任务已全部完成待用户验收请另起一行写 `TASK_STATE: DONE_PAUSED` 自动暂停空巡检；"
                 "若必须由用户拍板/补充输入才能继续请另起一行写 `TASK_STATE: NEED_INPUT` 自动暂停并发紫色卡片提醒用户；"
@@ -1292,6 +1455,7 @@ def execute_role_turn(
     actor_label = f"{agent}({spec.get('model_route', '')})@{spec.get('host', core.current_host_kind())}"
     exec_exc: Exception | None = None
     raw_res: tuple | None = None
+    turn_started_at = time.monotonic()
     try:
         if agent == "codex":
             if int_evt is not None:
@@ -1337,6 +1501,7 @@ def execute_role_turn(
         assert raw_res is not None
         new_sid, reply, turn_meta = _unpack_turn_result(raw_res)
 
+    append_model_health(task_dir, manifest, role, spec, turn_meta, turn_started_at)
     interrupted = bool(turn_meta.get("interrupted", False))
     user_input_committed = bool(turn_meta.get("user_input_committed", not interrupted))
     new_step_idx = int(turn_meta.get("last_user_input_step_index", -1))
@@ -1345,8 +1510,21 @@ def execute_role_turn(
 
     with core.registry_lock(root):
         task = core.find_task(root, task_dir.name)
-        if new_sid and new_sid != task["_manifest"]["roles"][role].get("cli_session_id"):
-            task["_manifest"]["roles"][role]["cli_session_id"] = new_sid
+        saved_spec = task["_manifest"]["roles"][role]
+        if turn_meta.get("error_kind") == "claude_safeguard_refusal":
+            for key in ("previous_session_ids", "flagged_session_ids"):
+                history = list(saved_spec.get(key) or [])
+                for refused_sid in dict.fromkeys((session_id, new_sid)):
+                    if refused_sid:
+                        history = [old_sid for old_sid in history if old_sid != refused_sid]
+                        history.append(refused_sid)
+                saved_spec[key] = history[-20:]
+            saved_spec["cli_session_id"] = ""
+            core.save_manifest(task)
+            if interrupt_ctrl is not None:
+                interrupt_ctrl.reset_step_tracker()
+        elif new_sid and new_sid != saved_spec.get("cli_session_id"):
+            saved_spec["cli_session_id"] = new_sid
             core.save_manifest(task)
         chat_id = (task["_manifest"].get("feishu") or {}).get("chat_id", "")
 
@@ -1376,6 +1554,7 @@ def execute_role_turn(
     turn_error = str(turn_meta.get("error") or "").strip()
     if turn_error:
         err_detail = str(turn_meta.get("error_detail") or "").strip()
+        error_kind = str(turn_meta.get("error_kind") or "")
         exit_code = turn_meta.get("exit_code")
         if not local_bus and chat_id:
             send_role_error_alert(
@@ -1387,6 +1566,7 @@ def execute_role_turn(
                 detail=err_detail,
                 session_id=new_sid or session_id,
                 exit_code=exit_code if isinstance(exit_code, int) else None,
+                error_kind=error_kind,
             )
         if role == "coordinator":
             clear_ack_reactions([*prior_unreplied, *incoming_batch])
@@ -1421,6 +1601,7 @@ def execute_role_turn(
             "reply_to": "user",
             "should_post": True,
             "error": turn_error,
+            "error_kind": error_kind,
             "exit_code": exit_code,
             "reply": err_signal_summary,
         }

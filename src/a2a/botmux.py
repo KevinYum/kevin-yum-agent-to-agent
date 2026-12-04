@@ -1029,7 +1029,7 @@ def local_inbox_cursor_path(task_dir: Path, role: str) -> Path:
 
 
 def local_role_signal_path(task_dir: Path, role: str) -> Path:
-    if role not in VALID_ROLES:
+    if not is_valid_role_name(role):
         raise ValueError(f"Unknown role: {role}")
     return task_dir / ("worker-signal.json" if role == "worker" else f"{role}-signal.json")
 

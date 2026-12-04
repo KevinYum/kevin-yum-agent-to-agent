@@ -25,6 +25,8 @@ description: Coordinate multi-role engineering tasks and persistent Devbox conci
    - **即时表情 ACK**：收到人类文字/语音 `<300ms` 自动贴 `OnIt` 表情确认；本轮最终回复发出后自动撤销该表情（被打断合并的消息保持表情直到最终合并回复发出）。
    - **零 debounce 抢占打断**：连发新人类消息时，Hub 直接向正在跑的 Coordinator 进程组发 `SIGINT` 打断并抑制半成品卡；基于 `agy --output-format stream-json` 递增 `step_index` 的 `user_input DONE` 精确 ACK——已入会话的前一条不重复塞 prompt（由 `--resume` 天然继承），未入会话的自动补发，最终唯一回复卡顶部回显 `> ↩️ **已一并收到（N 条）**`。
    - **全角色异常红卡告警**：`coordinator`、`worker` / `worker-*`、`auditor` 任一角色出现 CLI 非零退出、模型/JSON 错误或运行时异常时，强制向群内发送红色 `ROLE_ERROR` 卡片告警（不静默吞错，不触发角色间循环互踢，并自动撤掉 Coordinator 的 `OnIt` 表情）。
+   - **Claude 拒答会话清空**：明确的 Safeguard 拒答即使 exit=0 也发红卡；旧/毒会话归档至 `previous_session_ids` / `flagged_session_ids`（各留最近 20 条），清空 `cli_session_id`，不自动重试，下次自然调用开新会话。
+   - **模型健康巡检**：读取本任务 `model-health.jsonl`，一行汇报显式错误率 + fair-share/排队/重连 + 慢步峰值与 `>45s` 步数；流式等待排除工具耗时，Claude 非流式为整轮兜底。成功退出不等于没有排队，无数据写 N/A，主动中断不计模型错误；字段与汇总口径见 [决策标准](references/decision-standards.md)。
 4. **群内快捷命令（零大模型秒回）**
    - 直接发文字 / 🎤 语音 → `coordinator`
    - `/worker <内容>` / `/worker-<名> <内容>` → 指定 Worker；`/auditor <内容>` → Auditor；`/all <内容>` → 广播

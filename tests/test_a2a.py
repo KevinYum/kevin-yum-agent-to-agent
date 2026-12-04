@@ -1178,11 +1178,14 @@ class TestA2ABotmux(unittest.TestCase):
             self.assertTrue(meta_a["interrupted"])
             self.assertTrue(meta_a["user_input_committed"])
             self.assertEqual(meta_a["last_user_input_step_index"], 12)
+            self.assertIn("model_health", meta_a)
+            self.assertEqual(meta_a["model_health"]["error_queue_events"]["total"], 0)
 
             # Case B: killed during cold startup before user_input DONE -> committed=False
             _, _, meta_b = _run_case("cold_sleep", -1)
             self.assertTrue(meta_b["interrupted"])
             self.assertFalse(meta_b["user_input_committed"])
+            self.assertGreater(meta_b["model_health"]["max_model_wait_sec"], 0.0)
 
             # Case C: stale step_index <= last_user_input_step_index (12 <= 12) -> committed=False
             _, _, meta_c = _run_case("stale_step_then_sleep", 12)
@@ -1544,6 +1547,376 @@ class TestA2ABotmux(unittest.TestCase):
             ):
                 bridge.execute_role_turn(tdir, "coordinator", [m2], interrupt_ctrl=ctrl, prior_unreplied_human_msgs=[m1])
             self.assertEqual(deleted, [("om_r1", "rid_1"), ("om_r2", "rid_2")])
+            health_rows = [json.loads(line) for line in (tdir / "model-health.jsonl").read_text().splitlines()]
+            self.assertEqual(len(health_rows), 2)
+            self.assertEqual([row["interrupted"] for row in health_rows], [True, False])
+            self.assertEqual([row["ok"] for row in health_rows], [False, True])
+
+    def test_detect_claude_safeguard_refusal(self) -> None:
+        notices = (
+            "Our safeguards flagged this session.",
+            "Request refused: [frontier_llm]",
+            "I can't respond to your last message.",
+            "Try rephrasing the request in a new session.",
+            "See https://anthropic.com/legal/aup for details.",
+            "See https://support.claude.com/en/articles/8106465 for details.",
+            "Our SAFEGUARDS\nFLAGGED\tTHIS SESSION.",
+            "I can\u2019t respond to your last message.",
+        )
+        for notice in notices:
+            with self.subTest(notice=notice):
+                self.assertTrue(bridge.detect_claude_safeguard_refusal(notice))
+        for reply in ("", "No new risks.", "The session safeguards passed.", "HTTP 429 rate limited"):
+            with self.subTest(reply=reply):
+                self.assertFalse(bridge.detect_claude_safeguard_refusal(reply))
+
+    def test_model_health_signal_classification_ignores_tool_and_reply_text(self) -> None:
+        health = bridge.ModelHealth()
+        noise = "fair share fair_share Reconnecting stream_error queued rate limit 429 428 503 502 504 timeout"
+        for event in (
+            {"type": "item.completed", "item": {"type": "command_execution", "aggregated_output": noise}},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": noise}},
+            {"type": "item.updated", "item": {"type": "reasoning", "text": noise}},
+            {"event": "step_update", "step_update": {"step_type": "run_command", "state": "ERROR", "error": noise}},
+            {"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": noise}},
+            {"event": "result", "result": {"response": noise}},
+            {"type": "turn.completed", "usage": {"input_tokens": 429, "output_tokens": 503}},
+        ):
+            health.observe_event(event)
+        self.assertEqual(health.error_queue_events["total"], 0)
+        self.assertEqual(health.error_queue_events["samples"], [])
+        for event in (
+            {"type": "status", "message": "fair share queued"},
+            {"type": "error", "message": "fair_share rate limit HTTP 429"},
+            {"type": "reconnecting", "message": "stream_error: HTTP 503"},
+            {"type": "turn.failed", "error": {"message": "HTTP 504 timed out"}},
+            {"event": "result", "result": {"error": "HTTP 502 timeout"}},
+            {"event": "step_update", "step_update": {"step_type": "agent_response", "error": "HTTP 428 overloaded"}},
+        ):
+            health.observe_event(event)
+        health.observe_signal("too many requests")
+        counters = health.error_queue_events
+        self.assertEqual(counters["fair_share"], 2)
+        self.assertEqual(counters["queue"], 4)
+        self.assertEqual(counters["reconnect"], 1)
+        self.assertEqual(counters["http_4xx_5xx"], 5)
+        self.assertEqual(counters["timeout"], 2)
+        self.assertEqual(counters["total"], 7)
+        self.assertEqual(len(counters["samples"]), 5)
+        health.observe_signal("1429 5030 queues my_timeout timeout_helper")
+        self.assertEqual(counters["total"], 7)
+
+    def test_stream_runners_measure_model_wait_excluding_parallel_tools(self) -> None:
+        import io
+
+        for agent in ("codex", "agy"):
+            with self.subTest(agent=agent), tempfile.TemporaryDirectory() as td:
+                clock = [0.0]
+                sid = "11111111-1111-1111-1111-111111111111"
+                noise = "queued 429 timeout Reconnecting"
+                if agent == "codex":
+                    events = [
+                        (0, {"type": "thread.started", "thread_id": sid}),
+                        (10, {"type": "error", "message": "fair share queued 429"}),
+                        (50, {"type": "item.started", "item": {"id": "tool1", "type": "command_execution"}}),
+                        (70, {"type": "item.started", "item": {"id": "tool2", "type": "mcp_tool_call"}}),
+                        (210, {"type": "item.completed", "item": {"id": "tool1", "type": "command_execution", "aggregated_output": noise}}),
+                        (400, {"type": "item.completed", "item": {"id": "tool2", "type": "mcp_tool_call", "result": noise}}),
+                        (401, {"type": "item.completed", "item": {"id": "reply", "type": "agent_message", "text": noise}}),
+                        (460, {"type": "status", "message": "Reconnecting stream_error 503 timeout"}),
+                        (470, {"type": "turn.completed"}),
+                    ]
+                else:
+                    events = [
+                        (0, {"event": "init", "conversation_id": sid}),
+                        (0, {"event": "step_update", "step_update": {"step_index": 1, "step_type": "user_input", "state": "DONE"}}),
+                        (10, {"event": "status", "message": "fair share queued 429"}),
+                        (50, {"event": "step_update", "step_update": {"step_index": 2, "step_type": "run_command", "state": "RUNNING"}}),
+                        (70, {"event": "step_update", "step_update": {"step_index": 3, "step_type": "tool_call", "state": "RUNNING"}}),
+                        (210, {"event": "step_update", "step_update": {"step_index": 2, "step_type": "run_command", "state": "DONE", "text": noise}}),
+                        (400, {"event": "step_update", "step_update": {"step_index": 3, "step_type": "tool_call", "state": "DONE", "text": noise}}),
+                        (401, {"event": "step_update", "step_update": {"step_index": 4, "step_type": "agent_response", "state": "RUNNING", "text_delta": noise}}),
+                        (460, {"event": "status", "message": "Reconnecting stream_error 503 timeout"}),
+                        (470, {"event": "result", "result": {"response": noise}}),
+                    ]
+
+                class TimedOutput:
+                    def __iter__(self):
+                        for timestamp, event in events:
+                            clock[0] = timestamp
+                            yield json.dumps(event) + "\n"
+
+                    def close(self):
+                        pass
+
+                def fake_popen(cmd, **kwargs):
+                    self.assertEqual(kwargs["stderr"], subprocess.PIPE)
+                    if agent == "codex":
+                        Path(cmd[cmd.index("-o") + 1]).write_text(noise, encoding="utf-8")
+                    return mock.Mock(
+                        stdout=TimedOutput(),
+                        stderr=io.StringIO("HTTP 428 too many requests\ncompleted\n"),
+                        poll=mock.Mock(return_value=0),
+                        wait=mock.Mock(return_value=0),
+                    )
+
+                def immediate_thread(*, target, args=(), daemon):
+                    return mock.Mock(start=lambda: target(*args), join=lambda timeout: None)
+
+                with (
+                    mock.patch.object(bridge.time, "monotonic", side_effect=lambda: clock[0]),
+                    mock.patch.object(bridge.subprocess, "Popen", side_effect=fake_popen),
+                    mock.patch.object(bridge.threading, "Thread", side_effect=immediate_thread),
+                ):
+                    if agent == "codex":
+                        result = bridge.run_codex_turn({}, Path(td), "hello", "")
+                    else:
+                        result = bridge.run_agy_cli_turn(Path(td), "hello", "")
+                self.assertEqual(result[:2], (sid, noise))
+                meta = result[2]
+                self.assertEqual(meta["exit_code"], 0)
+                self.assertEqual(meta["error"], "")
+                health = meta["model_health"]
+                self.assertEqual(health["duration_sec"], 470)
+                self.assertEqual(health["max_model_wait_sec"], 70)
+                self.assertEqual(health["slow_wait_count"], 2)
+                self.assertEqual(health["slow_wait_threshold_sec"], 45.0)
+                self.assertEqual(health["error_queue_events"], {
+                    "fair_share": 1, "queue": 2, "reconnect": 1, "http_4xx_5xx": 3, "timeout": 1,
+                    "total": 3, "samples": health["error_queue_events"]["samples"],
+                })
+
+    def test_model_wait_threshold_and_interruption_during_tool(self) -> None:
+        with mock.patch.object(bridge.time, "monotonic") as clock:
+            clock.return_value = 0.0
+            health = bridge.ModelHealth()
+            clock.return_value = 45.0
+            health.observe_event({"type": "item.started", "item": {"id": "tool", "type": "command_execution"}})
+            clock.return_value = 400.0
+            result = health.finish()
+        self.assertEqual(result["duration_sec"], 400.0)
+        self.assertEqual(result["max_model_wait_sec"], 45.0)
+        self.assertEqual(result["slow_wait_count"], 0)
+
+    @mock.patch.object(core, "current_host_kind", return_value="mac")
+    def test_claude_health_uses_whole_turn_and_only_error_output(self, _mock_host) -> None:
+        for is_error in (False, True):
+            with (
+                self.subTest(is_error=is_error),
+                mock.patch.object(bridge.time, "monotonic", side_effect=[0.0, 60.0]),
+                mock.patch.object(bridge.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 0, json.dumps({"result": "HTTP 503 queued", "is_error": is_error}), "fair_share"
+                )),
+            ):
+                _, _, meta = bridge.run_claude_proxy_turn(Path.cwd(), "hello", "")
+            health = meta["model_health"]
+            self.assertEqual(health["duration_sec"], 60.0)
+            self.assertEqual(health["max_model_wait_sec"], 60.0)
+            self.assertEqual(health["slow_wait_count"], 1)
+            self.assertEqual(health["error_queue_events"]["fair_share"], 1)
+            self.assertEqual(health["error_queue_events"]["total"], 2 if is_error else 1)
+            self.assertEqual(health["error_queue_events"]["http_4xx_5xx"], int(is_error))
+
+    def test_model_health_jsonl_preserves_runner_metrics(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            health = bridge.ModelHealth()
+            health.observe_signal("HTTP 429 fair_share")
+            metrics = health.finish()
+            metrics.update(duration_sec=300.0, max_model_wait_sec=60.0, slow_wait_count=2)
+            meta = {"exit_code": 0, "error": "", "model_health": metrics}
+            spec = {"agent": "codex", "model_route": "ferry-astra"}
+            bridge.append_model_health(Path(td), {"task_id": "t_health"}, "worker-review", spec, meta, 0.0)
+            bridge.append_model_health(
+                Path(td), {"task_id": "t_health"}, "worker-review", spec,
+                {**meta, "exit_code": -2, "interrupted": True}, 0.0,
+            )
+            rows = [json.loads(line) for line in (Path(td) / "model-health.jsonl").read_text().splitlines()]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(rows[0]["ok"])
+        self.assertFalse(rows[1]["ok"])
+        self.assertTrue(rows[1]["interrupted"])
+        for row in rows:
+            self.assertTrue(row["ts"])
+            self.assertEqual(row["task_id"], "t_health")
+            self.assertEqual(row["role"], "worker-review")
+            self.assertEqual(row["agent"], "codex")
+            self.assertEqual(row["model_route"], "ferry-astra")
+            for key, value in metrics.items():
+                self.assertEqual(row[key], value)
+
+    def test_named_worker_signal_path(self) -> None:
+        root = Path("/task")
+        self.assertEqual(core.local_role_signal_path(root, "worker-review"), root / "worker-review-signal.json")
+        for role in ("unknown", "../worker", "worker-"):
+            with self.subTest(role=role), self.assertRaises(ValueError):
+                core.local_role_signal_path(root, role)
+
+    @mock.patch.object(core, "current_host_kind", return_value="mac")
+    def test_claude_safeguard_refusal_despite_success_status(self, _mock_host) -> None:
+        refusal = "Our safeguards flagged this session."
+        cases = (
+            (json.dumps({"session_id": "sid_refused", "result": refusal, "is_error": False}), "", 0),
+            (json.dumps({"session_id": "sid_refused", "text": refusal, "is_error": False}), "", 0),
+            (refusal, "", 0),
+            ("", refusal, 0),
+            (json.dumps({"result": refusal, "is_error": True}), "", 1),
+        )
+        for stdout, stderr, rc in cases:
+            with self.subTest(stdout=stdout, stderr=stderr, rc=rc), mock.patch.object(
+                bridge.subprocess, "run", return_value=subprocess.CompletedProcess([], rc, stdout, stderr)
+            ) as run:
+                sid, _reply, meta = bridge.run_claude_proxy_turn(Path.cwd(), "Review changes", "sid_refused")
+                self.assertEqual(sid, "sid_refused")
+                self.assertEqual(meta["error_kind"], "claude_safeguard_refusal")
+                self.assertEqual(meta["exit_code"], rc)
+                self.assertIn(refusal, meta["error_detail"])
+                self.assertFalse(meta["interrupted"])
+                run.assert_called_once()
+                cmd = run.call_args.args[0]
+                self.assertEqual(cmd[cmd.index("--resume") + 1], "sid_refused")
+
+    @mock.patch.object(core, "current_host_kind", return_value="mac")
+    def test_claude_success_and_other_errors_remain_unchanged(self, _mock_host) -> None:
+        for field in ("result", "text"):
+            with self.subTest(field=field), mock.patch.object(
+                bridge.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    [], 0, json.dumps({"session_id": "sid_ok", field: "No new risks.", "is_error": False}), ""
+                ),
+            ) as run:
+                result = bridge.run_claude_proxy_turn(Path.cwd(), "Review changes", "", "claude-proxy:opus")
+                self.assertEqual(result[:2], ("sid_ok", "No new risks."))
+                self.assertEqual(result[2]["error"], "")
+                self.assertEqual(result[2]["model_health"]["error_queue_events"]["total"], 0)
+                self.assertNotIn("--resume", run.call_args.args[0])
+        for rc, is_error, stderr in ((0, True, ""), (127, False, "proxy down")):
+            with self.subTest(rc=rc), mock.patch.object(
+                bridge.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    [], rc, json.dumps({"result": "Upstream failed", "is_error": is_error}), stderr
+                ),
+            ):
+                _sid, _reply, meta = bridge.run_claude_proxy_turn(Path.cwd(), "Review changes", "sid_old")
+                self.assertTrue(meta["error"])
+                self.assertEqual(meta["error_kind"], "")
+                self.assertEqual(meta["exit_code"], rc)
+
+    @mock.patch.object(core, "current_host_kind", return_value="BOE-CN")
+    def test_claude_runner_still_forbidden_on_devbox(self, _mock_host) -> None:
+        with mock.patch.object(bridge.subprocess, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "strictly forbidden outside mac"):
+                bridge.run_claude_proxy_turn(Path.cwd(), "Review changes", "")
+            run.assert_not_called()
+
+    @mock.patch.object(core, "current_host_kind", return_value="mac")
+    def test_claude_refusal_uses_error_channel_without_retry(self, _mock_host) -> None:
+        for role in ("coordinator", "worker", "worker-review", "auditor"):
+            for mode in ("feishu_single_bot", "local"):
+                for old_sid in ("", "sid_refused", "sid_old"):
+                    with self.subTest(role=role, mode=mode, resumed=bool(old_sid)), tempfile.TemporaryDirectory() as td:
+                        tdir = Path(td) / "refusal"
+                        tid = "t_refusal"
+                        roles = {
+                            name: core.validate_role_spec(name, "claude-code", "mac", "claude-proxy:opus", tid)
+                            for name in ("coordinator", "worker", "worker-review", "auditor")
+                        }
+                        roles[role]["cli_session_id"] = old_sid
+                        prior_sids = ["sid_refused", *[f"history_{index}" for index in range(19)]]
+                        roles[role]["previous_session_ids"] = list(prior_sids)
+                        roles[role]["flagged_session_ids"] = list(prior_sids)
+                        manifest = {
+                            "schema_version": 2,
+                            "bus_driver": "hub",
+                            "mode": mode,
+                            "task_id": tid,
+                            "initial_slug": tdir.name,
+                            "status": "active",
+                            "autonomy": "branch_and_mr",
+                            "description": "refusal error handling",
+                            "created_at": core.now_iso(),
+                            "updated_at": core.now_iso(),
+                            "feishu": {"chat_id": "oc_refusal"},
+                            "roles": roles,
+                            "repos": [],
+                            "files": dict(core.DEFAULT_FILES),
+                        }
+                        core.init_task_files_locally(tdir, manifest)
+                        audit_before = (tdir / "audit-reports.md").read_text(encoding="utf-8")
+                        incoming = [] if role == "auditor" else [{
+                            "source": "human" if role == "coordinator" else "agent",
+                            "from_role": "human" if role == "coordinator" else "coordinator",
+                            "body": "Review current changes",
+                            "message_id": "om_refusal",
+                            "_ack_reaction_id": "rid_refusal",
+                        }]
+                        response = json.dumps({
+                            "session_id": "sid_refused",
+                            "result": "FEISHU_POST: SKIP\nOur safeguards flagged this session.",
+                            "is_error": False,
+                        })
+                        with (
+                            mock.patch.object(
+                                bridge.subprocess, "run",
+                                return_value=subprocess.CompletedProcess([], 0, response, ""),
+                            ) as run,
+                            mock.patch.object(core, "send_role_feishu_message") as send,
+                            mock.patch.object(core, "delete_message_reaction") as delete_ack,
+                        ):
+                            result = bridge.execute_role_turn(tdir, role, incoming, is_patrol=role == "auditor")
+                        self.assertFalse(result["ok"])
+                        self.assertEqual(result["error_kind"], "claude_safeguard_refusal")
+                        self.assertEqual(result["exit_code"], 0)
+                        self.assertEqual(result["resumed"], bool(old_sid))
+                        updated = core.find_task(tdir.parent, tdir.name)["_manifest"]["roles"][role]
+                        self.assertEqual(updated["cli_session_id"], "")
+                        refused_sids = list(dict.fromkeys(sid for sid in (old_sid, "sid_refused") if sid))
+                        expected_history = [sid for sid in prior_sids if sid not in refused_sids] + refused_sids
+                        for key in ("previous_session_ids", "flagged_session_ids"):
+                            self.assertEqual(updated[key], expected_history[-20:])
+                        health_rows = [json.loads(line) for line in (tdir / "model-health.jsonl").read_text().splitlines()]
+                        self.assertEqual(len(health_rows), 1)
+                        self.assertFalse(health_rows[0]["ok"])
+                        self.assertEqual(health_rows[0]["exit_code"], 0)
+                        self.assertEqual(health_rows[0]["role"], role)
+                        run.assert_called_once()
+                        cmd = run.call_args.args[0]
+                        self.assertEqual("--resume" in cmd, bool(old_sid))
+                        if old_sid:
+                            self.assertEqual(cmd[cmd.index("--resume") + 1], old_sid)
+                        if mode == "local":
+                            send.assert_not_called()
+                        else:
+                            send.assert_called_once()
+                            card = send.call_args.kwargs
+                            self.assertEqual(card["tag"], "ROLE_ERROR")
+                            self.assertEqual(card["color_override"], "red")
+                            self.assertEqual(card["to_role"], "user")
+                            self.assertNotIn("/new", card["body"])
+                            self.assertIn("已归档并清空失效会话", card["body"])
+                        if role == "coordinator":
+                            delete_ack.assert_called_once_with("om_refusal", "rid_refusal")
+                        if mode == "local" or core.is_worker_role(role):
+                            signal = core.read_local_role_signal(tdir, role)
+                            self.assertIn(f"[{role.upper()} ERROR]", signal["summary"])
+                        self.assertEqual((tdir / "audit-reports.md").read_text(encoding="utf-8"), audit_before)
+                        with (
+                            mock.patch.object(bridge.subprocess, "run", return_value=subprocess.CompletedProcess(
+                                [], 0, json.dumps({"session_id": "sid_next", "result": "Review complete."}), ""
+                            )) as next_run,
+                            mock.patch.object(core, "send_role_feishu_message"),
+                            mock.patch.object(core, "delete_message_reaction"),
+                        ):
+                            next_result = bridge.execute_role_turn(tdir, role, incoming, is_patrol=role == "auditor")
+                        self.assertTrue(next_result["ok"])
+                        self.assertFalse(next_result["resumed"])
+                        next_run.assert_called_once()
+                        self.assertNotIn("--resume", next_run.call_args.args[0])
+                        self.assertEqual(core.find_task(tdir.parent, tdir.name)["_manifest"]["roles"][role]["cli_session_id"], "sid_next")
+                        health_rows = [json.loads(line) for line in (tdir / "model-health.jsonl").read_text().splitlines()]
+                        self.assertEqual(len(health_rows), 2)
+                        self.assertTrue(health_rows[1]["ok"])
 
     def test_role_error_alert_sent_for_coordinator_worker_and_auditor(self) -> None:
         tid = "t_err001"
@@ -1640,6 +2013,11 @@ class TestA2ABotmux(unittest.TestCase):
             self.assertEqual(sent_cards[2]["tag"], "ROLE_ERROR")
             self.assertEqual(sent_cards[2]["color_override"], "red")
             self.assertEqual(sent_cards[2]["to_role"], "user")
+            health_rows = [json.loads(line) for line in (tdir / "model-health.jsonl").read_text().splitlines()]
+            self.assertEqual(len(health_rows), 3)
+            self.assertEqual([row["role"] for row in health_rows], ["coordinator", "worker", "auditor"])
+            self.assertEqual([row["exit_code"] for row in health_rows], [None, 1, 127])
+            self.assertTrue(all(not row["ok"] for row in health_rows))
 
             # 4) ROLE_ERROR card (to_role="user") must NEVER bounce-loop back to coordinator/worker/auditor
             err_card_json = core.build_role_card_json(
