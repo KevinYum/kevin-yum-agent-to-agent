@@ -28,6 +28,35 @@ type Command struct {
 	Name      string      `json:"name"`
 }
 
+func DefaultAgent(agent model.Agent) model.Agent {
+	if agent.Node == "" {
+		agent.Node = "boe-cn"
+	}
+	if agent.RoleID == "coordinator" {
+		agent.RoleType = "coordinator"
+		if agent.Runner == "" {
+			agent.Runner = "agy"
+		}
+	} else {
+		agent.RoleType = "worker"
+		if agent.Runner == "" {
+			agent.Runner = "codex"
+		}
+	}
+	if agent.Model == "" {
+		switch agent.Runner {
+		case "agy":
+			agent.Model = "gemini-4-neon-high"
+		case "codex":
+			agent.Model = "gpt-6-astra"
+		}
+	}
+	if agent.Runner == "codex" && agent.Provider == "" {
+		agent.Provider = "model_hub"
+	}
+	return agent
+}
+
 func (hub *Hub) admin(writer http.ResponseWriter, request *http.Request) {
 	var command Command
 	writer.Header().Set("Content-Type", "application/json")
@@ -71,6 +100,7 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 		}
 		agent := command.Agent
 		agent.RoomID, agent.RoleID, agent.RoleType, agent.Enabled, agent.StepIndex = room.RoomID, "coordinator", "coordinator", true, -1
+		agent = DefaultAgent(agent)
 		if err := reconciler.ValidateAgent(agent); err != nil {
 			return nil, err
 		}
@@ -105,6 +135,16 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 		})
 		hub.Reconciler.Wake()
 		return room, err
+	case "dispatch":
+		if command.MessageID == "" {
+			command.MessageID = uuid.NewString()
+		}
+		if strings.TrimSpace(command.Text) == "" || command.Agent.RoleID == "" {
+			return nil, errors.New("dispatch requires role and text")
+		}
+		return command.MessageID, hub.Reconciler.Dispatch(ctx, model.Turn{TurnID: command.MessageID,
+			RoomID: command.Room.RoomID, RoleID: command.Agent.RoleID, CauseID: command.MessageID,
+			ParentTurnID: command.TurnID, Trigger: "dispatch", Prompt: command.Text})
 	case "room pause", "room resume", "room close", "say":
 		text := command.Text
 		if command.Operation != "say" {
@@ -113,24 +153,9 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 		if command.MessageID == "" {
 			command.MessageID = uuid.NewString()
 		}
-		if command.Operation == "say" && command.TurnID != "" {
-			parents, err := hub.Store.Turns(ctx, "WHERE turn_id=?", command.TurnID)
-			if err != nil {
-				return nil, err
-			}
-			if len(parents) == 0 {
-				return nil, sql.ErrNoRows
-			}
-			parent := parents[0]
-			if parent.RoomID != command.Room.RoomID {
-				return nil, errors.New("dispatch must stay in the originating room")
-			}
-			role := command.Agent.RoleID
-			if role == "" {
-				role = "coordinator"
-			}
+		if command.Operation == "say" && command.TurnID != "" && command.Agent.RoleID != "" && command.Agent.RoleID != "coordinator" {
 			return command.MessageID, hub.Reconciler.Dispatch(ctx, model.Turn{TurnID: command.MessageID,
-				RoomID: parent.RoomID, RoleID: role, CauseID: parent.CauseID, ParentTurnID: parent.TurnID,
+				RoomID: command.Room.RoomID, RoleID: command.Agent.RoleID, CauseID: command.MessageID, ParentTurnID: command.TurnID,
 				Trigger: "dispatch", Prompt: text})
 		}
 		room, err := hub.Store.Room(ctx, command.Room.RoomID)
@@ -173,6 +198,8 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 				}
 				if found {
 					agent = existing
+				} else {
+					agent = DefaultAgent(agent)
 				}
 				agent.Enabled, agent.StepIndex = true, -1
 			case "role detach":

@@ -37,8 +37,9 @@ func (hub *Hub) MigrateV1(ctx context.Context, root string) ([]string, error) {
 			Repos              []string `json:"repos"`
 			LastSeenCreateTime int64    `json:"last_seen_create_time"`
 			Feishu             struct {
-				ChatID string `json:"chat_id"`
-				AppID  string `json:"bot_app_id"`
+				ChatID              string `json:"chat_id"`
+				AppID               string `json:"bot_app_id"`
+				StatusCardMessageID string `json:"status_card_message_id"`
 			} `json:"feishu"`
 			Roles map[string]struct {
 				Enabled        bool   `json:"enabled"`
@@ -75,6 +76,10 @@ func (hub *Hub) MigrateV1(ctx context.Context, root string) ([]string, error) {
 			room := model.Room{RoomID: manifest.TaskID, Slug: manifest.Slug, ChatID: manifest.Feishu.ChatID,
 				Kind: "task", Persistent: manifest.Persistent, Status: manifest.Status, Workdirs: manifest.Repos,
 				LastSeenCreateTime: manifest.LastSeenCreateTime}
+			if manifest.Feishu.StatusCardMessageID != "" {
+				room.PinnedCardID = manifest.Feishu.StatusCardMessageID
+				room.PinnedCardCreatedAt = time.Now().Unix()
+			}
 			if room.LastSeenCreateTime == 0 {
 				room.LastSeenCreateTime = time.Now().UnixMilli()
 			}

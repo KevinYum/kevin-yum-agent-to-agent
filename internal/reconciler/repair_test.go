@@ -123,10 +123,18 @@ func TestUncertainDeliveryStaysRunningUntilHello(t *testing.T) {
 	}
 }
 
-func TestWorkerDispatchResumesPausedRoom(t *testing.T) {
+func TestWorkerDispatchRequiresExplicitResume(t *testing.T) {
 	test := setup(t, 20)
 	peer := test.peer(t, model.NodeHello{})
 	test.ingest(t, "pause", "/pause")
+	if err := test.reconciler.Dispatch(test.ctx, model.Turn{TurnID: "job", RoomID: "room",
+		RoleID: "worker-one", Trigger: "dispatch", CauseID: "cause", Prompt: "work"}); err == nil {
+		t.Fatal("dispatch resumed a paused room")
+	}
+	if turns := test.turns(t); len(turns) != 0 {
+		t.Fatal("paused dispatch created a turn", turns)
+	}
+	test.ingest(t, "resume", "/resume")
 	test.dispatch(t, "job", "worker-one", "cause")
 	start := nextStart(t, peer)
 	room, err := test.database.Room(test.ctx, "room")

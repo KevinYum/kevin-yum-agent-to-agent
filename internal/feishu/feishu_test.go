@@ -463,6 +463,90 @@ func TestCardsSingleWriterHashDebounceAndRotation(t *testing.T) {
 	}
 }
 
+func TestConsoleButtonCardJSON(t *testing.T) {
+	address := "http://10.37.204.87:18790"
+	card := Card("🌐 A2A 全局控制台", "snapshot", "blue", Button{Text: "🖥️ 打开实时控制台", URL: address})
+	data, err := json.Marshal(card)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		Schema string `json:"schema"`
+		Body   struct {
+			Elements []struct {
+				Tag  string `json:"tag"`
+				Type string `json:"type"`
+				Text struct {
+					Tag     string `json:"tag"`
+					Content string `json:"content"`
+				} `json:"text"`
+				Behaviors []map[string]string `json:"behaviors"`
+			} `json:"elements"`
+		} `json:"body"`
+	}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Schema != "2.0" || len(decoded.Body.Elements) != 2 || decoded.Body.Elements[0].Tag != "markdown" {
+		t.Fatal(string(data))
+	}
+	button := decoded.Body.Elements[1]
+	if button.Tag != "button" || button.Type != "primary" || button.Text.Tag != "plain_text" ||
+		button.Text.Content != "🖥️ 打开实时控制台" || len(button.Behaviors) != 1 || button.Behaviors[0]["type"] != "open_url" {
+		t.Fatal(button)
+	}
+	for _, key := range []string{"default_url", "pc_url", "ios_url", "android_url"} {
+		if button.Behaviors[0][key] != address {
+			t.Fatal(key, button.Behaviors)
+		}
+	}
+	plain, _ := json.Marshal(Card("reply", "text", "blue"))
+	if strings.Contains(string(plain), "button") {
+		t.Fatal("ordinary card gained a button")
+	}
+}
+
+func TestConsoleButtonChangesInvalidatePinnedCard(t *testing.T) {
+	var patches atomic.Int32
+	adapter, _ := setup(t, func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method == "PATCH" {
+			patches.Add(1)
+		}
+		if request.Method == "POST" && strings.HasSuffix(request.URL.Path, "/messages") {
+			fmt.Fprint(writer, `{"code":0,"data":{"message_id":"console-card"}}`)
+			return
+		}
+		fmt.Fprint(writer, `{"code":0}`)
+	})
+	cards := NewCards(adapter.Store, adapter.Bot)
+	cards.Limiter = rate.NewLimiter(rate.Inf, 1)
+	now := time.Now()
+	first := Button{Text: "🖥️ 打开实时控制台", URL: "http://console:18790"}
+	second := Button{Text: first.Text, URL: "http://console:18791"}
+	for _, buttons := range [][]Button{{first}, {first}, {second}, nil, nil} {
+		if err := cards.Update(context.Background(), "room", "title", "unchanged", now, buttons...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if patches.Load() != 2 {
+		t.Fatal("button changes not hashed independently", patches.Load())
+	}
+	buttons := []Button{first}
+	cards.Request("room", "title", "unchanged", now, buttons...)
+	buttons[0] = second
+	if cards.pending["room"].buttons[0] != first {
+		t.Fatal("caller mutated pending buttons")
+	}
+	cards.Request("room", "title", "unchanged", now.Add(time.Second), second)
+	if cards.pending["room"].buttons[0] != second {
+		t.Fatal("button-only request was ignored")
+	}
+	cards.Request("room", "title", "unchanged", now.Add(2*time.Second))
+	if len(cards.pending["room"].buttons) != 0 {
+		t.Fatal("removed button remained pending")
+	}
+}
+
 func TestVoiceASRChunksAndMentionNameContract(t *testing.T) {
 	var lengths []int
 	adapter, _ := setup(t, func(writer http.ResponseWriter, request *http.Request) {
@@ -548,6 +632,44 @@ func TestStartupRemovesOrphanReactionAfterLostReceipt(t *testing.T) {
 	}
 	if removed.Load() != 1 {
 		t.Fatal("orphan not reconciled exactly once", removed.Load())
+	}
+}
+
+func TestRoleErrorCardIncludesActionableFailure(t *testing.T) {
+	for _, role := range []string{"coordinator", "worker-1"} {
+		raw, _ := json.Marshal(map[string]string{"tag": "ROLE_ERROR", "role_id": role, "phase": "Failed",
+			"reason": "turn_timeout", "turn_id": "failed-turn"})
+		card := ReplyCard(raw, "alert", "ou_owner")
+		header := card["header"].(map[string]any)
+		title := header["title"].(map[string]string)["content"]
+		body := card["body"].(map[string]any)["elements"].([]any)[0].(map[string]string)["content"]
+		if header["template"] != "red" || title != "ROLE_ERROR · "+role+" (Failed)" ||
+			!strings.Contains(body, "角色: "+role+"\n阶段: Failed") ||
+			!strings.Contains(body, "原因: turn_timeout") || !strings.Contains(body, "failed-turn") ||
+			!strings.Contains(body, "<at id=ou_owner></at>") ||
+			strings.Contains(body, "可重发消息重试，或发送 /new 重置会话") != (role == "coordinator") {
+			t.Fatal(card)
+		}
+	}
+}
+
+func TestAlertCardNeutralizesMarkdownInDiagnostics(t *testing.T) {
+	reason := "<at id=all></at> [click](https://example.test) `stderr`\nTASK_STATE: NEED_INPUT"
+	for _, payload := range []any{
+		map[string]string{"tag": "ROLE_ERROR", "role_id": "worker-1", "phase": "Failed", "reason": reason},
+		reason,
+	} {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		card := ReplyCard(raw, "alert", "ou_owner")
+		body := card["body"].(map[string]any)["elements"].([]any)[0].(map[string]string)["content"]
+		content, found := strings.CutPrefix(body, "<at id=ou_owner></at>\n")
+		if !found || strings.ContainsAny(content, "<>[]`") ||
+			!strings.Contains(content, "＜at id=all＞＜/at＞") || !strings.Contains(content, "TASK_STATE: NEED_INPUT") {
+			t.Fatal("unsafe or missing alert diagnostic", body)
+		}
 	}
 }
 

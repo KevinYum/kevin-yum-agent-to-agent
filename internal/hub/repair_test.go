@@ -74,13 +74,14 @@ func TestRoomCreationDefaultsCursorAndPreservesExplicitCursor(t *testing.T) {
 func TestMigrationAppCursorAndCodexProvider(t *testing.T) {
 	for _, test := range []struct {
 		app, configured string
+		card            string
 		cursor          int64
 		rejected        bool
 	}{
-		{"cli_production", "cli_production", 0, false},
-		{"", "cli_production", 0, false},
-		{"cli_production", "", 1700000000000, false},
-		{"cli_other", "cli_production", 0, true},
+		{"cli_production", "cli_production", "legacy-card", 0, false},
+		{"", "cli_production", "", 0, false},
+		{"cli_production", "", "other-card", 1700000000000, false},
+		{"cli_other", "cli_production", "", 0, true},
 	} {
 		t.Run(test.app+"/"+test.configured, func(t *testing.T) {
 			config := faultConfig(t)
@@ -96,8 +97,8 @@ func TestMigrationAppCursorAndCodexProvider(t *testing.T) {
 				t.Fatal(err)
 			}
 			manifest := fmt.Sprintf(`{"task_id":"legacy","last_seen_create_time":%d,
-"feishu":{"chat_id":"chat","bot_app_id":%q},
-"roles":{"coordinator":{"enabled":true,"agent":"codex","host":"mac","codex_provider":"ferry","codex_model":"model","cli_session_id":"kept"}}}`, test.cursor, test.app)
+"feishu":{"chat_id":"chat","bot_app_id":%q,"status_card_message_id":%q},
+"roles":{"coordinator":{"enabled":true,"agent":"codex","host":"mac","codex_provider":"ferry","codex_model":"model","cli_session_id":"kept"}}}`, test.cursor, test.app, test.card)
 			if err := os.WriteFile(filepath.Join(directory, "manifest.json"), []byte(manifest), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -115,6 +116,10 @@ func TestMigrationAppCursorAndCodexProvider(t *testing.T) {
 			room, err := control.Store.Room(context.Background(), "legacy")
 			if err != nil {
 				t.Fatal(err)
+			}
+			if room.PinnedCardID != test.card || (test.card == "" && room.PinnedCardCreatedAt != 0) ||
+				(test.card != "" && (room.PinnedCardCreatedAt < before/1000 || room.PinnedCardCreatedAt > time.Now().Unix())) {
+				t.Fatal("migration lost pinned card", room)
 			}
 			if test.cursor != 0 {
 				if room.LastSeenCreateTime != test.cursor {

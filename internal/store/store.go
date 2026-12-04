@@ -21,7 +21,7 @@ import (
 //go:embed migrations/*.sql
 var migrations embed.FS
 
-const SchemaVersion = 3
+const SchemaVersion = 4
 
 type Store struct {
 	WriteDB *sql.DB
@@ -413,12 +413,12 @@ WHERE due_at<=? AND remaining>0 AND rooms.status='active' ORDER BY due_at,id`, n
 }
 
 func (transaction *Tx) AddHealth(agent model.Agent, sample model.ModelHealthSample, now time.Time) error {
-	_, err := transaction.Exec(`INSERT INTO model_health(hour,node,runner,model,turns,errors,interrupted,fair_share,queue,reconnect,http,timeout,max_wait,slow_wait_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-ON CONFLICT(hour,node,runner,model) DO UPDATE SET turns=turns+excluded.turns,errors=errors+excluded.errors,
+	_, err := transaction.Exec(`INSERT INTO model_health(hour,node,runner,provider,model,turns,errors,interrupted,fair_share,queue,reconnect,http,timeout,max_wait,slow_wait_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(hour,node,runner,provider,model) DO UPDATE SET turns=turns+excluded.turns,errors=errors+excluded.errors,
 interrupted=interrupted+excluded.interrupted,fair_share=fair_share+excluded.fair_share,queue=queue+excluded.queue,
 reconnect=reconnect+excluded.reconnect,http=http+excluded.http,timeout=timeout+excluded.timeout,
 max_wait=MAX(max_wait,excluded.max_wait),slow_wait_count=slow_wait_count+excluded.slow_wait_count`,
-		now.Unix()/3600*3600, agent.Node, agent.Runner, agent.Model, boolInt(!sample.Interrupted),
+		now.Unix()/3600*3600, agent.Node, agent.Runner, agent.Provider, agent.Model, boolInt(!sample.Interrupted),
 		boolInt(sample.Error && !sample.Interrupted), boolInt(sample.Interrupted), sample.Signals.FairShare,
 		sample.Signals.Queue, sample.Signals.Reconnect, sample.Signals.HTTP, sample.Signals.Timeout, sample.MaxWait, sample.SlowWaitCount)
 	return err

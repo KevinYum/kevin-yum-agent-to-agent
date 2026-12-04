@@ -94,17 +94,25 @@ func (runner *Runner) command(start model.Start) (*exec.Cmd, string, error) {
 	command := exec.Command(program, args...)
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
-		if key != "A2A_NODE_TOKEN" && key != "A2A_FEISHU_APP_SECRET" && key != "A2A_TURN_ID" && key != "A2A_ROOM_ID" {
+		if key != "A2A_NODE_TOKEN" && key != "A2A_FEISHU_APP_SECRET" && key != "A2A_TURN_ID" && key != "A2A_ROOM_ID" && key != "A2A_ROLE_ID" && key != "A2A_ADMIN_SOCKET" {
 			command.Env = append(command.Env, entry)
 		}
 	}
-	command.Env = append(command.Env, "A2A_TURN_ID="+start.TurnID, "A2A_ROOM_ID="+agent.RoomID)
+	command.Env = append(command.Env, "A2A_TURN_ID="+start.TurnID, "A2A_ROOM_ID="+agent.RoomID, "A2A_ROLE_ID="+agent.RoleID)
+	if start.AdminSocket != "" {
+		command.Env = append(command.Env, "A2A_ADMIN_SOCKET="+start.AdminSocket)
+	}
 	command.Dir = agent.Workdir
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	return command, output, nil
 }
 
 func (runner *Runner) Run(ctx context.Context, start model.Start, started func(pid, pgid int) error) model.Result {
+	if start.TimeoutSeconds > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(start.TimeoutSeconds)*time.Second)
+		defer cancel()
+	}
 	if start.Agent.SessionID == "" {
 		start.Agent.StepIndex = -1
 	}
@@ -147,6 +155,11 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 			result.Phase = model.Interrupted
 			result.Reason = "cancelled"
 			result.Health.Error, result.Health.Interrupted = false, true
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				result.Phase, result.Reason = model.Failed, "turn_timeout"
+				result.Health.Error, result.Health.Interrupted = true, false
+				result.Health.Signals.Timeout++
+			}
 		}
 		return result
 	}
@@ -174,11 +187,15 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 	var readers sync.WaitGroup
 	var stderrText, stdoutText strings.Builder
 	var parseErr error
+	var expiredSession bool
 	readers.Add(2)
 	go func() {
 		defer readers.Done()
 		if start.Agent.Runner == "claude" {
 			_, parseErr = io.Copy(&stdoutText, stdout)
+			if errors.Is(parseErr, os.ErrClosed) {
+				parseErr = nil
+			}
 			return
 		}
 		scanner := bufio.NewScanner(stdout)
@@ -212,6 +229,7 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 			kind := eventType(event)
 			if kind == "error" || kind == "turn.failed" || final["error"] != nil {
 				result.Reason = "runner_error"
+				expiredSession = expiredSession || invalidSession(line)
 			}
 			if kind == "step_update" && text(step["step_type"]) == "agent_response" {
 				result.Reply += text(step["text_delta"])
@@ -229,8 +247,8 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 		if validEvents == 0 {
 			parseErr = errors.New("no valid stream events")
 		}
-		if scanner.Err() != nil {
-			parseErr = scanner.Err()
+		if err := scanner.Err(); err != nil && !errors.Is(err, os.ErrClosed) {
+			parseErr = err
 			_, _ = io.Copy(io.Discard, stdout)
 		}
 	}()
@@ -244,7 +262,21 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 	waitErr := command.Wait()
 	close(done)
 	interrupted := <-cancelled
-	readers.Wait()
+	readersDone := make(chan struct{})
+	go func() {
+		readers.Wait()
+		close(readersDone)
+	}()
+	drainTimeout := time.NewTimer(200 * time.Millisecond)
+	select {
+	case <-readersDone:
+	case <-drainTimeout.C:
+		StopGroup(command.Process.Pid, grace)
+		stdout.Close()
+		stderr.Close()
+		<-readersDone
+	}
+	drainTimeout.Stop()
 	result.ExitCode = command.ProcessState.ExitCode()
 	if start.Agent.Runner == "agy" && (parseErr == nil || tracker.Committed) {
 		result.InputEvidence = "Exact"
@@ -266,6 +298,7 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 			if payload["is_error"] == true {
 				result.Reason = "runner_error"
 				health.Signal(result.Reply)
+				expiredSession = expiredSession || invalidSession(stdoutText.String())
 			}
 		} else {
 			result.Reply = strings.TrimSpace(stdoutText.String())
@@ -274,6 +307,7 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 	}
 	for _, line := range strings.Split(stderrText.String(), "\n") {
 		health.Signal(line)
+		expiredSession = expiredSession || invalidSession(line)
 	}
 	if lastFile != "" {
 		if reply, readErr := os.ReadFile(lastFile); readErr == nil && len(reply) > 0 {
@@ -281,6 +315,8 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 		}
 	}
 	switch {
+	case interrupted && errors.Is(ctx.Err(), context.DeadlineExceeded):
+		result.Phase, result.Reason = model.Failed, "turn_timeout"
 	case start.Agent.Runner == "claude" && ClaudeRefusal(result.Reply+"\n"+stderrText.String()):
 		result.Phase, result.Reason = model.Failed, "claude_safeguard_refusal"
 		result.ClearSession, result.SessionID = true, ""
@@ -295,8 +331,33 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 	case result.Reason == "":
 		result.Phase = model.Succeeded
 	}
+	if result.Phase == model.Failed {
+		if result.Reason != "turn_timeout" && (waitErr != nil || result.Reason == "runner_error") {
+			lines := strings.Split(strings.TrimSpace(stderrText.String()), "\n")
+			summary := []rune(strings.TrimSpace(lines[len(lines)-1]))
+			if len(summary) > 0 {
+				result.Reason += ": " + string(summary[:min(len(summary), 240)])
+			}
+		}
+		if start.Agent.SessionID != "" && expiredSession {
+			result.ClearSession, result.SessionID = true, ""
+		}
+	}
 	result.Health = health.Finish(time.Now())
+	if result.Reason == "turn_timeout" {
+		result.Health.Signals.Timeout++
+	}
 	result.Health.Error = result.Phase == model.Failed
 	result.Health.Interrupted = result.Phase == model.Interrupted
 	return result
+}
+
+func invalidSession(output string) bool {
+	output = strings.ToLower(output)
+	for _, marker := range []string{"session not found", "conversation not found", "thread not found", "invalid session", "unknown session"} {
+		if strings.Contains(output, marker) {
+			return true
+		}
+	}
+	return false
 }

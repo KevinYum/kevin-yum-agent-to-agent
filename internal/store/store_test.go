@@ -247,7 +247,7 @@ func TestMigrationBackupCompatibilityRollback(t *testing.T) {
 	if err := snapshot.QueryRow("SELECT COUNT(*) FROM rooms").Scan(&count); err != nil || count != 1 {
 		t.Fatalf("backup contents=%d %v", count, err)
 	}
-	if err := Migrate(context.Background(), database.WriteDB, files, 1, "unused"); err != nil {
+	if err := Migrate(context.Background(), database.WriteDB, files, SchemaVersion, "unused"); err != nil {
 		t.Fatal("adjacent compatible rollback rejected", err)
 	}
 	if err := database.Write(context.Background(), func(transaction *Tx) error {
@@ -260,10 +260,10 @@ func TestMigrationBackupCompatibilityRollback(t *testing.T) {
 	}); err != nil {
 		t.Fatal("additive schema broke older CRUD", err)
 	}
-	if _, err := database.WriteDB.Exec("UPDATE meta SET value='2' WHERE key='compat_min'"); err != nil {
+	if _, err := database.WriteDB.Exec("UPDATE meta SET value=? WHERE key='compat_min'", SchemaVersion+1); err != nil {
 		t.Fatal(err)
 	}
-	if err := Migrate(context.Background(), database.WriteDB, files, 1, "unused"); err == nil {
+	if err := Migrate(context.Background(), database.WriteDB, files, SchemaVersion, "unused"); err == nil {
 		t.Fatal("incompatible binary accepted")
 	}
 	broken := fstest.MapFS{fmt.Sprintf("migrations/%03d.sql", SchemaVersion+2): &fstest.MapFile{Data: []byte("CREATE TABLE rollback_me(id); INVALID SQL;")}}
@@ -275,6 +275,51 @@ func TestMigrationBackupCompatibilityRollback(t *testing.T) {
 	}
 	if _, err := database.ReadDB.Query("SELECT * FROM rollback_me"); err == nil {
 		t.Fatal("failed migration did not roll back DDL")
+	}
+}
+
+func TestHealthProviderMigrationPreservesLegacyAndSeparatesProviders(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "old.db")
+	database, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := Migrate(ctx, database, migrations, 3, path+".empty"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`INSERT INTO model_health VALUES(0,'mac','codex','shared',2,1,0,3,4,5,6,7,80,2)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, database, migrations, SchemaVersion, path+".v3"); err != nil {
+		t.Fatal(err)
+	}
+	var provider string
+	var turns, failures int
+	if err := database.QueryRow("SELECT provider,turns,errors FROM model_health").Scan(&provider, &turns, &failures); err != nil || provider != "" || turns != 2 || failures != 1 {
+		t.Fatal(provider, turns, failures, err)
+	}
+	if err := Migrate(ctx, database, migrations, 3, "unused"); err == nil {
+		t.Fatal("old writer accepted incompatible health primary key")
+	}
+	current := testStore(t)
+	err = current.Write(ctx, func(transaction *Tx) error {
+		for _, provider := range []string{"model_hub", "other", "model_hub"} {
+			if err := transaction.AddHealth(model.Agent{Node: "mac", Runner: "codex", Provider: provider, Model: "shared"},
+				model.ModelHealthSample{}, time.Now()); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for provider, expected := range map[string]int{"model_hub": 2, "other": 1} {
+		if err := current.ReadDB.QueryRow("SELECT turns FROM model_health WHERE provider=?", provider).Scan(&turns); err != nil || turns != expected {
+			t.Fatal(provider, turns, err)
+		}
 	}
 }
 

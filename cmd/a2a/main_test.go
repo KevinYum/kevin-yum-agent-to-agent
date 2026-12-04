@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/hub"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 )
 
 func TestCLIAdminCommandsUseOnlyUnixSocket(t *testing.T) {
@@ -70,6 +71,78 @@ func TestCLIAdminCommandsUseOnlyUnixSocket(t *testing.T) {
 				t.Fatal(command)
 			}
 		})
+	}
+	t.Setenv("A2A_ADMIN_SOCKET", socket)
+	t.Setenv("A2A_ROOM_ID", "env-room")
+	t.Setenv("A2A_TURN_ID", "env-turn")
+	for _, test := range []struct {
+		args                    []string
+		runner, model, provider string
+	}{
+		{[]string{"room", "create", "--room-id", "child-room", "--slug", "child"}, "", "", ""},
+		{[]string{"role", "attach", "--role", "coordinator"}, "", "", ""},
+		{[]string{"role", "attach", "--role", "worker-one"}, "", "", ""},
+		{[]string{"role", "attach", "--role", "worker-one", "--runner", "agy"}, "agy", "", ""},
+		{[]string{"role", "attach", "--role", "worker-one", "--runner", "claude", "--node", "mac"}, "claude", "", ""},
+		{[]string{"role", "attach", "--role", "worker-one", "--model", "custom", "--provider", "custom-provider"}, "", "custom", "custom-provider"},
+		{[]string{"role", "attach", "--role", "worker-one", "--runner", "agy", "--provider", "explicit"}, "agy", "", "explicit"},
+	} {
+		if err := runCtl(context.Background(), test.args); err != nil {
+			t.Fatal(err)
+		}
+		command := <-received
+		if command.Agent.Runner != test.runner || command.Agent.Model != test.model || command.Agent.Provider != test.provider {
+			t.Fatal(command)
+		}
+		if command.Agent.RoleType != "" || (command.Agent.Node != "" && command.Agent.Node != "mac") {
+			t.Fatal("CLI filled server defaults", command)
+		}
+		if command.Operation == "room create" {
+			if command.Room.RoomID != "child-room" {
+				t.Fatal(command)
+			}
+		} else if command.Room.RoomID != "env-room" {
+			t.Fatal(command)
+		}
+	}
+	for _, operation := range []string{"say", "dispatch"} {
+		if err := runCtl(context.Background(), []string{operation, "--role", "worker-one", "--text", "work"}); err != nil {
+			t.Fatal(err)
+		}
+		command := <-received
+		if command.Operation != operation || command.Room.RoomID != "env-room" || command.TurnID != "env-turn" ||
+			command.Agent.RoleID != "worker-one" || command.Text != "work" {
+			t.Fatal(command)
+		}
+	}
+	t.Setenv("A2A_TURN_ID", "")
+	if err := runCtl(context.Background(), []string{"dispatch", "--role", "worker-one", "--text", "external"}); err != nil {
+		t.Fatal(err)
+	}
+	if command := <-received; command.TurnID != "" {
+		t.Fatal(command)
+	}
+	if err := runCtl(context.Background(), []string{"artifact", "publish", "--file", "report.md"}); err != nil {
+		t.Fatal(err)
+	}
+	if command := <-received; !filepath.IsAbs(command.Path) || filepath.Base(command.Path) != "report.md" {
+		t.Fatal(command)
+	}
+}
+
+func TestAgentDefaults(t *testing.T) {
+	for _, role := range []string{"coordinator", "worker", "worker-test"} {
+		agent := hub.DefaultAgent(model.Agent{RoleID: role})
+		if agent.Node != "boe-cn" {
+			t.Fatal(agent)
+		}
+		if role == "coordinator" {
+			if agent.Runner != "agy" || agent.Model != "gemini-4-neon-high" || agent.Provider != "" {
+				t.Fatal(agent)
+			}
+		} else if agent.Runner != "codex" || agent.Model != "gpt-6-astra" || agent.Provider != "model_hub" {
+			t.Fatal(agent)
+		}
 	}
 }
 

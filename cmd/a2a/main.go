@@ -46,7 +46,7 @@ func run() error {
 	case "ctl":
 		err = runCtl(ctx, os.Args[2:])
 	case "--help", "-h":
-		fmt.Println("a2a hub --config PATH\na2a node --hub-url URL --node-id mac|boe-cn --token TOKEN --state-dir PATH [--cert-sha256 SHA256]\na2a ctl [--socket PATH] hub|room|role|say|timer|artifact|migrate-v1|feishu-probe")
+		fmt.Println("a2a hub --config PATH\na2a node --hub-url URL --node-id mac|boe-cn --token TOKEN --state-dir PATH [--cert-sha256 SHA256]\na2a ctl [--socket PATH] hub|room|role|say|dispatch|timer|artifact|migrate-v1|feishu-probe")
 	default:
 		err = errors.New("unknown subcommand")
 	}
@@ -136,7 +136,11 @@ func runNode(ctx context.Context, args []string) error {
 
 func runCtl(ctx context.Context, args []string) error {
 	global := flag.NewFlagSet("ctl", flag.ContinueOnError)
-	socket := global.String("socket", "tasks/admin.sock", "Hub admin Unix socket")
+	defaultSocket := os.Getenv("A2A_ADMIN_SOCKET")
+	if defaultSocket == "" {
+		defaultSocket = "tasks/admin.sock"
+	}
+	socket := global.String("socket", defaultSocket, "Hub admin Unix socket")
 	if err := global.Parse(args); err != nil {
 		return err
 	}
@@ -159,21 +163,24 @@ func runCtl(ctx context.Context, args []string) error {
 	command := hub.Command{Operation: operation}
 	flags := flag.NewFlagSet(operation, flag.ContinueOnError)
 	flags.StringVar(&command.Room.RoomID, "room", os.Getenv("A2A_ROOM_ID"), "Room ID")
+	flags.StringVar(&command.Room.RoomID, "room-id", os.Getenv("A2A_ROOM_ID"), "Alias for --room")
 	flags.StringVar(&command.Room.Slug, "slug", "", "Room slug")
 	flags.StringVar(&command.Room.ChatID, "chat-id", "", "Existing Feishu chat ID")
 	flags.StringVar(&command.Room.Kind, "kind", "task", "task or concierge")
 	flags.BoolVar(&command.Room.Persistent, "persistent", false, "Protect room from close")
 	flags.StringVar(&command.Agent.RoleID, "role", "coordinator", "Role ID")
-	flags.StringVar(&command.Agent.Node, "node", "boe-cn", "Node name")
-	flags.StringVar(&command.Agent.Runner, "runner", "agy", "agy, codex or claude")
+	flags.StringVar(&command.Agent.Node, "node", "", "Node name")
+	flags.StringVar(&command.Agent.Runner, "runner", "", "agy, codex or claude")
 	flags.StringVar(&command.Agent.Model, "model", "", "Model")
+	flags.StringVar(&command.Agent.Provider, "provider", "", "Model provider")
 	flags.StringVar(&command.Agent.Workdir, "workdir", "", "Node-local working directory")
 	flags.StringVar(&command.Agent.Playbook, "playbook", "", "Role playbook")
 	flags.BoolVar(&command.Agent.Readonly, "readonly", false, "Allow shared workdir")
-	flags.StringVar(&command.TurnID, "turn-id", os.Getenv("A2A_TURN_ID"), "Calling turn for deferred restart")
+	flags.StringVar(&command.TurnID, "turn-id", os.Getenv("A2A_TURN_ID"), "Calling turn for dispatch or deferred restart")
 	flags.StringVar(&command.MessageID, "message-id", "", "Stable retry ID for say")
 	flags.StringVar(&command.Text, "text", "", "Message or timer prompt")
 	flags.StringVar(&command.Path, "path", "", "Artifact or v1 tasks path")
+	flags.StringVar(&command.Path, "file", "", "Alias for --path")
 	flags.StringVar(&command.Name, "name", "", "Artifact display name")
 	due := flags.String("at", "", "Timer RFC3339 absolute timestamp")
 	flags.IntVar(&command.Timer.Remaining, "count", 1, "Finite number of firings")
@@ -185,10 +192,6 @@ func runCtl(ctx context.Context, args []string) error {
 	}
 	if command.Path == "" && len(flags.Args()) == 1 {
 		command.Path = flags.Args()[0]
-	}
-	command.Agent.RoleType = "worker"
-	if command.Agent.RoleID == "coordinator" {
-		command.Agent.RoleType = "coordinator"
 	}
 	if operation == "timer set" {
 		parsed, err := time.Parse(time.RFC3339, *due)

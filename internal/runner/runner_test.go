@@ -304,6 +304,8 @@ func TestCodexResumeArgumentOrderProviderAndChildEnvironment(t *testing.T) {
 	t.Setenv("A2A_FEISHU_APP_SECRET", "private-app")
 	t.Setenv("A2A_ROOM_ID", "old-room")
 	t.Setenv("A2A_TURN_ID", "old-turn")
+	t.Setenv("A2A_ROLE_ID", "old-role")
+	t.Setenv("A2A_ADMIN_SOCKET", "/old/socket")
 	executor := Runner{}
 	for _, session := range []string{"", "session-123"} {
 		start := model.Start{TurnID: "new-turn", Prompt: "continue task", Agent: model.Agent{
@@ -328,7 +330,8 @@ func TestCodexResumeArgumentOrderProviderAndChildEnvironment(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"agy", "codex", "claude"} {
-		command, output, err := executor.command(model.Start{TurnID: "new-turn", Agent: model.Agent{Runner: name, Node: "mac", RoomID: "new-room"}})
+		command, output, err := executor.command(model.Start{TurnID: "new-turn", AdminSocket: "/hub/admin.sock",
+			Agent: model.Agent{Runner: name, Node: "mac", RoomID: "new-room", RoleID: "coordinator"}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -337,14 +340,171 @@ func TestCodexResumeArgumentOrderProviderAndChildEnvironment(t *testing.T) {
 		}
 		env := strings.Join(command.Env, "\n")
 		if strings.Contains(env, "A2A_NODE_TOKEN=") || strings.Contains(env, "A2A_FEISHU_APP_SECRET=") ||
-			strings.Contains(env, "old-room") || strings.Contains(env, "old-turn") {
+			strings.Contains(env, "old-room") || strings.Contains(env, "old-turn") || strings.Contains(env, "old-role") || strings.Contains(env, "/old/socket") {
 			t.Fatal("child inherited node credentials or stale turn identity")
 		}
-		if !strings.Contains(env, "A2A_TURN_ID=new-turn") || !strings.Contains(env, "A2A_ROOM_ID=new-room") {
+		if !strings.Contains(env, "A2A_TURN_ID=new-turn") || !strings.Contains(env, "A2A_ROOM_ID=new-room") ||
+			!strings.Contains(env, "A2A_ROLE_ID=coordinator") || !strings.Contains(env, "A2A_ADMIN_SOCKET=/hub/admin.sock") {
 			t.Fatal("missing child turn identity")
 		}
 		if strings.Contains(strings.Join(command.Args, " "), "model_provider=") {
 			t.Fatal("provider override without configured provider")
 		}
+	}
+}
+
+func TestTurnTimeoutKillsProcessGroup(t *testing.T) {
+	executor := Runner{Grace: 20 * time.Millisecond, Executables: map[string]string{"agy": script(t,
+		`trap '' INT TERM
+printf '%s\n' '{"event":"init"}'
+sleep 60 &
+wait`)}}
+	var group int
+	started := time.Now()
+	result := executor.Run(context.Background(), model.Start{TimeoutSeconds: 1, Agent: model.Agent{Runner: "agy"}},
+		func(pid, pgid int) error { group = pgid; return nil })
+	if result.Phase != model.Failed || result.Reason != "turn_timeout" || !result.Health.Error ||
+		result.Health.Interrupted || result.Health.Signals.Timeout != 1 || time.Since(started) > 5*time.Second {
+		t.Fatal(result, time.Since(started))
+	}
+	deadline := time.Now().Add(time.Second)
+	for syscall.Kill(-group, 0) == nil && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if syscall.Kill(-group, 0) == nil {
+		t.Fatal("timeout left a live process group")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	result = executor.Run(ctx, model.Start{TimeoutSeconds: 1, Agent: model.Agent{Runner: "agy"}}, nil)
+	if result.Phase != model.Interrupted || result.Reason != "cancelled" || result.Health.Signals.Timeout != 0 || result.Health.Error {
+		t.Fatal("active cancellation counted as timeout", result)
+	}
+}
+
+func TestFailureIncludesLastStderrLine(t *testing.T) {
+	for _, failure := range []string{"exit", "stream"} {
+		t.Run(failure, func(t *testing.T) {
+			body := `printf '%s\n' '{"event":"result","result":{"error":"failure"}}'
+printf '%s\n' 'earlier diagnostic' '` + strings.Repeat("错", 260) + `' '' '  ' >&2`
+			if failure == "exit" {
+				body += "\nexit 1"
+			}
+			executor := Runner{Executables: map[string]string{"agy": script(t, body)}}
+			result := executor.Run(context.Background(), model.Start{Agent: model.Agent{Runner: "agy"}}, nil)
+			prefix := "runner_error: "
+			if failure == "exit" {
+				prefix = "exit status 1: "
+			}
+			if result.Phase != model.Failed || result.Reason != prefix+strings.Repeat("错", 240) {
+				t.Fatal(result)
+			}
+		})
+	}
+}
+
+func TestExpiredResumeClearsSessionWithoutRetry(t *testing.T) {
+	for _, marker := range []string{"SESSION NOT FOUND", "Conversation Not Found", "thread not found", "Invalid Session", "unknown session"} {
+		for _, output := range []string{"stdout", "stderr"} {
+			t.Run(marker+"/"+output, func(t *testing.T) {
+				body := `printf '%s\n' '{"type":"error","message":"` + marker + `"}'`
+				if output == "stderr" {
+					body += " >&2"
+				}
+				body += "\nexit 1"
+				executor := Runner{Executables: map[string]string{"codex": script(t, body)}}
+				for _, session := range []string{"expired", ""} {
+					result := executor.Run(context.Background(), model.Start{Agent: model.Agent{Runner: "codex", SessionID: session}}, nil)
+					if result.Phase != model.Failed || result.ClearSession != (session != "") || result.SessionID != "" {
+						t.Fatal(result)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestChildReceivesAdminEnvironment(t *testing.T) {
+	t.Setenv("A2A_NODE_TOKEN", "private-node")
+	t.Setenv("A2A_FEISHU_APP_SECRET", "private-app")
+	t.Setenv("A2A_ADMIN_SOCKET", "/parent/admin.sock")
+	executor := Runner{Executables: map[string]string{"agy": script(t, `test -z "$A2A_NODE_TOKEN$A2A_FEISHU_APP_SECRET" || exit 2
+printf '{"event":"result","result":{"response":"%s|%s|%s|%s"}}\n' "$A2A_ADMIN_SOCKET" "$A2A_ROLE_ID" "$A2A_ROOM_ID" "$A2A_TURN_ID"`)}}
+	for role, socket := range map[string]string{"coordinator": "/hub/admin.sock", "worker-1": ""} {
+		result := executor.Run(context.Background(), model.Start{TurnID: "turn", AdminSocket: socket,
+			Agent: model.Agent{Runner: "agy", RoleID: role, RoomID: "room"}}, nil)
+		if result.Phase != model.Succeeded || result.Reply != socket+"|"+role+"|room|turn" {
+			t.Fatal(result)
+		}
+	}
+}
+
+func TestSuccessfulParentDoesNotWaitForDescendantsHoldingOutput(t *testing.T) {
+	executor := Runner{Grace: 20 * time.Millisecond, Executables: map[string]string{"agy": script(t,
+		`printf '%s\n' '{"event":"result","result":{"response":"done"}}'
+sleep 60 &
+exit 0`)}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var group int
+	started := time.Now()
+	result := executor.Run(ctx, model.Start{TimeoutSeconds: 1, Agent: model.Agent{Runner: "agy"}},
+		func(pid, pgid int) error { group = pgid; return nil })
+	defer StopGroup(group, time.Millisecond)
+	if result.Phase != model.Succeeded || result.Reply != "done" || result.Reason != "" ||
+		result.Health.Error || result.Health.Signals.Timeout != 0 || ctx.Err() != nil || time.Since(started) > time.Second {
+		t.Fatal("successful parent blocked by inherited output pipe", result, time.Since(started))
+	}
+	deadline := time.Now().Add(time.Second)
+	for syscall.Kill(-group, 0) == nil && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if syscall.Kill(-group, 0) == nil {
+		t.Fatal("descendant process group survived")
+	}
+}
+
+func TestSessionIsKeptForUnrelatedFailuresAndSuccessfulOutput(t *testing.T) {
+	for _, body := range []string{
+		`printf '%s\n' '{"event":"result","result":{"response":"session not found is a test fixture"}}'`,
+		`printf '%s\n' '{"event":"result","result":{"response":"session not found is a test fixture"}}'; exit 1`,
+		`printf '%s\n' '{"event":"result","result":{"response":"session not found is a test fixture"}}' '{"event":"error","message":"HTTP 503"}'`,
+		`printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"invalid session is a test fixture"}}'; exit 1`,
+		`printf '%s\n' 'session not found banner' '{"event":"init"}'; exit 1`,
+		`printf '%s\n' '{"event":"result","result":{"error":"HTTP 503"}}'; exit 1`,
+	} {
+		executor := Runner{Executables: map[string]string{"agy": script(t, body)}}
+		result := executor.Run(context.Background(), model.Start{Agent: model.Agent{Runner: "agy", SessionID: "valid"}}, nil)
+		if result.ClearSession || result.SessionID != "valid" {
+			t.Fatal("cleared unrelated session", result)
+		}
+	}
+}
+
+func TestSessionExpiryOnlyUsesErrorEventsAndStderr(t *testing.T) {
+	for _, test := range []struct {
+		name, runner, output string
+		expired              bool
+	}{
+		{"stream-error", "agy", `{"type":"error","message":"session not found"}`, true},
+		{"turn-failed", "codex", `{"type":"turn.failed","error":{"message":"thread not found"}}`, true},
+		{"final-error", "agy", `{"event":"result","result":{"error":"conversation not found"}}`, true},
+		{"claude-error", "claude", `{"is_error":true,"result":"unknown session"}`, true},
+		{"claude-error-field", "claude", `{"is_error":true,"error":"invalid session"}`, true},
+		{"claude-response", "claude", `{"is_error":false,"result":"unknown session is a test fixture"}`, false},
+		{"claude-malformed", "claude", `unknown session is a test fixture`, false},
+		{"normal-tool-output", "codex", `{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"session not found"}}`, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			executor := Runner{Executables: map[string]string{test.runner: script(t, "printf '%s\\n' '"+test.output+"'\nexit 1")}}
+			result := executor.Run(context.Background(), model.Start{Agent: model.Agent{Runner: test.runner, Node: "mac", SessionID: "resumed"}}, nil)
+			expected := "resumed"
+			if test.expired {
+				expected = ""
+			}
+			if result.Phase != model.Failed || result.ClearSession != test.expired || result.SessionID != expected {
+				t.Fatal(result)
+			}
+		})
 	}
 }

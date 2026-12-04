@@ -179,11 +179,13 @@ func Wrap(kind MessageType, turnID string, epoch int64, payload any) Envelope {
 }
 
 type Start struct {
-	TurnID       string   `json:"turn_id"`
-	SessionEpoch int64    `json:"session_epoch"`
-	Agent        Agent    `json:"agent"`
-	Prompt       string   `json:"prompt"`
-	InputIDs     []string `json:"input_ids"`
+	AdminSocket    string   `json:"admin_socket"`
+	TimeoutSeconds int      `json:"timeout_seconds"`
+	TurnID         string   `json:"turn_id"`
+	SessionEpoch   int64    `json:"session_epoch"`
+	Agent          Agent    `json:"agent"`
+	Prompt         string   `json:"prompt"`
+	InputIDs       []string `json:"input_ids"`
 }
 
 type Result struct {

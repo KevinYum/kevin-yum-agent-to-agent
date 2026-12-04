@@ -38,6 +38,7 @@ type Reconciler struct {
 	Store        *store.Store
 	Broker       *broker.Broker
 	OwnerOpenID  string
+	AdminSocket  string
 	Budget       int
 	RestartReady chan struct{}
 	requests     chan request
@@ -257,27 +258,7 @@ func (reconciler *Reconciler) apply(transaction *store.Tx, input request, jobs *
 			return err
 		}
 	case "dispatch":
-		turn := input.turn
-		if turn.Trigger != "dispatch" || turn.CauseID == "" || turn.TurnID == "" {
-			return errors.New("dispatch requires turn_id, cause_id and trigger=dispatch")
-		}
-		if _, err := transaction.Turn(turn.TurnID); err == nil {
-			return nil
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		agent, err := transaction.Agent(turn.RoomID, turn.RoleID)
-		if err != nil {
-			return err
-		}
-		turn.Phase, turn.SessionEpoch, turn.CreatedAt = model.Queued, agent.SessionEpoch, time.Now().UnixMilli()
-		turn.Preemptible = false
-		if agent.RoleType == "worker" {
-			if _, err := transaction.Exec("UPDATE rooms SET status='active' WHERE room_id=? AND status='paused'", turn.RoomID); err != nil {
-				return err
-			}
-		}
-		return reconciler.automatic(transaction, turn)
+		return reconciler.dispatch(transaction, input.turn)
 	case "restart":
 		if input.turn.TurnID == "" {
 			return transaction.SetMeta("pending_restart", "ready")
@@ -488,6 +469,67 @@ func (reconciler *Reconciler) automatic(transaction *store.Tx, turn model.Turn) 
 	return transaction.PutTurn(turn)
 }
 
+func (reconciler *Reconciler) dispatch(transaction *store.Tx, turn model.Turn) error {
+	if turn.Trigger != "dispatch" || turn.CauseID == "" || turn.TurnID == "" {
+		return errors.New("dispatch requires turn_id, cause_id and trigger=dispatch")
+	}
+	if _, err := transaction.Turn(turn.TurnID); err == nil {
+		return nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	room, err := transaction.Room(turn.RoomID)
+	if err != nil {
+		return fmt.Errorf("dispatch room %q: %w", turn.RoomID, err)
+	}
+	if room.Status != "active" {
+		return fmt.Errorf("cannot dispatch to a %s room", room.Status)
+	}
+	agent, err := transaction.Agent(turn.RoomID, turn.RoleID)
+	if err != nil {
+		return fmt.Errorf("dispatch target %q: %w", turn.RoleID, err)
+	}
+	if !agent.Enabled {
+		return fmt.Errorf("dispatch target %q is disabled", turn.RoleID)
+	}
+	if turn.ParentTurnID != "" {
+		parent, err := transaction.Turn(turn.ParentTurnID)
+		if err != nil {
+			return fmt.Errorf("dispatch parent turn: %w", err)
+		}
+		if parent.RoomID != turn.RoomID {
+			return errors.New("dispatch must stay in the originating room")
+		}
+		if parent.RoleID == "coordinator" && agent.RoleType == "coordinator" {
+			return errors.New("coordinator cannot dispatch to itself")
+		}
+		turn.CauseID = parent.CauseID
+	}
+	turn.Phase, turn.SessionEpoch, turn.CreatedAt = model.Queued, agent.SessionEpoch, time.Now().UnixMilli()
+	turn.Preemptible = false
+	return reconciler.automatic(transaction, turn)
+}
+
+func nextTargets(reply string) (string, []string) {
+	var lines, targets []string
+	for _, line := range strings.Split(reply, "\n") {
+		value, control := strings.CutPrefix(strings.TrimSpace(line), "NEXT_TARGET:")
+		if !control {
+			lines = append(lines, line)
+			continue
+		}
+		for _, target := range strings.Fields(strings.ReplaceAll(value, ",", " ")) {
+			if strings.HasPrefix(target, "@") {
+				role := strings.TrimPrefix(target, "@")
+				if !slices.Contains(targets, role) {
+					targets = append(targets, role)
+				}
+			}
+		}
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n")), targets
+}
+
 func (reconciler *Reconciler) result(transaction *store.Tx, node string, result model.Result) error {
 	turn, err := assigned(transaction, node, result.TurnID, result.SessionEpoch)
 	if err != nil {
@@ -558,7 +600,8 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 	}
 	if result.Phase == model.Failed || unknown {
 		if err := notice(transaction, turn.RoomID, turn.TurnID, "alert", "error", map[string]string{
-			"tag": "ROLE_ERROR", "to_role": "user", "color": "red", "reason": result.Reason, "input_evidence": result.InputEvidence}); err != nil {
+			"tag": "ROLE_ERROR", "to_role": "user", "color": "red", "reason": result.Reason, "input_evidence": result.InputEvidence,
+			"role_id": turn.RoleID, "phase": string(result.Phase), "turn_id": turn.TurnID}); err != nil {
 			return err
 		}
 	}
@@ -568,10 +611,45 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 	}
 	if agent.RoleType == "coordinator" {
 		if result.Phase == model.Succeeded {
-			if err := applyReplyState(transaction, turn.RoomID, result.Reply); err != nil {
+			reply, targets := nextTargets(result.Reply)
+			if err := applyReplyState(transaction, turn.RoomID, reply); err != nil {
 				return err
 			}
-			return notice(transaction, turn.RoomID, turn.TurnID, "reply", "reply", result.Reply)
+			_, body := ReplyState(reply)
+			room, err := transaction.Room(turn.RoomID)
+			if err != nil {
+				return err
+			}
+			var dispatched []string
+			for _, role := range targets {
+				target, err := transaction.Agent(turn.RoomID, role)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+				if err != nil || !target.Enabled || target.RoleType == "coordinator" || room.Status != "active" {
+					reply += fmt.Sprintf("\n未派发给 %s：目标必须是已启用 Worker，且房间处于 active 状态。", role)
+					continue
+				}
+				child := model.Turn{TurnID: uuid.NewString(), RoomID: turn.RoomID, RoleID: role,
+					CauseID: turn.CauseID, ParentTurnID: turn.TurnID, Trigger: "dispatch",
+					Prompt: body}
+				if err := reconciler.dispatch(transaction, child); err != nil {
+					return err
+				}
+				if _, err := transaction.Turn(child.TurnID); err == nil {
+					dispatched = append(dispatched, role)
+				} else if !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+			}
+			if _, visible := ReplyState(reply); visible == "" {
+				confirmation := "已收到。"
+				if len(dispatched) > 0 {
+					confirmation = "已派发给 " + strings.Join(dispatched, ", ") + " 执行，完成后自动汇报。"
+				}
+				reply = strings.TrimSpace(reply + "\n" + confirmation)
+			}
+			return notice(transaction, turn.RoomID, turn.TurnID, "reply", "reply", reply)
 		}
 		return nil
 	}
@@ -588,7 +666,7 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 	}
 	callback := model.Turn{TurnID: uuid.NewString(), RoomID: turn.RoomID, RoleID: coordinator.RoleID,
 		Phase: model.Queued, CauseID: turn.CauseID, ParentTurnID: turn.TurnID, SessionEpoch: coordinator.SessionEpoch,
-		Trigger: "dispatch_result", Prompt: fmt.Sprintf("%s: %s\n%s", turn.RoleID, result.Phase, result.Reply),
+		Trigger: "dispatch_result", Prompt: fmt.Sprintf("[WORKER_RESULT] role=%s phase=%s reason=%s\n%s", turn.RoleID, result.Phase, result.Reason, result.Reply),
 		CreatedAt: time.Now().UnixMilli()}
 	return reconciler.automatic(transaction, callback)
 }
@@ -684,7 +762,15 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 			default:
 				turn.Phase, turn.Reason = model.Running, "dispatching"
 				turn.Request = &model.Start{TurnID: turn.TurnID, SessionEpoch: turn.SessionEpoch,
-					Agent: agent, Prompt: turn.Prompt, InputIDs: turn.InputIDs}
+					Agent: agent, Prompt: turn.Prompt, InputIDs: turn.InputIDs,
+					TimeoutSeconds: 1800}
+				if agent.RoleType == "coordinator" {
+					turn.Request.AdminSocket = reconciler.AdminSocket
+					turn.Request.TimeoutSeconds = 900
+					if agent.SessionID == "" {
+						turn.Request.Prompt = coordinatorGuide + "\n\n" + turn.Prompt
+					}
+				}
 				*jobs = append(*jobs, job{kind: model.StartTurn, start: *turn.Request})
 				if err := addEvent(transaction, turn.RoomID, turn.TurnID, "TurnStarted", agent.Node); err != nil {
 					return err
@@ -697,6 +783,12 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 	}
 	return nil
 }
+
+const coordinatorGuide = `你是唯一向用户发声的角色；收到指令先简短、及时回复用户。
+fork worker 用 a2a ctl role attach --role worker-<name> --workdir <dir>；异步派单用 a2a ctl dispatch --role worker-<name> --text "..."，或回复末尾独立行 NEXT_TARGET: @worker-<name>。
+独立子任务群用 a2a ctl room create --room-id t_<id> --slug "<name>" --workdir <dir>。
+Worker 完工或失败后，Hub 会自动以 [WORKER_RESULT] 唤醒你汇总回复用户。
+长报告用 a2a ctl artifact publish --room "$A2A_ROOM_ID" --file <md> 发布飞书云文档。`
 
 func (reconciler *Reconciler) mergeInputs(transaction *store.Tx, jobs *[]job) error {
 	pending, err := transaction.PendingInbox()

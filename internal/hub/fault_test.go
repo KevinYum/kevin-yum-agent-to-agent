@@ -19,9 +19,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/feishu"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/node"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
+	lark "github.com/larksuite/oapi-sdk-go/v3"
 )
 
 func faultConfig(t *testing.T) Config {
@@ -403,4 +405,274 @@ while :; do sleep 0.02; done
 		control.Store.ReadDB.QueryRow("SELECT COUNT(*) FROM turns WHERE reason='stale_epoch'").Scan(&stale)
 		return stale == 1
 	})
+}
+
+func TestCoordinatorWorkerRoundTrip(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "a2a")
+	build := exec.Command("go", "build", "-o", binary, "./cmd/a2a")
+	build.Dir = filepath.Join("..", "..")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatal(err, string(output))
+	}
+	for _, dispatch := range []string{"NEXT_TARGET", "ctl"} {
+		for _, outcome := range []string{"success", "failure"} {
+			t.Run(dispatch+"/"+outcome, func(t *testing.T) {
+				config := faultConfig(t)
+				control, err := Open(context.Background(), config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer control.Close()
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				for _, command := range []Command{
+					{Operation: "room create", Room: model.Room{RoomID: "room", Slug: "roundtrip", ChatID: "chat"},
+						Agent: model.Agent{Node: "mac", Workdir: config.Root}},
+					{Operation: "role attach", Room: model.Room{RoomID: "room"},
+						Agent: model.Agent{RoleID: "worker-1", Node: "mac", Runner: "agy", Workdir: config.Root, Readonly: true}},
+				} {
+					if _, err := control.Execute(ctx, command); err != nil {
+						t.Fatal(err)
+					}
+				}
+				sent := make(chan string, 10)
+				api := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+					writer.Header().Set("Content-Type", "application/json")
+					if strings.Contains(request.URL.Path, "tenant_access_token") {
+						fmt.Fprint(writer, `{"code":0,"tenant_access_token":"test-token","expire":7200}`)
+						return
+					}
+					var message struct {
+						Content string `json:"content"`
+					}
+					if err := json.NewDecoder(request.Body).Decode(&message); err != nil {
+						t.Error(err)
+					}
+					sent <- message.Content
+					fmt.Fprint(writer, `{"code":0,"data":{"message_id":"reply-card"}}`)
+				}))
+				defer api.Close()
+				control.Feishu.Bot, err = feishu.NewBot("cli_roundtrip", "test-secret", lark.WithOpenBaseUrl(api.URL))
+				if err != nil {
+					t.Fatal(err)
+				}
+				initial := `printf '%s\n' '{"event":"result","result":{"response":"收到，交给 worker-1 执行。\nNEXT_TARGET: @worker-1"}}'`
+				if dispatch == "ctl" {
+					initial = `'` + binary + `' ctl dispatch --role worker-1 --text "do the work" >/dev/null || exit 2
+printf '%s\n' '{"event":"result","result":{"response":"收到，已派发给 worker-1。"}}'`
+				}
+				worker := `printf '%s\n' '{"event":"result","result":{"response":"worker complete"}}'`
+				if outcome == "failure" {
+					worker = "printf 'worker diagnostic\\n' >&2\nexit 1"
+				}
+				script := `#!/bin/sh
+printf '%s\n' '{"event":"init","conversation_id":"live-session"}'
+if [ "$A2A_ROLE_ID" = "coordinator" ]; then
+  case "$*" in
+    *"[WORKER_RESULT] role="*)
+      printf '%s\n' "$*" > '` + config.Root + `/callback'
+      printf '%s\n' '{"event":"result","result":{"response":"汇总：已收到 Worker 结果。"}}'
+      ;;
+    *) ` + initial + ` ;;
+  esac
+else
+  echo ready > '` + config.Root + `/worker-ready'
+  while [ ! -f '` + config.Root + `/release' ]; do sleep 0.02; done
+  ` + worker + `
+fi
+`
+				path := filepath.Join(config.Root, "fake-cli")
+				if err := os.WriteFile(path, []byte(script), 0700); err != nil {
+					t.Fatal(err)
+				}
+				hubDone := make(chan error, 1)
+				go func() { hubDone <- control.Run(ctx) }()
+				defer func() { cancel(); <-hubDone }()
+				await(t, func() bool { return adminCall(config, Command{Operation: "hub status"}, nil) == nil })
+				executor, err := node.Open("mac", filepath.Join(config.Root, "node"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				executor.Runner.Executables = map[string]string{"agy": path}
+				executor.Runner.Grace = 20 * time.Millisecond
+				executor.HubURL, executor.Token = "ws://"+config.Listen+"/node", "test-mac"
+				executor.Reconnect, executor.PingEvery = 20*time.Millisecond, 30*time.Millisecond
+				nodeContext, stopNode := context.WithCancel(ctx)
+				nodeDone := make(chan error, 1)
+				go func() { nodeDone <- executor.Run(nodeContext) }()
+				defer func() { stopNode(); <-nodeDone }()
+				await(t, func() bool { return control.Broker.Status("mac").State == model.Ready })
+				if err := control.Reconciler.Ingest(ctx, model.InboxEvent{MessageID: "human", RoomID: "room",
+					SenderOpenID: config.OwnerOpenID, Source: "human", Body: "请派 Worker 完成任务并汇总"}); err != nil {
+					t.Fatal(err)
+				}
+				await(t, func() bool {
+					var count int
+					err := control.Store.ReadDB.QueryRow("SELECT COUNT(*) FROM outbox WHERE kind='reply'").Scan(&count)
+					_, ready := os.Stat(filepath.Join(config.Root, "worker-ready"))
+					return err == nil && count == 1 && ready == nil
+				})
+				if err := control.Feishu.FlushMessages(ctx); err != nil {
+					t.Fatal(err)
+				}
+				initialCard := <-sent
+				if !strings.Contains(initialCard, "收到") || strings.Contains(initialCard, "NEXT_TARGET:") {
+					t.Fatal(initialCard)
+				}
+				if err := os.WriteFile(filepath.Join(config.Root, "release"), []byte("go"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				await(t, func() bool {
+					var count int
+					return control.Store.ReadDB.QueryRow("SELECT COUNT(*) FROM turns WHERE trigger='dispatch_result' AND phase='Succeeded'").Scan(&count) == nil && count == 1
+				})
+				turns, err := control.Store.Turns(ctx, "")
+				if err != nil || len(turns) != 3 {
+					t.Fatal(turns, err)
+				}
+				byTrigger := make(map[string]model.Turn)
+				for _, turn := range turns {
+					byTrigger[turn.Trigger] = turn
+					timeout := 900
+					socket := config.AdminSocket
+					if turn.RoleID == "worker-1" {
+						timeout = 1800
+						socket = ""
+					}
+					if turn.CauseID != "human" || turn.Request.AdminSocket != socket || turn.Request.TimeoutSeconds != timeout {
+						t.Fatal(turn.Request)
+					}
+				}
+				child, callback := byTrigger["dispatch"], byTrigger["dispatch_result"]
+				phase, reason, reply := model.Succeeded, "", "worker complete"
+				if outcome == "failure" {
+					phase, reason, reply = model.Failed, "exit status 1: worker diagnostic", ""
+				}
+				expected := fmt.Sprintf("[WORKER_RESULT] role=worker-1 phase=%s reason=%s\n%s", phase, reason, reply)
+				if child.Phase != phase || child.ParentTurnID != byTrigger["human"].TurnID ||
+					callback.ParentTurnID != child.TurnID || callback.Prompt != expected || callback.Request.Prompt != expected {
+					t.Fatal(child, callback)
+				}
+				if err := control.Feishu.FlushMessages(ctx); err != nil {
+					t.Fatal(err)
+				}
+				summary, alert := false, false
+				for len(sent) > 0 {
+					card := <-sent
+					summary = summary || strings.Contains(card, "汇总")
+					alert = alert || (strings.Contains(card, "ROLE_ERROR · worker-1 (Failed)") && strings.Contains(card, reason))
+				}
+				if !summary || alert != (outcome == "failure") {
+					t.Fatal("missing summary or role alert", summary, alert)
+				}
+			})
+		}
+	}
+}
+
+func TestDispatchValidationAndExternalCause(t *testing.T) {
+	config := faultConfig(t)
+	seed(t, config)
+	control, err := Open(context.Background(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer control.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- control.Reconciler.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	command := Command{Operation: "dispatch", Room: model.Room{RoomID: "room"}, Agent: model.Agent{RoleID: "worker"}, Text: "external work"}
+	id, err := control.Execute(ctx, command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turns, err := control.Store.Turns(ctx, "WHERE turn_id=?", id)
+	if err != nil || len(turns) != 1 || turns[0].ParentTurnID != "" || turns[0].CauseID != turns[0].TurnID || turns[0].Trigger != "dispatch" {
+		t.Fatal(turns, err)
+	}
+	if err := control.Reconciler.Ingest(ctx, model.InboxEvent{MessageID: "parent", RoomID: "room", Source: "human", SenderOpenID: config.OwnerOpenID, Body: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	parents, err := control.Store.Turns(ctx, "WHERE trigger='human'")
+	if err != nil || len(parents) != 1 {
+		t.Fatal(parents, err)
+	}
+	command.TurnID, command.Agent.RoleID = parents[0].TurnID, "coordinator"
+	if _, err := control.Execute(ctx, command); err == nil || !strings.Contains(err.Error(), "itself") {
+		t.Fatal("self-dispatch accepted", err)
+	}
+	command.Agent.RoleID = "worker-missing"
+	if _, err := control.Execute(ctx, command); err == nil || !strings.Contains(err.Error(), "worker-missing") {
+		t.Fatal("missing target accepted", err)
+	}
+	command.Agent.RoleID = "worker"
+	if _, err := control.Store.WriteDB.Exec("UPDATE agents SET enabled=0 WHERE role_id='worker'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := control.Execute(ctx, command); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatal("disabled target accepted", err)
+	}
+	if _, err := control.Store.WriteDB.Exec("UPDATE rooms SET status='paused'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := control.Execute(ctx, command); err == nil || !strings.Contains(err.Error(), "paused") {
+		t.Fatal("paused room accepted dispatch", err)
+	}
+	if _, err := control.Store.WriteDB.Exec("UPDATE rooms SET status='closed'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := control.Execute(ctx, command); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatal("closed room accepted dispatch", err)
+	}
+}
+
+func TestSayToCoordinatorIgnoresInheritedCallingTurn(t *testing.T) {
+	config := faultConfig(t)
+	seed(t, config)
+	control, err := Open(context.Background(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer control.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- control.Reconciler.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	if _, err := control.Execute(ctx, Command{Operation: "room create",
+		Room: model.Room{RoomID: "other", Slug: "other", ChatID: "other-chat"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := control.Reconciler.Ingest(ctx, model.InboxEvent{MessageID: "parent", RoomID: "room",
+		Source: "human", SenderOpenID: config.OwnerOpenID, Body: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	parents, err := control.Store.Turns(ctx, "WHERE trigger='human'")
+	if err != nil || len(parents) != 1 {
+		t.Fatal(parents, err)
+	}
+	for _, room := range []string{"room", "other"} {
+		for _, role := range []string{"", "coordinator"} {
+			command := Command{Operation: "say", Room: model.Room{RoomID: room}, Agent: model.Agent{RoleID: role},
+				TurnID: parents[0].TurnID, Text: "followup"}
+			id, err := control.Execute(ctx, command)
+			if err != nil {
+				t.Fatal(room, role, err)
+			}
+			var target, source string
+			if err := control.Store.ReadDB.QueryRow("SELECT target_role,source FROM inbox_events WHERE message_id=?", id).
+				Scan(&target, &source); err != nil || target != "coordinator" || source != "cli" {
+				t.Fatal("say bypassed normal ingest", target, source, err)
+			}
+		}
+	}
+	id, err := control.Execute(ctx, Command{Operation: "say", Room: model.Room{RoomID: "room"},
+		Agent: model.Agent{RoleID: "worker"}, TurnID: parents[0].TurnID, Text: "explicit worker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	children, err := control.Store.Turns(ctx, "WHERE turn_id=?", id)
+	if err != nil || len(children) != 1 || children[0].ParentTurnID != parents[0].TurnID || children[0].Trigger != "dispatch" {
+		t.Fatal("explicit worker say lost dispatch semantics", children, err)
+	}
 }

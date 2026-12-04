@@ -149,10 +149,24 @@ func (bot *Bot) CreateChat(ctx context.Context, name, owner, dedup string) (stri
 	return result.ChatID, err
 }
 
-func Card(title, text, color string) map[string]any {
+type Button struct {
+	Text string `json:"text"`
+	URL  string `json:"url"`
+}
+
+func Card(title, text, color string, buttons ...Button) map[string]any {
+	elements := []any{map[string]string{"tag": "markdown", "content": text}}
+	for _, button := range buttons {
+		elements = append(elements, map[string]any{
+			"tag": "button", "type": "primary",
+			"text": map[string]string{"tag": "plain_text", "content": button.Text},
+			"behaviors": []any{map[string]string{"type": "open_url", "default_url": button.URL,
+				"pc_url": button.URL, "ios_url": button.URL, "android_url": button.URL}},
+		})
+	}
 	return map[string]any{
 		"schema": "2.0",
 		"header": map[string]any{"title": map[string]string{"tag": "plain_text", "content": title}, "template": color},
-		"body":   map[string]any{"elements": []any{map[string]string{"tag": "markdown", "content": text}}},
+		"body":   map[string]any{"elements": elements},
 	}
 }

@@ -28,21 +28,45 @@ func enqueue(transaction *store.Tx, roomID, key, kind string, body any) error {
 
 func ReplyCard(payload json.RawMessage, kind, owner string) map[string]any {
 	var text string
+	color, title := "blue", "A2A"
 	if json.Unmarshal(payload, &text) != nil {
 		var detail struct {
 			Tag    string `json:"tag"`
 			Reason string `json:"reason"`
+			RoleID string `json:"role_id"`
+			Phase  string `json:"phase"`
+			TurnID string `json:"turn_id"`
 		}
 		_ = json.Unmarshal(payload, &detail)
 		text = detail.Tag + "\n" + detail.Reason
+		if kind == "alert" {
+			title = detail.Tag
+			if detail.RoleID != "" {
+				title += " · " + detail.RoleID + " (" + detail.Phase + ")"
+			}
+			text = "角色: " + detail.RoleID + "\n阶段: " + detail.Phase + "\n原因: " + detail.Reason
+			if detail.TurnID != "" {
+				text += "\nTurn: " + detail.TurnID
+			}
+			if detail.RoleID == "coordinator" {
+				text += "\n可重发消息重试，或发送 /new 重置会话"
+			}
+		}
 	}
-	state, text := reconciler.ReplyState(text)
-	color, title := "blue", "A2A"
+	state := ""
+	if kind == "alert" {
+		text = strings.NewReplacer("<", "＜", ">", "＞", "[", "［", "]", "］", "`", "｀").Replace(text)
+	} else {
+		state, text = reconciler.ReplyState(text)
+	}
 	if state == "NEED_INPUT" {
 		color = "purple"
 	}
 	if kind == "alert" {
-		color, title = "red", "ROLE_ERROR"
+		color = "red"
+		if title == "A2A" || title == "" {
+			title = "ROLE_ERROR"
+		}
 	}
 	if state == "NEED_INPUT" || state == "DONE_PAUSED" || kind == "alert" {
 		text = "<at id=" + html.EscapeString(owner) + "></at>\n" + text

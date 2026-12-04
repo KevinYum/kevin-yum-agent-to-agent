@@ -175,7 +175,7 @@ func TestOfflineMergingRestoreAndIdempotentSettlement(t *testing.T) {
 	}
 	peer := test.peer(t, model.NodeHello{})
 	start := nextStart(t, peer)
-	if start.Prompt != "first\n\nsecond\n\nthird" {
+	if start.Prompt != coordinatorGuide+"\n\nfirst\n\nsecond\n\nthird" {
 		t.Fatal(start)
 	}
 	test.finish(t, start, model.Succeeded, "Exact", start.InputIDs)
@@ -502,12 +502,196 @@ func TestRefusalClearsSessionWithoutRetryAndTimersPause(t *testing.T) {
 		t.Fatal(err)
 	}
 	timed := nextStart(t, peer)
-	if timed.Prompt != "scheduled" {
+	if timed.Prompt != coordinatorGuide+"\n\nscheduled" {
 		t.Fatal(timed)
 	}
 	test.ingest(t, "pause", "/pause")
 	var count int
 	if err := test.database.ReadDB.QueryRow("SELECT COUNT(*) FROM timers").Scan(&count); err != nil || count != 0 {
 		t.Fatal(count, err)
+	}
+}
+
+func TestCoordinatorGuideAndMultipleNextTargets(t *testing.T) {
+	test := setup(t, 20)
+	test.reconciler.AdminSocket = "/hub/admin.sock"
+	peer := test.peer(t, model.NodeHello{})
+	test.ingest(t, "human", "do the work")
+	start := nextStart(t, peer)
+	if start.TimeoutSeconds != 900 || start.AdminSocket != "/hub/admin.sock" ||
+		start.Prompt != coordinatorGuide+"\n\ndo the work" || len(strings.Split(coordinatorGuide, "\n")) != 5 {
+		t.Fatal(start)
+	}
+	result := model.Result{TurnID: start.TurnID, Phase: model.Succeeded, InputEvidence: "Exact",
+		CommittedInputIDs: start.InputIDs, SessionID: "coordinator-session",
+		Reply: "NEXT_TARGET: @worker-one\nNEXT_TARGET: @worker-two @worker-one"}
+	for range 2 {
+		if err := test.reconciler.Handle(test.ctx, "mac", model.Wrap(model.TurnResult, start.TurnID, 0, result)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen := make(map[string]bool)
+	for range 2 {
+		child := nextStart(t, peer)
+		seen[child.Agent.RoleID] = true
+		if child.TimeoutSeconds != 1800 || child.Prompt != "" || child.AdminSocket != "" {
+			t.Fatal(child)
+		}
+	}
+	if !seen["worker-one"] || !seen["worker-two"] {
+		t.Fatal(seen)
+	}
+	var raw string
+	if err := test.database.ReadDB.QueryRow("SELECT payload_json FROM outbox WHERE kind='reply'").Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var reply string
+	if err := json.Unmarshal([]byte(raw), &reply); err != nil || reply != "已派发给 worker-one, worker-two 执行，完成后自动汇报。" {
+		t.Fatal(reply, err)
+	}
+	for _, turn := range test.turns(t) {
+		if turn.Trigger == "dispatch" && (turn.CauseID != "human" || turn.ParentTurnID != start.TurnID) {
+			t.Fatal(turn)
+		}
+	}
+	test.ingest(t, "followup", "more")
+	resumed := nextStart(t, peer)
+	if resumed.Prompt != "more" || resumed.Agent.SessionID != "coordinator-session" {
+		t.Fatal("guide repeated on resume", resumed)
+	}
+}
+
+func TestNextTargetPromptDoesNotAccumulateWorkerResults(t *testing.T) {
+	test := setup(t, 20)
+	peer := test.peer(t, model.NodeHello{})
+	test.dispatch(t, "worker-turn", "worker-one", "cause")
+	worker := nextStart(t, peer)
+	for range 3 {
+		test.finish(t, worker, model.Succeeded, "Unknown", nil)
+		coordinator := nextStart(t, peer)
+		if !strings.Contains(coordinator.Prompt, "[WORKER_RESULT]") {
+			t.Fatal(coordinator)
+		}
+		result := model.Result{TurnID: coordinator.TurnID, Phase: model.Succeeded, InputEvidence: "Unknown",
+			Reply: "TASK_STATE: ACTIVE\nNEXT_TARGET: @worker-one\nnext step"}
+		if err := test.reconciler.Handle(test.ctx, "mac", model.Wrap(model.TurnResult, coordinator.TurnID, 0, result)); err != nil {
+			t.Fatal(err)
+		}
+		worker = nextStart(t, peer)
+		if worker.Prompt != "next step" {
+			t.Fatal("worker prompt accumulated history or control lines", worker)
+		}
+	}
+}
+
+func TestPausedRoomRejectsDispatchAndWorkerCallbacks(t *testing.T) {
+	for _, phase := range []model.Phase{model.Succeeded, model.Failed, model.Interrupted} {
+		t.Run(string(phase), func(t *testing.T) {
+			test := setup(t, 20)
+			peer := test.peer(t, model.NodeHello{})
+			test.dispatch(t, "worker-turn", "worker-one", "cause")
+			start := nextStart(t, peer)
+			test.ingest(t, "pause", "/pause")
+			for _, role := range []string{"coordinator", "worker-one"} {
+				err := test.reconciler.Dispatch(test.ctx, model.Turn{TurnID: "paused-" + role, RoomID: "room",
+					RoleID: role, Trigger: "dispatch", CauseID: "cause", Prompt: "work"})
+				if err == nil || !strings.Contains(err.Error(), "paused") {
+					t.Fatal("dispatch ignored pause", role, err)
+				}
+			}
+			test.finish(t, start, phase, "Unknown", nil)
+			turns := test.turns(t)
+			if len(turns) != 1 || turns[0].Result == nil || turns[0].Phase != phase {
+				t.Fatal("worker result queued a callback in paused room", turns)
+			}
+			room, err := test.database.Room(test.ctx, "room")
+			if err != nil || room.Status != "paused" {
+				t.Fatal("room was unpaused", room, err)
+			}
+		})
+	}
+}
+
+func TestPausedNextTargetStillSettlesCoordinator(t *testing.T) {
+	test := setup(t, 20)
+	peer := test.peer(t, model.NodeHello{})
+	test.ingest(t, "human", "work")
+	start := nextStart(t, peer)
+	result := model.Result{TurnID: start.TurnID, Phase: model.Succeeded, InputEvidence: "Unknown",
+		Reply: "TASK_STATE: NEED_INPUT\nNEXT_TARGET: @worker-one\nplease confirm"}
+	if err := test.reconciler.Handle(test.ctx, "mac", model.Wrap(model.TurnResult, start.TurnID, 0, result)); err != nil {
+		t.Fatal(err)
+	}
+	turns := test.turns(t)
+	if len(turns) != 1 || turns[0].Phase != model.Succeeded {
+		t.Fatal("NEXT_TARGET rolled back settlement", turns)
+	}
+	room, err := test.database.Room(test.ctx, "room")
+	if err != nil || room.Status != "paused" {
+		t.Fatal("NEXT_TARGET unpaused room", room, err)
+	}
+}
+
+func TestInvalidNextTargetDoesNotBreakSettlementOrExposeControl(t *testing.T) {
+	test := setup(t, 20)
+	peer := test.peer(t, model.NodeHello{})
+	test.ingest(t, "human", "request")
+	start := nextStart(t, peer)
+	result := model.Result{TurnID: start.TurnID, Phase: model.Succeeded, InputEvidence: "Exact",
+		Reply: "TASK_STATE: NEED_INPUT\nNEXT_TARGET: @coordinator\nNEXT_TARGET: @worker-absent"}
+	if err := test.reconciler.Handle(test.ctx, "mac", model.Wrap(model.TurnResult, start.TurnID, 0, result)); err != nil {
+		t.Fatal(err)
+	}
+	turns := test.turns(t)
+	if len(turns) != 1 || turns[0].Phase != model.Succeeded {
+		t.Fatal(turns)
+	}
+	var raw string
+	if err := test.database.ReadDB.QueryRow("SELECT payload_json FROM outbox WHERE kind='reply'").Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(raw, "NEXT_TARGET:") || !strings.Contains(raw, "未派发给") || !strings.Contains(raw, "TASK_STATE: NEED_INPUT") {
+		t.Fatal(raw)
+	}
+}
+
+func TestWorkerCallbacksPreserveEveryTerminalOutcome(t *testing.T) {
+	for _, outcome := range []struct {
+		phase  model.Phase
+		reason string
+		reply  string
+	}{
+		{model.Succeeded, "", ""},
+		{model.Failed, "turn_timeout", "partial output"},
+		{model.Interrupted, "node_crashed", ""},
+		{model.Interrupted, "cancelled", "partial output"},
+	} {
+		t.Run(string(outcome.phase)+outcome.reason, func(t *testing.T) {
+			test := setup(t, 20)
+			peer := test.peer(t, model.NodeHello{})
+			test.dispatch(t, "worker-turn", "worker-one", "cause")
+			start := nextStart(t, peer)
+			result := model.Result{TurnID: start.TurnID, Phase: outcome.phase, Reason: outcome.reason,
+				Reply: outcome.reply, InputEvidence: "Unknown"}
+			if err := test.reconciler.Handle(test.ctx, "mac", model.Wrap(model.TurnResult, start.TurnID, 0, result)); err != nil {
+				t.Fatal(err)
+			}
+			callback := nextStart(t, peer)
+			expected := "[WORKER_RESULT] role=worker-one phase=" + string(outcome.phase) + " reason=" + outcome.reason + "\n" + outcome.reply
+			if callback.Agent.RoleID != "coordinator" || callback.Prompt != coordinatorGuide+"\n\n"+expected {
+				t.Fatal(callback)
+			}
+			if outcome.phase != model.Succeeded {
+				var payload string
+				if err := test.database.ReadDB.QueryRow("SELECT payload_json FROM outbox WHERE kind='alert'").Scan(&payload); err != nil {
+					t.Fatal(err)
+				}
+				var alert map[string]string
+				if err := json.Unmarshal([]byte(payload), &alert); err != nil || alert["role_id"] != "worker-one" ||
+					alert["turn_id"] != start.TurnID || alert["phase"] != string(outcome.phase) || alert["reason"] != outcome.reason {
+					t.Fatal(alert, err)
+				}
+			}
+		})
 	}
 }

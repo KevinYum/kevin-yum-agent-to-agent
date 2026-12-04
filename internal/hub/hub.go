@@ -16,6 +16,7 @@ import (
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/artifact"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/broker"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/console"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/feishu"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/reconciler"
@@ -29,6 +30,9 @@ type Config struct {
 	GuardianSocket string `json:"guardian_socket"`
 	Listen         string `json:"listen"`
 	HealthListen   string `json:"health_listen"`
+	ConsoleListen  string `json:"console_listen"`
+	ConsoleURL     string `json:"console_url"`
+	ConsoleSecret  string `json:"console_secret"`
 	CertFile       string `json:"cert_file"`
 	KeyFile        string `json:"key_file"`
 	AppID          string `json:"app_id"`
@@ -78,6 +82,10 @@ func Open(ctx context.Context, config Config) (*Hub, error) {
 	if config.AdminSocket == "" {
 		config.AdminSocket = filepath.Join(config.Root, "admin.sock")
 	}
+	config.AdminSocket, err = filepath.Abs(config.AdminSocket)
+	if err != nil {
+		return nil, err
+	}
 	if config.GuardianSocket == "" {
 		config.GuardianSocket = filepath.Join(config.Root, "guardian.sock")
 	}
@@ -107,6 +115,7 @@ func Open(ctx context.Context, config Config) (*Hub, error) {
 		return nil, err
 	}
 	control := reconciler.New(database, transport, config.OwnerOpenID)
+	control.AdminSocket = config.AdminSocket
 	adapter := feishu.New(database, bot, config.OwnerOpenID, control.Wake)
 	hub := &Hub{Config: config, Store: database, Broker: transport, Reconciler: control,
 		Feishu: adapter, Cards: feishu.NewCards(database, bot), Artifacts: &artifact.ArtifactPublisher{Root: config.Root},
@@ -254,6 +263,16 @@ func (hub *Hub) Run(ctx context.Context) error {
 			return err
 		})
 	}
+	if hub.Config.ConsoleListen != "" {
+		view := console.New(console.Config{ReadDB: hub.Store.ReadDB, States: hub.Broker.States,
+			Connected: hub.Feishu.Connected, Started: hub.Started, Secret: hub.Config.ConsoleSecret})
+		group.Go(func() error {
+			if err := view.Run(ctx, hub.Config.ConsoleListen); err != nil {
+				slog.Warn("Console HTTP server stopped", "error", err)
+			}
+			return nil
+		})
+	}
 	if !hub.Config.Offline {
 		group.Go(func() error {
 			return hub.reconnectWS(ctx, func(ctx context.Context) error {
@@ -344,8 +363,12 @@ FROM model_health WHERE hour>=?`, time.Now().Add(-24*time.Hour).Unix()/3600*3600
 				continue
 			}
 			title, body := "A2A "+room.Slug, room.Slug+": "+room.Status+"\n"
+			var buttons []feishu.Button
 			if room.Kind == "concierge" {
 				title, body = "🌐 A2A 全局控制台", global+health
+				if hub.Config.ConsoleURL != "" {
+					buttons = append(buttons, feishu.Button{Text: "🖥️ 打开实时控制台", URL: hub.Config.ConsoleURL})
+				}
 				for _, item := range rooms {
 					if item.Status != "closed" {
 						body += item.Slug + ": " + item.Status + "\n"
@@ -358,7 +381,7 @@ FROM model_health WHERE hour>=?`, time.Now().Add(-24*time.Hour).Unix()/3600*3600
 						turn.Reason, time.UnixMilli(turn.CreatedAt).Format(time.RFC3339))
 				}
 			}
-			hub.Cards.Request(room.RoomID, title, strings.TrimSpace(body), time.Now())
+			hub.Cards.Request(room.RoomID, title, strings.TrimSpace(body), time.Now(), buttons...)
 		}
 	}
 }

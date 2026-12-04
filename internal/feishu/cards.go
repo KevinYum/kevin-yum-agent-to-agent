@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/url"
+	"slices"
 	"sync"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 
 type cardUpdate struct {
 	title, body                 string
+	buttons                     []Button
 	first, last, retry, checked time.Time
 	dirty                       bool
 	attempts                    int
@@ -47,17 +49,18 @@ func NewCards(database *store.Store, bot *Bot) *Cards {
 		Debounce: 3 * time.Second, MaxWait: 10 * time.Second, pending: make(map[string]cardUpdate), wake: make(chan struct{}, 1)}
 }
 
-func (cards *Cards) Request(roomID, title, body string, now time.Time) {
+func (cards *Cards) Request(roomID, title, body string, now time.Time, buttons ...Button) {
 	cards.mu.Lock()
 	defer cards.mu.Unlock()
 	update := cards.pending[roomID]
-	if update.title == title && update.body == body && now.Sub(update.checked) < time.Hour {
+	if update.title == title && update.body == body && slices.Equal(update.buttons, buttons) && now.Sub(update.checked) < time.Hour {
 		return
 	}
 	if !update.dirty {
 		update.first = now
 	}
 	update.title, update.body, update.last, update.checked, update.dirty = title, body, now, now, true
+	update.buttons = slices.Clone(buttons)
 	cards.pending[roomID] = update
 	select {
 	case cards.wake <- struct{}{}:
@@ -96,14 +99,14 @@ func (cards *Cards) Run(ctx context.Context) {
 		}
 		cards.mu.Unlock()
 		for id, update := range batch {
-			err := cards.Update(ctx, id, update.title, update.body, time.Now())
+			err := cards.Update(ctx, id, update.title, update.body, time.Now(), update.buttons...)
 			cards.mu.Lock()
 			current := cards.pending[id]
 			if err != nil {
 				current.attempts++
 				current.retry = time.Now().Add(RetryDelay(err, current.attempts))
 				slog.Warn("Pinned card update failed", "room", id, "error", err)
-			} else if current.body == update.body && current.title == update.title {
+			} else if current.body == update.body && current.title == update.title && slices.Equal(current.buttons, update.buttons) {
 				current.dirty, current.attempts, current.retry = false, 0, time.Time{}
 			}
 			cards.pending[id] = current
@@ -131,7 +134,7 @@ func (cards *Cards) call(ctx context.Context, method, path string, body any) err
 	return err
 }
 
-func (cards *Cards) Update(ctx context.Context, roomID, title, body string, now time.Time) error {
+func (cards *Cards) Update(ctx context.Context, roomID, title, body string, now time.Time, buttons ...Button) error {
 	var receipt cardReceipt
 	room, err := cards.Store.Room(ctx, roomID)
 	if err != nil {
@@ -146,9 +149,14 @@ func (cards *Cards) Update(ctx context.Context, roomID, title, body string, now 
 			return err
 		}
 	}
-	digest := sha256.Sum256([]byte(title + "\x00" + body))
+	fingerprint := title + "\x00" + body
+	if len(buttons) > 0 {
+		data, _ := json.Marshal(buttons)
+		fingerprint += "\x00" + string(data)
+	}
+	digest := sha256.Sum256([]byte(fingerprint))
 	hash := hex.EncodeToString(digest[:])
-	card := Card(title, body+"\n\n快照于 "+now.Format(time.RFC3339), "blue")
+	card := Card(title, body+"\n\n快照于 "+now.Format(time.RFC3339), "blue", buttons...)
 	expired := now.Sub(time.Unix(room.PinnedCardCreatedAt, 0)) > 13*24*time.Hour
 	rotate := room.PinnedCardID == "" || expired || receipt.Candidate != ""
 	if !rotate && receipt.Hash != hash {
@@ -233,7 +241,7 @@ func (cards *Cards) Update(ctx context.Context, roomID, title, body string, now 
 		}
 	}
 	if receipt.Hash != hash {
-		return cards.Update(ctx, roomID, title, body, now)
+		return cards.Update(ctx, roomID, title, body, now, buttons...)
 	}
 	return nil
 }
