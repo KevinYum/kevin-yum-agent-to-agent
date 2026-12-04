@@ -33,7 +33,7 @@
 3. **语音与交互体验不变量**：
    - 人类在飞书群发文字或语音时，Hub `<300ms` 贴 `OnIt` 表情确认，本轮回复完成（或转写失败回卡）后自动撤销该表情；
    - 语音消息仅由 Coordinator 下载转写与缓存，绝不触发 `/stop`/`/close` 等不可逆控制命令；
-   - Coordinator 收到新人类消息时**零 debounce** 直接 `SIGINT` 打断当前轮次，严格依据 `agy` `stream-json` 的递增 `step_index` `user_input DONE` ACK 决定是否补发前一条，并在最终唯一回复卡顶部回显确认块；
+   - Coordinator 处理人类对话时，新人类消息**零 debounce** 直接 `SIGINT` 抢占；巡检/Worker 交棒等非人类轮次不被普通消息强杀，排队后立即处理，`/new`、`/pause`、`/stop`、`/close` 仍立即抢占。严格依据 `agy` `stream-json` 的递增 `step_index` `user_input DONE` ACK 决定是否补发前一条，并在最终唯一回复卡顶部回显确认块；
    - **全角色异常红卡告警（`ROLE_ERROR`）**：`coordinator`、`worker` / `worker-*`、`auditor` 任一角色出现 CLI 非零退出、JSON 错误或未捕获异常时，一律立刻向飞书群发送**红色告警卡**（`tag=ROLE_ERROR`, `to_role=user`，防角色间死循环互踢；同时清理 Coordinator 的 `OnIt` 表情并为 Worker 写 `worker-signal.json` 通知 Coordinator），绝不静默吞错。
    - **Claude 拒答识别**：服务返回明确的 Safeguard 拒答时，即使 CLI 退出码为 `0` 且 `is_error=false`，也发红卡 `ROLE_ERROR` 并清空失效 `cli_session_id`，不得作为正常回复或有效审计结论；旧/毒会话归档至 `previous_session_ids` 与 `flagged_session_ids`（各留最近 20 条），不自动重试，下次自然调用开新会话。
    - **模型健康统计**：每次模型轮次结束向任务目录 `model-health.jsonl` 追加一条；仅从流式错误/状态/重连事件及 stderr 提取 fair-share、排队、重连、HTTP 错误码与超时，禁止扫描正常工具输出或代码正文。流式 Codex/agy 记录排除工具耗时的纯模型单步等待峰值与 `>45s` 步数，Claude 非流式以整轮耗时兜底。巡检须同时报显式错误 + fair-share/排队/重连 + 慢步峰值，无数据写 N/A，不把主动中断或单纯慢步算作模型错误。

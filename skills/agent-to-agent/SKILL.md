@@ -1,6 +1,6 @@
 ---
 name: agent-to-agent
-description: Coordinate multi-role engineering tasks and persistent Devbox concierge rooms (1 Coordinator + 0..N hot-pluggable Workers + 0..1 Auditor) across Mac and BOE-CN Devbox over Feishu (single host-wide WebSocket Hub `a2a_hub`, 0 per-room polling, Feishu voice ASR via `speech_to_text`, instant `OnIt` reaction ACK/clear, zero-debounce Coordinator preemption with `user_input` ACK, `/new` context reset) or zero-Feishu local file bus (`--mode local`). Backed by repo `~/workspace/kevin-yum-agent-to-agent` (tasks stored under its gitignored `tasks/`). Use whenever the user asks for a2a / agent-to-agent coordination, Feishu voice/text rooms, checking or syncing running A2A tasks (`list`/`inspect`/`say`), publishing reports to Feishu Drive (`publish-artifact`), dynamically attaching Workers (`attach-role`), or starting/restarting the single host Hub (`hub`).
+description: Coordinate multi-role engineering tasks and persistent Devbox concierge rooms (1 Coordinator + 0..N hot-pluggable Workers + 0..1 Auditor) across Mac and BOE-CN Devbox over Feishu (single host-wide WebSocket Hub `a2a_hub`, 0 per-room polling, Feishu voice ASR via `speech_to_text`, instant `OnIt` reaction ACK/clear, zero-debounce human-turn preemption with `user_input` ACK, protected patrols, pinned live status card, `/new` context reset) or zero-Feishu local file bus (`--mode local`). Backed by repo `~/workspace/kevin-yum-agent-to-agent` (tasks stored under its gitignored `tasks/`). Use whenever the user asks for a2a / agent-to-agent coordination, Feishu voice/text rooms, checking or syncing running A2A tasks (`list`/`inspect`/`say`), publishing reports to Feishu Drive (`publish-artifact`), dynamically attaching Workers (`attach-role`), or starting/restarting the single host Hub (`hub`).
 ---
 
 # agent-to-agent（单主机 WebSocket Hub 跨机多角色协同协议）
@@ -19,14 +19,18 @@ description: Coordinate multi-role engineering tasks and persistent Devbox conci
      - **0 个活跃 Worker 时（如 `A2A 总控台`）**：自动 `patrol=0m` 纯事件驱动，首轮免强制读文档，可直接回答问题、查代码、动手改简单文件/脚本，并可用 `list`/`inspect`/`say` 统筹其他 A2A 任务；需要委派或并行干活时可**直接 `attach-role` 热挂载 Worker（无需用户二次确认）**，仅**新建独立飞书任务群（`summon`）**需先发 Step 0 确认单待用户批准。
      - **≥1 个活跃 Worker 时**：自动进入工程协同模式（15m 巡检、亲读真实 `diff`/报告/MR/CI、写 `decisions.md`、`D-xxx` 分派、遵循对应 `skill-playbooks/<skill>.md` 与业务 Skill 原文）。
    - **`worker` / `worker-<name>`（0–N 个，绿卡，随时热挂载/卸载）**：默认 `codex(codex-modelhub)@BOE-CN`，纯事件驱动；同机 Coordinator → Worker 与 Worker → Coordinator 交棒由 Hub 进程内直达（0 群内过程日志刷屏）。
+     - `rl-case-creator` 的 S2R/S3R/S5R 长时非 GPT 审查由独立 `worker-reviewer`（`antigravity(agy-cli:gemini-4-neon-high)@BOE-CN`）承担，支持 `attach-role` 热挂载；Coordinator 只做轻调度、决策把关、MR/多维表闭环与秒回用户，详见对应 Playbook。
    - **`auditor`（0–1 个，橙卡，随时热挂载/卸载）**：默认 `claude-code(claude-proxy:opus)@mac`（严禁在 `BOE-CN` 安装或运行），独立单向旁路巡检，不与 Coordinator 来回对话。
 3. **飞书语音 + 即时表情确认 + 零 debounce 抢占打断**
    - **语音输入**：群内直接发飞书语音条（无需 `@Bot`）→ Hub 经 `lark-cli` 下载 → `uv` 缓存 `imageio-ffmpeg` 解码 16kHz PCM → 飞书开放平台 `speech_to_text/v1/speech/file_recognize`（>55s 自动按 50s 分片）→ 蓝卡顶部回显转写原文并缓存至 `<task_dir>/media/`。
    - **即时表情 ACK**：收到人类文字/语音 `<300ms` 自动贴 `OnIt` 表情确认；本轮最终回复发出后自动撤销该表情（被打断合并的消息保持表情直到最终合并回复发出）。
-   - **零 debounce 抢占打断**：连发新人类消息时，Hub 直接向正在跑的 Coordinator 进程组发 `SIGINT` 打断并抑制半成品卡；基于 `agy --output-format stream-json` 递增 `step_index` 的 `user_input DONE` 精确 ACK——已入会话的前一条不重复塞 prompt（由 `--resume` 天然继承），未入会话的自动补发，最终唯一回复卡顶部回显 `> ↩️ **已一并收到（N 条）**`。
+   - **零 debounce 抢占打断**：Coordinator 正在处理人类对话时，新人类消息立即触发 `SIGINT` 并抑制半成品卡；正在处理非人类轮次（巡检 / Worker 交棒）时，普通消息排队，本轮结束即刻处理，避免误杀验收；`/new`、`/pause`、`/stop`、`/close` 始终立即抢占。基于 `agy --output-format stream-json` 递增 `step_index` 的 `user_input DONE` 精确 ACK，已入会话的前一条由 `--resume` 继承，未入会话的补发，最终唯一回复卡顶部回显确认块。
    - **全角色异常红卡告警**：`coordinator`、`worker` / `worker-*`、`auditor` 任一角色出现 CLI 非零退出、模型/JSON 错误或运行时异常时，强制向群内发送红色 `ROLE_ERROR` 卡片告警（不静默吞错，不触发角色间循环互踢，并自动撤掉 Coordinator 的 `OnIt` 表情）。
    - **Claude 拒答会话清空**：明确的 Safeguard 拒答即使 exit=0 也发红卡；旧/毒会话归档至 `previous_session_ids` / `flagged_session_ids`（各留最近 20 条），清空 `cli_session_id`，不自动重试，下次自然调用开新会话。
    - **模型健康巡检**：读取本任务 `model-health.jsonl`，一行汇报显式错误率 + fair-share/排队/重连 + 慢步峰值与 `>45s` 步数；流式等待排除工具耗时，Claude 非流式为整轮兜底。成功退出不等于没有排队，无数据写 N/A，主动中断不计模型错误；字段与汇总口径见 [决策标准](references/decision-standards.md)。
+   - **置顶实时状态活卡**：每群由 Coordinator 所在 Hub 单点维护一张非协议状态卡，列出全部启用角色、模型@主机、状态与开始时刻；仅轮次/生命周期变更、热挂载与 `/status` 原位刷新，无定时推送，空闲/暂停群无周期 API 调用。底部直接聚合 `model-health.jsonl`，无样本显示待采集，不另建健康度存储。
+     - 外部 Solver/Judge 可在该 JSONL 追加 `{"external":{"Solver":{"ok":true,"max_model_wait_sec":12}}}`，每条 external 值采用同样的单轮样本字段（`interrupted`、`error_queue_events`、`slow_wait_count` 等）；未启用的 A2A 角色不展示历史统计，远端角色随状态事件同步本机日志摘要。
+   - **待拍板与完结提醒**：仅 `NEED_INPUT` / `DONE_PAUSED` 回复自动原生 `@owner`，不发加急；非 persistent 群 `DONE_PAUSED` / close 后群名前置 `[SOLVED]`，恢复 active 时自动移除，常驻群不改名。
 4. **群内快捷命令（零大模型秒回）**
    - 直接发文字 / 🎤 语音 → `coordinator`
    - `/worker <内容>` / `/worker-<名> <内容>` → 指定 Worker；`/auditor <内容>` → Auditor；`/all <内容>` → 广播

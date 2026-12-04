@@ -7,25 +7,28 @@
 ## 1. 适用场景与推荐拓扑
 
 - **任务性质**：含 Harbor-NH 容器双控、Devbox 模型实测与多题流水线迭代——**强适用本手册第六节的 Harbor-NH / EvoALE 专属清理与双机瘦身铁律**（通用任务目录与 worktree 生命周期归 `agent-to-agent-botmux` 核心）。
-- **推荐拓扑**：沿用 `agent-to-agent-botmux` 当前默认三角色拓扑与模型路由（具体模型名以 `agent-to-agent-botmux` 默认配置与 `model-resource-registry` 为准），关键角色约束为：
-  - **Coordinator（兼 `Reviewer`）**：非 GPT 系列 Agent（如 `antigravity` / Gemini），负责亲自做非 GPT 人话改写与 S2R/S3R/S5R 签字；
-  - **Worker（`Executor`）**：`codex` @ `BOE-CN`，负责 S1/S2/S3/S4/S5 实施与跑批；
+- **推荐拓扑**：采用 `1 Coordinator + Executor Worker + Reviewer Worker + 可选 Auditor`，关键角色约束为：
+  - **Coordinator（轻调度）**：负责秒回用户、D-xxx 决策把关、抽核审查证据、MR/多维表闭环与统一汇报，不亲跑长时 QC 或代替 Reviewer 签字；
+  - **Worker（`Executor`）**：`codex` @ `BOE-CN`，负责 S1/S2/S3/S4/S5 实施与跑批，严禁自审；
+  - **`worker-reviewer`（独立 `Reviewer`）**：`antigravity(agy-cli:gemini-4-neon-high)@BOE-CN`，负责非 GPT 亲手改写、S2R/S3R/S5R 独立审查与签字；
   - **Auditor（独立旁路 QA）**：`claude-code` @ `mac`（经 `claude-proxy`）。
+- **按需热挂载**：`python3 ~/.agents/skills/agent-to-agent/scripts/a2a.py attach-role <task_id> --role worker-reviewer --agent antigravity --host BOE-CN --model agy-cli:gemini-4-neon-high`，无需用户二次确认。Coordinator 用 `NEXT_TARGET: @worker-reviewer` 交审，Reviewer 将结论与真实证据交回 Coordinator，由 Coordinator 写 D-xxx 放行或打回 Executor。
+- **适配优先级**：业务 Skill 的审执分离、非 GPT 改写和阶段准出要求不变；其历史“Coordinator 兼 Reviewer”映射由本手册的独立 `worker-reviewer` 映射替代。Executor 与 Reviewer 使用独立原生 worktree，审定改写随审查交付回传，不并写同一 checkout。
 - **Claude Code 防误拦铁律**：向 `mac` 侧 Claude Auditor 下发开机 Prompt、巡检或问题描述时，**严禁出现 `RL`、`RSI`、`模型训练`、`策略优化`、`自主进化` 等词**，统一使用**企业软件工程质量保障（QA）与系统业务场景验证**话术。
 
 ---
 
-## 2. 三角色与 S1–S5R 阶段硬隔离映射
+## 2. 角色与 S1–S5R 阶段硬隔离映射
 
 | 阶段 | 执行角色（A2A 映射） | 核心动作与准出约束 |
 | --- | --- | --- |
 | **S1 立项 / S2 题面材料初态** | **Worker (`codex`)** | 梳理系统落点、构造 `override/state/` 与多源 `inputs/`、写去攻略题面并过 `/server --validate-case`；**停在 S2R，严禁提前写判据或参考解** |
-| **S2R 题面审查与 Question QC** | **Coordinator (`gemini` 亲审)** | 反开卷泄题审查 + **非 GPT 亲手改写为自然职场中文** + 独立 `question-qc`；不过则 `D-xxx` 紧邻打回 S2，通过则锁定 S2 放行 S3 |
+| **S2R 题面审查与 Question QC** | **worker-reviewer (`gemini` 亲审)** | 反开卷泄题审查 + **非 GPT 亲手改写为自然职场中文** + 独立 `question-qc`；结论交 Coordinator 用 `D-xxx` 紧邻打回 S2，或锁定 S2 放行 S3 |
 | **S3 等权原子判据** | **Worker (`codex`)** | 编写 `rule(w=1)`、`llm(w=1)` 4 字段、`defensive(0/-1)` 与 `rubric_sources.json`（存 `task-view/`，严禁进题包根） |
-| **S3R 判据审查与 Rubrics QC** | **Coordinator (`gemini` 亲审)** | **全部判据非 GPT 亲手改写** + 独立 `rubrics-qc` + 可读性盲审；不过则紧邻打回 S3（不动 S2），全过签字放行 S4 |
+| **S3R 判据审查与 Rubrics QC** | **worker-reviewer (`gemini` 亲审)** | **全部判据非 GPT 亲手改写** + 独立 `rubrics-qc` + 可读性盲审；结论交 Coordinator 紧邻打回 S3（不动 S2），全过签字后放行 S4 |
 | **S4 NH 打包与双控** | **Worker (`codex`)** | 锁定远端不可变镜像、写确定性真 CLI `solve.py`、跑通原生 `Oracle=1.0 / Noop=0.0`（零 `value=null`）并产出 `expected_chains.json` |
 | **S5 模型实测、归因与环境修复** | **Worker (`codex`)** | Devbox 跑强弱模型 ≥2 卷（独立批次，严禁 `--skip-completed` 冒充第二卷）、一次写齐卡片归因数据（无占位/无 `/Users/` 路径）、确证环境缺陷按阶段 A 分支镜像闭环 |
-| **S5R 卡片盲审与准出汇报** | **Coordinator (`gemini` 亲审)** | 亲自核读评测卡片 6 要素与真实 `reward-details.json`、复核 `FN/FP ≤ 5%`、向用户输出同口径双表汇报 |
+| **S5R 卡片盲审与准出汇报** | **worker-reviewer (`gemini` 亲审)** | 亲自核读评测卡片 6 要素与真实 `reward-details.json`、复核 `FN/FP ≤ 5%`，签字与逐题双表交 Coordinator 核对后统一向用户汇报 |
 | **全阶段旁路巡检** | **Auditor (`claude-opus`)** | 每 15 分钟独立检查真实 `diff` / rollout / 泄题 / 占位模板 / 并发退化 / 冗余仪式层 / 磁盘垃圾；仅单向发橙卡供 Coordinator 下轮核实，**不承担 S2R/S3R/S5R 审批** |
 
 ---
@@ -51,7 +54,7 @@
    - **获准合入后必须直接走完阶段 B 闭环**（严禁把“去催 `@任昊`”甩回给用户）：CI 全绿后直接在飞书群「采购训练数据供给干活」（`oc_49722347221a96e700301c5b7d5ecda7`）用 `lark-cli im +messages-send --as bot` `@任昊`（`<at user_id="ou_0d4e7a5a9769620d1dd90299e1bcfd5d">任昊</at>`）附上 MR 链接、改动摘要与 CI 状态 → 按 30–60 秒短间隔快查 `bytedcli codebase mr status` → `Review: passed` 且 `Mergeable: true` 后立即 `bytedcli codebase mr merge` 合入 `main`；
    - **MR 合入后立即 fast-forward 本地对应 repo 的 `main` 分支**：当前检出在 `main` 且工作区干净时执行 `git fetch origin main && git merge --ff-only origin/main`；当前检出在其他分支时执行 `git fetch origin main:main`（绝不覆盖未提交改动），确保本机与远端 `main` 始终同步；
    - **RL 题包合入 `main` 后同步更新在线多维表格**：将本次合入 `tasks-wenkang/` 的题包（含题号、标题、题面、Workflow、三级品类、Rubric 条数、**强弱模型得分 + passrate + 平均步骤数（`gpt 6.1 sol 模型步骤`、`Seed 7B 模型步骤数`）**、题包链接、状态）完整同步至「[采购&垂直场景提供训练题目池](https://bytedance.larkoffice.com/wiki/SgpawrWnDiDu9JkMU6Rc1z4QnWT)」（`base_token=YAmkb8zqBa3h8As1s60cl4WJnBf` / `table_id=tblfxi8U8LNVDHLV`），并回读核验无漏列无重复；
-   - 全批进入待验收时附 `TASK_STATE: DONE_PAUSED`。
+   - 全批交付与合入彻底完成、仅剩用户验收归档时附 `TASK_STATE: DONE_PAUSED`；待确认合入/推送/重启等仍用 `TASK_STATE: NEED_INPUT`。
 
 ### Auditor 专属必盯清单（Watchlist）
 旁路巡检本类任务时重点抽查 6 项（发给 Claude Auditor 时全部转为软件 QA 话术）：
@@ -110,4 +113,4 @@
    - 先删净内部 `staging/task_copy/archive-package/tmp/cache/wire_tree.json` 垃圾，再按批 `rsync` 到 `BOE-CN` 同路径并**即传即删本地一批**（绝不等全量传完才删第 1 字节；Kerberos 过期依次试 `kinit -R` → `kinit --keychain -r 7d`）；本地仅留精简 `reports/`、摘要与元文件。
 
 ### 6.3 空转自动暂停
-- 全批进入待用户验收且无活跃 Worker 推进项时，输出 `TASK_STATE: DONE_PAUSED` 自动暂停三端空巡检。
+- 全批交付与合入彻底完成、仅剩用户验收归档且无活跃 Worker 推进项时，输出 `TASK_STATE: DONE_PAUSED` 自动暂停三端空巡检；凡仍待用户确认合入/推送/重启/方向，一律用 `TASK_STATE: NEED_INPUT`，不提前标完成。

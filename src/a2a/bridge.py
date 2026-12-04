@@ -200,6 +200,8 @@ def build_kickoff_preamble(manifest: dict, role: str, task_dir: Path) -> str:
             "待用户回复确认后再执行 `summon`，绝不私自建群；\n"
             "  4. 遵守飞书卡片精炼铁律：一屏扫清，表格 ≤ 4 列且单 cell ≤ 15–20 字；当前无 Worker 时不强塞 Worker/Solver/Judge 模型报错率台账；\n"
             "  5. 每轮回复首行写 `FEISHU_POST: SEND`、第二行写 `NEXT_TARGET: @user`（若后续本群动态挂载了 Worker 并需派活，再写 `NEXT_TARGET: @worker` 或 `@worker-<名>`）。"
+            "\n仅当全部交付与合入已彻底完成，仅剩用户验收归档才写 `TASK_STATE: DONE_PAUSED`；"
+            "待用户确认合入/推送/重启/方向或补充信息必须写 `TASK_STATE: NEED_INPUT`，绝不可写 DONE_PAUSED。"
             f"\n{artifact_rule}"
         )
 
@@ -223,8 +225,8 @@ def build_kickoff_preamble(manifest: dict, role: str, task_dir: Path) -> str:
         "     - `NEXT_TARGET: @worker`（向 Worker 下发新指令 / `D-xxx`）\n"
         "     - `NEXT_TARGET: @user`（向用户汇报阶段完成 / 待审 Ready MR / 需拍板事项；严格拆分「待你审阅/合入 MR」与「进行中 Draft MR」，全资源带可点击 URL）\n"
         "  3. 【自动暂停与紫色卡片规则（必守，零空转）】：\n"
-        "     - 当你判定**任务已全部完成、进入待用户验收状态**（不再有活跃 Worker 推进项）：追加一行 `TASK_STATE: DONE_PAUSED`（系统自动将三端置为 `paused` 停掉 15 分钟空巡检，仍随时响应用户群内提问）；\n"
-        "     - 当存在**必须由用户拍板/补充信息**才能继续的事项：追加一行 `TASK_STATE: NEED_INPUT`（系统自动将三端置为 `paused` 并以**紫色卡片**醒目发群提示；用户回复后你继续推进时下发 `@worker` 或写 `TASK_STATE: RESUME` 即自动恢复三端）。"
+        "     - 仅当**全部交付与合入已彻底完成，仅剩用户验收归档**（不再有活跃 Worker 推进项）：追加一行 `TASK_STATE: DONE_PAUSED`（自动暂停巡检并标记群名 [SOLVED]，仍随时响应用户群内提问）；\n"
+        "     - 凡仍待用户确认**合入/推送/重启/方向或补充信息**，必须追加 `TASK_STATE: NEED_INPUT`，绝不可写 DONE_PAUSED（自动暂停并发紫色卡片，不标 [SOLVED]；继续推进时下发 `@worker` 或写 `TASK_STATE: RESUME` 自动恢复）。"
         f"\n{artifact_rule}"
     )
 
@@ -243,8 +245,8 @@ def build_patrol_prompt(role: str, patrol_minutes: float) -> str:
         "2. 读取本任务 `model-health.jsonl` 并核查 Worker / Solver / Judge 实际日志，**固定保留 1 行模型健康摘要**：显式错误率（排除 interrupted 轮次）+ fair-share/排队/重连次数 + 纯模型慢步峰值及 >45s 步数（Claude 整轮兜底），无数据写 N/A；成功轮次也可能排队或重连，慢步不直接等同限流，严禁只凭 exit=0 报全健康；仅异常时附 1 句处理建议，不堆日志或无关任务；\n"
         "3. 向本机 `coordinator-log.md` 追加一行巡检台账（含模型健康摘要）；\n"
         "4. 自判是否发群与暂停：若一切正常推进中、无增量风险、无模型高频报错、无需下发新 `D-xxx` 且无新完成里程碑/待审 MR，首行写 `FEISHU_POST: SKIP` 保持群静默；"
-        "若判定**全部完成待用户验收**则写 `FEISHU_POST: SEND` + `TASK_STATE: DONE_PAUSED`（自动暂停巡检、保留随时答复用户）；"
-        "若**需要用户拍板/输入**才可继续则写 `FEISHU_POST: SEND` + `TASK_STATE: NEED_INPUT`（自动暂停并发**紫色卡片**提醒用户）；"
+        "仅当**全部交付与合入已彻底完成，仅剩用户验收归档**才写 `FEISHU_POST: SEND` + `TASK_STATE: DONE_PAUSED`（自动暂停并标记 [SOLVED]）；"
+        "凡仍待用户确认**合入/推送/重启/方向或补充信息**，必须写 `FEISHU_POST: SEND` + `TASK_STATE: NEED_INPUT`，绝不可写 DONE_PAUSED（紫色卡片，不标 [SOLVED]）；"
         "否则按需下发 `D-xxx`（`NEXT_TARGET: @worker`）或汇报里程碑（`NEXT_TARGET: @user`）。"
     )
 
@@ -280,6 +282,7 @@ class CoordinatorInterruptController:
         self.interrupt_event = threading.Event()
         self.main_wake_event = threading.Event()
         self._turn_in_progress = False
+        self._human_turn = False
         self._seen_main_ids: set[str] = set()
         self._seen_main_order: list[str] = []
         self.last_user_input_step_index: int = -1
@@ -297,10 +300,11 @@ class CoordinatorInterruptController:
                 for old in drop:
                     self._seen_main_ids.discard(old)
 
-    def begin_turn(self, message_ids: list[str]) -> None:
+    def begin_turn(self, message_ids: list[str], *, human_turn: bool = True) -> None:
         self.register_main_seen(message_ids)
         with self._lock:
             self._turn_in_progress = True
+            self._human_turn = human_turn
             self.interrupt_event.clear()
 
     def end_turn(self) -> None:
@@ -313,7 +317,7 @@ class CoordinatorInterruptController:
             if message_id and message_id in self._seen_main_ids and not is_stop_or_pause:
                 return False
             self.main_wake_event.set()
-            if self._turn_in_progress:
+            if self._turn_in_progress and (self._human_turn or is_stop_or_pause):
                 self.interrupt_event.set()
                 return True
             return False
@@ -1097,25 +1101,29 @@ def apply_lifecycle_sync_from_batch(task: dict, role: str, batch: list[dict]) ->
         tag_u = (m.get("tag") or "").strip().upper()
         if m.get("from_role") == "coordinator" and tag_u in LIFECYCLE_TAG_TO_STATUS:
             new_st = LIFECYCLE_TAG_TO_STATUS[tag_u]
-            if new_st != status:
+            reason = {"NEED_INPUT": "need_input", "DONE_PAUSED": "done"}.get(tag_u, "")
+            if new_st != status or task["_manifest"].get("pause_reason", "") != reason:
                 status = new_st
                 task["_manifest"]["status"] = status
+                task["_manifest"]["pause_reason"] = reason
                 task["status"] = status
                 changed = True
                 print(f"[bridge:{role}] synced status={status} from coordinator {tag_u} card.", flush=True)
             # If Coordinator resumed via a direct `@worker` dispatch card (tag=RESUMED, to_role=worker),
             # Worker still executes the dispatch body; pure broadcast (`to_role=all`) and Auditor sync consume silently.
-            if not (role == "worker" and tag_u == "RESUMED" and m.get("to_role") == "worker"):
+            if not (core.is_worker_role(role) and tag_u == "RESUMED" and m.get("to_role") == role):
                 continue
-        if status == "paused" and m.get("from_role") == "coordinator" and m.get("to_role") == "worker":
+        if status == "paused" and m.get("from_role") == "coordinator" and core.is_worker_role(m.get("to_role", "")):
             status = "active"
             task["_manifest"]["status"] = "active"
+            task["_manifest"]["pause_reason"] = ""
             task["status"] = "active"
             changed = True
             print(f"[bridge:{role}] auto-resumed status=active on coordinator->worker dispatch.", flush=True)
         remaining.append(m)
     if changed:
         core.save_manifest(task)
+        core.request_status_card_update(Path(task["paths"]["dir"]))
     if status == "closed":
         return status, []
     if status == "paused":
@@ -1201,6 +1209,7 @@ def handle_fast_control_command(
         return True
 
     if cmd_name == "status":
+        core.request_status_card_update(task_dir)
         roles = manifest.get("roles") or {}
         st_label = str(manifest.get("status") or "")
         if st_label == "paused" and manifest.get("pause_reason"):
@@ -1430,6 +1439,8 @@ def execute_role_turn(
                 "（硬约束：① 飞书卡片保持一屏精炼可读，表格 ≤ 4 列且单 cell ≤ 15–20 字；"
                 "② 可直接查代码、答问题、改简单文件/脚本，也可用 `a2a_botmux.py list/inspect/say` 查或联动其他活跃 A2A 任务；"
                 "③ 本群热挂载 Worker（`attach-role`）无需二次确认，可直接挂载派活；仅新建独立 A2A 飞书任务群（`summon`）须先发极简确认单获批后再建；"
+                "④ 仅当全部交付与合入已彻底完成，仅剩用户验收归档才写 `TASK_STATE: DONE_PAUSED`；"
+                "待用户确认合入/推送/重启/方向或补充信息必须写 `TASK_STATE: NEED_INPUT`，绝不可写 DONE_PAUSED；"
                 f"{preempt_hint}）："
             )
         elif role == "coordinator" and not is_patrol_only:
@@ -1445,8 +1456,8 @@ def execute_role_turn(
                 "② 每张对外汇报卡片**绝不可丢掉模型可用性/错误率**，固定保留 1 行极简格式："
                 "读取本任务 `model-health.jsonl`，报显式错误率（排除 interrupted）+ fair-share/排队/重连 + 慢步峰值及 >45s 步数（Claude 整轮兜底），Worker/Solver/Judge 无数据写 N/A，严禁只凭 exit=0 报全健康或堆无关任务日志；"
                 "③ **控制卡片篇幅（用户不会点展开）**：表格 ≤ 4 列且单 cell ≤ 15–20 字，长说明/拍板项改用简短分点列表，详情落盘 `.md` 附短链接；"
-                "④ 若任务已全部完成待用户验收请另起一行写 `TASK_STATE: DONE_PAUSED` 自动暂停空巡检；"
-                "若必须由用户拍板/补充输入才能继续请另起一行写 `TASK_STATE: NEED_INPUT` 自动暂停并发紫色卡片提醒用户；"
+                "④ 仅当全部交付与合入已彻底完成，仅剩用户验收归档，才写 `TASK_STATE: DONE_PAUSED` 自动暂停并标记 [SOLVED]；"
+                "凡仍待用户确认合入/推送/重启/方向或补充信息，必须写 `TASK_STATE: NEED_INPUT`，绝不可写 DONE_PAUSED（紫卡，不标 [SOLVED]）；"
                 f"{human_hint}{preempt_hint}）："
             )
         else:
@@ -1462,7 +1473,10 @@ def execute_role_turn(
     int_evt = interrupt_ctrl.interrupt_event if (interrupt_ctrl is not None and role == "coordinator") else None
     last_step_idx = interrupt_ctrl.last_user_input_step_index if (interrupt_ctrl is not None and role == "coordinator") else -1
     if interrupt_ctrl is not None and role == "coordinator":
-        interrupt_ctrl.begin_turn([str(m.get("message_id") or "") for m in incoming_batch if m.get("message_id")])
+        interrupt_ctrl.begin_turn(
+            [str(m.get("message_id") or "") for m in incoming_batch if m.get("message_id")],
+            human_turn=has_human_msg,
+        )
 
     actor_label = f"{agent}({spec.get('model_route', '')})@{spec.get('host', core.current_host_kind())}"
     exec_exc: Exception | None = None
@@ -1702,6 +1716,7 @@ def execute_role_turn(
                 tag = "NEED_INPUT"
                 reply_to = "all"
                 color_override = "purple"
+                core.request_status_card_update(task_dir)
                 print("[bridge:coordinator] TASK_STATE=NEED_INPUT -> paused all roles & sending purple card.", flush=True)
             elif task_state == "DONE_PAUSED":
                 with core.registry_lock(root):
@@ -1711,16 +1726,20 @@ def execute_role_turn(
                     core.save_manifest(t_st)
                 tag = "DONE_PAUSED"
                 reply_to = "all"
+                core.request_status_card_update(task_dir)
+                core.sync_task_chat_name_solved(task_dir, root)
                 print("[bridge:coordinator] TASK_STATE=DONE_PAUSED -> paused all roles pending user review.", flush=True)
-            elif cur_status == "paused" and (task_state == "RESUME" or reply_to == "worker"):
+            elif cur_status == "paused" and (task_state == "RESUME" or core.is_worker_role(reply_to)):
                 with core.registry_lock(root):
                     t_st = core.find_task(root, task_dir.name)
                     t_st["_manifest"]["status"] = "active"
                     t_st["_manifest"]["pause_reason"] = ""
                     core.save_manifest(t_st)
                 tag = "RESUMED"
-                if task_state == "RESUME" and reply_to != "worker":
+                if task_state == "RESUME" and not core.is_worker_role(reply_to):
                     reply_to = "all"
+                core.request_status_card_update(task_dir)
+                core.sync_task_chat_name_solved(task_dir, root, solved=False)
                 print("[bridge:coordinator] auto-resumed status=active on human follow-up dispatch.", flush=True)
 
         actor = f"{agent}({spec.get('model_route', '')})@{spec.get('host', core.current_host_kind())}"
@@ -1749,6 +1768,9 @@ def execute_role_turn(
             body=final_card_body[:6000],
             tag=tag,
             color_override=color_override,
+            mention_open_id=(
+                (manifest.get("feishu") or {}).get("owner_open_id") or core.DEFAULT_OWNER_OPEN_ID
+            ) if role == "coordinator" and task_state in ("NEED_INPUT", "DONE_PAUSED") else "",
         )
     if role == "coordinator":
         clear_ack_reactions([*prior_unreplied, *incoming_batch])
@@ -1807,8 +1829,8 @@ def run_fast_command_listener(
 ) -> None:
     """Background daemon thread for Coordinator:
     1. Answers /help, /status, /pause, /stop in <=1.5s (or <200ms on WebSocket push).
-    2. Preempts any in-flight Coordinator turn (patrol or prior human message) immediately when
-       a new human message (text, voice, or sideband card) arrives, and wakes the main loop."""
+    2. Preempts human turns immediately; ordinary messages queue behind patrols and handoffs.
+       Control commands can interrupt either kind of turn."""
     while not STOP_REQUESTED:
         try:
             with core.registry_lock(root):
@@ -1831,9 +1853,9 @@ def run_fast_command_listener(
                         seen.append(m["message_id"])
                         cur.setdefault("seen_by_role", {})["coordinator"] = seen[-500:]
                         core.atomic_write_json(cpath, cur)
-                if interrupt_ctrl is not None and cmd_name in ("pause", "stop", "close"):
+                if interrupt_ctrl is not None and cmd_name in ("new", "pause", "stop", "close"):
                     interrupt_ctrl.notify_new_human_message(str(m.get("message_id") or ""), is_stop_or_pause=True)
-                handle_fast_control_command(task_dir, root, manifest, spec, cmd_name)
+                handle_fast_control_command(task_dir, root, manifest, spec, cmd_name, interrupt_ctrl=interrupt_ctrl)
             if interrupt_ctrl is not None and human_non_ctrl:
                 for m in human_non_ctrl:
                     mid = str(m.get("message_id") or "")

@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -2146,6 +2147,459 @@ class TestArtifactDeliveryAndHandoffs(unittest.TestCase):
                         bridge.execute_role_turn(task_dir, role, [{"source": "agent", "from_role": "coordinator", "body": "continue"}])
                     prompt = run.call_args.args[2]
                     self.assertEqual("publish-artifact" in prompt, mode == "feishu_single_bot")
+
+
+class TestStatusBoardLifecycle(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.task_dir = self.root / "20261204_1700_status"
+        self.tid = "t_status"
+        self.manifest = {
+            "schema_version": 2, "bus_driver": "hub", "mode": "feishu_single_bot",
+            "task_id": self.tid, "initial_slug": self.task_dir.name,
+            "status": "active", "autonomy": "branch_and_mr", "persistent": False,
+            "feishu": {"chat_id": "oc_status", "chat_name": "[A2A] Status", "owner_open_id": "ou_owner"},
+            "roles": {
+                "coordinator": core.validate_role_spec("coordinator", "antigravity", "BOE-CN", "", self.tid),
+                "worker": core.validate_role_spec("worker", "codex", "BOE-CN", "", self.tid),
+                "worker-reviewer": core.validate_role_spec("worker-reviewer", "antigravity", "BOE-CN", "agy-cli:gemini-4-neon-high", self.tid),
+                "auditor": core.validate_role_spec("auditor", "none", "mac", "", self.tid),
+            },
+            "repos": [], "files": dict(core.DEFAULT_FILES),
+            "created_at": core.now_iso(), "updated_at": core.now_iso(),
+        }
+        core.init_task_files_locally(self.task_dir, self.manifest)
+        self.lark = mock.patch.object(core, "run_lark_json", return_value={"ok": True, "data": {"message_id": "om_board"}}).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def save(self) -> None:
+        core.atomic_write_json(self.task_dir / "manifest.json", self.manifest)
+
+    def load(self) -> dict:
+        return core.find_task(self.root, self.tid)["_manifest"]
+
+    def human(self, mid: str = "om_human") -> dict:
+        return {"message_id": mid, "source": "human", "from_role": "human", "body": "progress?", "tag": "USER"}
+
+    def test_board_enabled_roles_four_columns_short_cells_and_no_echo(self) -> None:
+        self.manifest["roles"]["worker"]["runtime"] = {"running": True, "started_at": 100, "action": "交棒处理"}
+        content = core.build_status_board_card_json(self.manifest, now=165)
+        card = json.loads(content)
+        self.assertEqual(card["schema"], "2.0")
+        self.assertEqual(card["header"]["template"], "blue")
+        self.assertIsNone(core.HEADER_RE.match(card["header"]["title"]["content"]))
+        table = card["body"]["elements"][0]
+        self.assertEqual(len(table["columns"]), 4)
+        self.assertEqual([r["role"] for r in table["rows"]], ["coordinator", "worker", "worker-reviewer"])
+        self.assertEqual(table["rows"][1]["detail"], "始于 " + core.datetime.fromtimestamp(100).strftime("%H:%M"))
+        self.assertTrue(all(len(cell) <= 20 for row in table["rows"] for cell in row.values()))
+        for payload in (content, '<card title="任务实时状态" subtitle="运行中">更新于 17:00:00</card>'):
+            for role in self.manifest["roles"]:
+                msg = {"message_id": "om_board", "msg_type": "interactive", "content": payload, "sender": {"sender_type": "app"}}
+                self.assertIsNone(core.classify_incoming_message(msg, task_id=self.tid, for_role=role))
+
+    def test_board_overall_status_colors(self) -> None:
+        for status, reason, error, expected in (
+            ("active", "", "", ("待命中", "turquoise")),
+            ("paused", "need_input", "", ("待拍板", "purple")),
+            ("paused", "done", "", ("待验收", "green")),
+            ("paused", "", "", ("已暂停", "grey")),
+            ("active", "", "runner crashed", ("异常", "red")),
+        ):
+            with self.subTest(status=status, reason=reason, error=error):
+                self.manifest.update(status=status, pause_reason=reason)
+                self.manifest["roles"]["worker"]["runtime"] = {"error": error}
+                header = json.loads(core.build_status_board_card_json(self.manifest))["header"]
+                self.assertEqual((header["subtitle"]["content"], header["template"]), expected)
+
+    def test_board_create_pin_then_patch_preserves_manifest(self) -> None:
+        def send(argv, **kwargs):
+            if argv[:2] == ["im", "+messages-send"]:
+                task = core.find_task(self.root, self.tid)
+                task["_manifest"]["roles"]["worker"]["cli_session_id"] = "new-session"
+                core.save_manifest(task)
+            return {"ok": True, "data": {"message_id": "om_board"}}
+
+        self.lark.side_effect = send
+        core.ensure_and_update_status_card(self.task_dir, self.root)
+        self.assertEqual([c.args[0][:3] for c in self.lark.call_args_list], [
+            ["im", "+messages-send", "--chat-id"], ["im", "pins", "create"],
+        ])
+        self.assertEqual(self.load()["feishu"]["status_card_message_id"], "om_board")
+        self.assertEqual(self.load()["roles"]["worker"]["cli_session_id"], "new-session")
+        self.lark.reset_mock()
+        core.ensure_and_update_status_card(self.task_dir, self.root)
+        self.lark.assert_called_once()
+        args = self.lark.call_args.args[0]
+        self.assertEqual(args[:3], ["im", "messages", "patch"])
+        self.assertEqual(json.loads(args[args.index("--params") + 1]), {"message_id": "om_board"})
+        self.assertEqual(json.loads(json.loads(args[args.index("--data") + 1])["content"])["schema"], "2.0")
+
+    def test_board_expired_rebuilds_but_transient_failure_does_not(self) -> None:
+        self.manifest["feishu"]["status_card_message_id"] = "om_old"
+        self.save()
+        self.lark.side_effect = [
+            {"ok": False, "error": {"message": "Message sent more than 14 days ago"}},
+            {"ok": False, "error": {"message": "pin not found"}},
+            {"ok": True, "data": {"message_id": "om_new"}}, {"ok": True},
+        ]
+        core.ensure_and_update_status_card(self.task_dir, self.root)
+        self.assertEqual(self.load()["feishu"]["status_card_message_id"], "om_new")
+        self.assertEqual([c.args[0][:3] for c in self.lark.call_args_list], [
+            ["im", "messages", "patch"], ["im", "pins", "delete"],
+            ["im", "+messages-send", "--chat-id"], ["im", "pins", "create"],
+        ])
+        self.assertIn("--yes", self.lark.call_args_list[1].args[0])
+        self.lark.reset_mock()
+        self.lark.side_effect = None
+        self.lark.return_value = {"ok": False, "error": {"message": "rate limited"}}
+        core.ensure_and_update_status_card(self.task_dir, self.root)
+        self.lark.assert_called_once()
+        self.assertEqual(self.load()["feishu"]["status_card_message_id"], "om_new")
+        self.lark.side_effect = OSError("lark unavailable")
+        core.ensure_and_update_status_card(self.task_dir, self.root)
+
+    def test_hub_only_refreshes_on_events_even_during_long_running_turns(self) -> None:
+        hub = hub_mod.A2AHub(self.root, host_kind="BOE-CN")
+        with mock.patch.object(hub_mod.time, "monotonic", return_value=100):
+            hub.mark_active_turn(self.tid, "worker", True, action="交棒处理")
+            self.lark.assert_not_called()
+            runtime = self.load()["roles"]["worker"]["runtime"]
+            self.assertTrue(runtime["running"])
+            self.assertEqual(runtime["action"], "交棒处理")
+            hub.refresh_status_boards()
+            self.assertEqual(self.lark.call_count, 2)
+            self.lark.reset_mock()
+            hub.refresh_status_boards()
+            self.lark.assert_not_called()
+        with mock.patch.object(hub_mod.time, "monotonic", return_value=131):
+            hub.refresh_status_boards()
+            self.lark.assert_not_called()
+        with mock.patch.object(hub_mod.time, "monotonic", return_value=10000):
+            hub.refresh_status_boards()
+            self.lark.assert_not_called()
+            hub.mark_active_turn(self.tid, "worker", False, error="runner failed")
+            hub.refresh_status_boards()
+            self.assertEqual(self.load()["roles"]["worker"]["runtime"]["error"], "runner failed")
+            self.assertIn("last_finished_at", hub._role_states[(self.tid, "worker")])
+            self.lark.assert_called_once()
+        self.lark.reset_mock()
+        with mock.patch.object(hub_mod.time, "monotonic", return_value=500):
+            hub.refresh_status_boards()
+            self.lark.assert_not_called()
+        hub.mark_active_turn(self.tid, "worker", True)
+        self.manifest = self.load()
+        self.manifest.update(status="paused", pause_reason="need_input")
+        self.save()
+        hub.refresh_status_boards()
+        self.lark.reset_mock()
+        with mock.patch.object(hub_mod.time, "monotonic", return_value=1000):
+            hub.refresh_status_boards()
+            self.lark.assert_not_called()
+
+    def test_remote_hub_forwards_state_without_publishing_second_card(self) -> None:
+        self.manifest["roles"]["auditor"] = core.validate_role_spec("auditor", "claude-code", "mac", "claude-proxy:opus", self.tid)
+        self.save()
+        bridge.append_model_health(self.task_dir, self.manifest, "auditor", self.manifest["roles"]["auditor"], {
+            "model_health": {"max_model_wait_sec": 62, "slow_wait_count": 1},
+        }, 0)
+        hub = hub_mod.A2AHub(self.root, host_kind="mac")
+        hub.mark_active_turn(self.tid, "auditor", True, action="巡检")
+        with mock.patch.object(core, "run_on_host", return_value=SimpleNamespace(returncode=0)) as remote:
+            hub.refresh_status_boards()
+        self.lark.assert_not_called()
+        remote.assert_called_once()
+        self.assertEqual(remote.call_args.args[0], "BOE-CN")
+        payload = json.loads(remote.call_args.kwargs["input_text"])
+        self.assertEqual(list(payload["states"]), ["auditor"])
+        self.assertEqual(payload["states"]["auditor"]["health"]["turns"], 1)
+        self.manifest["roles"]["auditor"]["runtime"] = payload["states"]["auditor"]
+        card = json.loads(core.build_status_board_card_json(self.manifest))
+        self.assertIn("Auditor 0% err (1/1)", card["body"]["elements"][1]["content"])
+        self.assertIn("整轮峰值 62s", card["body"]["elements"][1]["content"])
+
+    def test_status_command_requests_one_in_place_update_without_model_call(self) -> None:
+        self.manifest["feishu"]["status_card_message_id"] = "om_existing"
+        self.save()
+        hub = hub_mod.A2AHub(self.root, host_kind="BOE-CN")
+        msg = dict(self.human(), control_cmd="status")
+        with mock.patch.object(core, "send_role_feishu_message") as reply, mock.patch.object(bridge, "run_agy_cli_turn") as runner:
+            bridge.execute_role_turn(self.task_dir, "coordinator", [msg])
+        runner.assert_not_called()
+        self.assertEqual(reply.call_args.kwargs["tag"], "STATUS")
+        self.lark.assert_not_called()
+        hub.refresh_status_boards()
+        self.lark.assert_called_once()
+        self.assertEqual(self.lark.call_args.args[0][:3], ["im", "messages", "patch"])
+        hub.refresh_status_boards()
+        self.lark.assert_called_once()
+
+    def test_board_reuses_model_health_log_and_optional_external_samples(self) -> None:
+        card = json.loads(core.build_status_board_card_json(self.manifest, task_dir=self.task_dir))
+        self.assertIn("Worker 待采集", card["body"]["elements"][1]["content"])
+        spec = self.manifest["roles"]["worker"]
+        bridge.append_model_health(self.task_dir, self.manifest, "worker", spec, {
+            "exit_code": 0, "model_health": {
+                "error_queue_events": {"fair_share": 1, "queue": 2, "reconnect": 1},
+                "max_model_wait_sec": 62, "slow_wait_count": 1,
+                "external": {"Solver": {"ok": True, "max_model_wait_sec": 12}},
+            },
+        }, 0)
+        bridge.append_model_health(self.task_dir, self.manifest, "worker", spec, {
+            "exit_code": 1, "error": "runner failed",
+            "model_health": {"max_model_wait_sec": 20},
+        }, 0)
+        bridge.append_model_health(self.task_dir, self.manifest, "worker", spec, {
+            "interrupted": True, "exit_code": -2, "model_health": {},
+        }, 0)
+        health = core.summarize_model_health(self.task_dir)
+        self.assertEqual((health["worker"]["turns"], health["worker"]["errors"]), (2, 1))
+        core.ensure_and_update_status_card(self.task_dir, self.root)
+        argv = self.lark.call_args_list[0].args[0]
+        card = json.loads(argv[argv.index("--content") + 1])
+        text = card["body"]["elements"][1]["content"]
+        self.assertIn("Worker 50% err (1/2) FS/排队/重连 1/2/1 慢步峰值 62s (>45s 1步)", text)
+        self.assertIn("Solver 0% err (1/1)", text)
+        self.assertIn("Coord 待采集", text)
+        self.assertNotIn("Auditor", text)
+        self.assertFalse((self.task_dir / "role-health.json").exists())
+        del self.manifest["roles"]["worker"]
+        text = json.loads(core.build_status_board_card_json(self.manifest, task_dir=self.task_dir))["body"]["elements"][1]["content"]
+        self.assertNotIn("Worker 50%", text)
+        self.assertIn("Solver 0%", text)
+
+    def test_done_boundary_in_kickoff_patrol_and_resumed_prompt(self) -> None:
+        prompts = [
+            bridge.build_kickoff_preamble(self.manifest, "coordinator", self.task_dir),
+            bridge.build_patrol_prompt("coordinator", 15),
+        ]
+        for workers_enabled in (True, False):
+            for role in core.list_active_workers(self.manifest):
+                self.manifest["roles"][role]["enabled"] = workers_enabled
+            prompts.append(bridge.build_kickoff_preamble(self.manifest, "coordinator", self.task_dir))
+            self.manifest["roles"]["coordinator"]["cli_session_id"] = "sid_existing"
+            self.save()
+            with mock.patch.object(bridge, "run_agy_cli_turn", return_value=("sid_existing", "Reviewing")) as runner, mock.patch.object(core, "send_role_feishu_message"):
+                bridge.execute_role_turn(self.task_dir, "coordinator", [self.human()])
+            prompts.append(runner.call_args.args[1])
+        for prompt in prompts:
+            self.assertIn("全部交付与合入已彻底完成，仅剩用户验收归档", prompt)
+            self.assertIn("合入/推送/重启/方向或补充信息", prompt)
+            self.assertIn("TASK_STATE: NEED_INPUT", prompt)
+            self.assertIn("绝不可写 DONE_PAUSED", prompt)
+
+    def test_need_input_does_not_mark_room_solved(self) -> None:
+        with mock.patch.object(bridge, "run_agy_cli_turn", return_value=("sid", "TASK_STATE: NEED_INPUT\n等待确认合入")), mock.patch.object(core, "send_role_feishu_message") as reply:
+            bridge.execute_role_turn(self.task_dir, "coordinator", [self.human()])
+        self.assertEqual(self.load()["feishu"]["chat_name"], "[A2A] Status")
+        self.assertEqual(self.load()["pause_reason"], "need_input")
+        self.assertEqual(reply.call_args.kwargs["color_override"], "purple")
+        self.lark.assert_not_called()
+
+    def test_native_mentions_only_for_waiting_and_done_coordinator_cards(self) -> None:
+        content = core.build_role_card_json("coordinator", "agy@BOE-CN", "all", self.tid, "done", mention_open_id="ou_owner")
+        self.assertIn("<at id=ou_owner></at>", json.loads(content)["body"]["elements"][0]["content"])
+        for directive, expected in (("NEED_INPUT", "ou_owner"), ("DONE_PAUSED", "ou_owner"), ("RESUME", ""), ("", "")):
+            with self.subTest(directive=directive), mock.patch.object(bridge, "run_agy_cli_turn", return_value=("sid", f"TASK_STATE: {directive}\nReady")), mock.patch.object(core, "send_role_feishu_message") as sent:
+                bridge.execute_role_turn(self.task_dir, "coordinator", [self.human()])
+                self.assertEqual(sent.call_args.kwargs["mention_open_id"], expected)
+        self.manifest = self.load()
+        self.manifest["feishu"].pop("owner_open_id")
+        self.save()
+        with mock.patch.object(bridge, "run_agy_cli_turn", return_value=("sid", "TASK_STATE: NEED_INPUT\nChoose")), mock.patch.object(core, "send_role_feishu_message") as sent:
+            bridge.execute_role_turn(self.task_dir, "coordinator", [self.human()])
+            self.assertEqual(sent.call_args.kwargs["mention_open_id"], core.DEFAULT_OWNER_OPEN_ID)
+        self.assertFalse(any("urgent_app" in c.args[0] for c in self.lark.call_args_list))
+        self.lark.reset_mock()
+        core.send_role_feishu_message("oc_status", role="coordinator", actor_label="agy@BOE-CN", to_role="all", task_id=self.tid, body="Choose", tag="NEED_INPUT", mention_open_id="ou_owner")
+        argv = self.lark.call_args.args[0]
+        self.assertIn("<at id=ou_owner></at>", argv[argv.index("--content") + 1])
+
+    def test_protected_turn_queues_human_then_immediately_resumes_same_session(self) -> None:
+        hub = hub_mod.A2AHub(self.root, host_kind="BOE-CN")
+        rt = hub.get_runtime(self.tid, "coordinator")
+        handoff = {"message_id": "om_done", "source": "agent", "from_role": "worker", "body": "review diff", "tag": "WORKER_DONE_LOCAL"}
+        calls = []
+
+        def runner(workdir, prompt, sid, route, **kwargs):
+            calls.append((prompt, sid))
+            if len(calls) == 1:
+                rt.enqueue(self.human())
+                self.assertFalse(rt.interrupt_ctrl.interrupt_event.is_set())
+                self.assertTrue(rt.interrupt_ctrl.main_wake_event.is_set())
+            return "sid_protected", "Reviewed"
+
+        rt.queue.append(handoff)
+        rt.running = True
+        with mock.patch.object(bridge, "run_agy_cli_turn", side_effect=runner), mock.patch.object(core, "send_role_feishu_message"):
+            rt._drain_loop()
+        self.assertEqual(len(calls), 2)
+        self.assertIn("review diff", calls[0][0])
+        self.assertIn("progress?", calls[1][0])
+        self.assertEqual(calls[1][1], "sid_protected")
+        self.assertFalse(rt.running)
+
+    def test_patrol_protection_and_controls_still_preempt(self) -> None:
+        ctrl = bridge.CoordinatorInterruptController()
+
+        def patrol_runner(*args, **kwargs):
+            self.assertFalse(ctrl.notify_new_human_message("om_later"))
+            self.assertFalse(ctrl.interrupt_event.is_set())
+            return "sid", "FEISHU_POST: SKIP\nNo changes"
+
+        with mock.patch.object(bridge, "run_agy_cli_turn", side_effect=patrol_runner):
+            bridge.execute_role_turn(self.task_dir, "coordinator", [], is_patrol=True, interrupt_ctrl=ctrl)
+        hub = hub_mod.A2AHub(self.root, host_kind="BOE-CN")
+        hub.refresh_rooms()
+        ctrl = hub.get_runtime(self.tid, "coordinator").interrupt_ctrl
+        for cmd in ("new", "pause", "stop", "close"):
+            ctrl.begin_turn([], human_turn=False)
+            msg = {"chat_id": "oc_status", "message_id": f"om_{cmd}", "content": f"/{cmd}", "msg_type": "text", "sender": {"sender_type": "user"}}
+            with mock.patch.object(bridge, "handle_fast_control_command"):
+                hub.handle_incoming_msg(msg)
+            self.assertTrue(ctrl.interrupt_event.is_set(), cmd)
+            ctrl.end_turn()
+        ctrl.begin_turn(["om_first"], human_turn=True)
+        self.assertTrue(ctrl.notify_new_human_message("om_second"))
+
+    def test_solved_name_format_idempotence_fallback_and_persistent_skip(self) -> None:
+        self.assertEqual(core.format_solved_chat_name("[A2A] Task"), "[SOLVED] [A2A] Task")
+        self.assertEqual(core.format_solved_chat_name("Task"), "[SOLVED] Task")
+        self.assertEqual(core.format_solved_chat_name("[SOLVED] [A2A] Task"), "[SOLVED] [A2A] Task")
+        self.assertEqual(core.format_solved_chat_name("[SOLVED] [A2A] Task", solved=False), "[A2A] Task")
+        self.assertEqual(core.format_solved_chat_name("[solved] [a2a] Task"), "[solved] [a2a] Task")
+        self.assertEqual(core.format_solved_chat_name("[solved]   [A2A] Task", solved=False), "[A2A] Task")
+        self.assertEqual(core.format_solved_chat_name("Team [A2A] Task"), "Team [SOLVED] [A2A] Task")
+        self.assertEqual(core.format_solved_chat_name("Team [solved] [a2a] Task"), "Team [solved] [a2a] Task")
+        self.assertEqual(len(core.format_solved_chat_name("x" * 70)), 60)
+        self.lark.side_effect = [{"ok": False}, {"ok": True}]
+        self.assertTrue(core.sync_task_chat_name_solved(self.task_dir, self.root))
+        self.assertEqual([c.args[0][-1] for c in self.lark.call_args_list], ["bot", "user"])
+        self.assertEqual(self.load()["feishu"]["chat_name"], "[SOLVED] [A2A] Status")
+        self.lark.reset_mock()
+        self.assertFalse(core.sync_task_chat_name_solved(self.task_dir, self.root))
+        self.lark.assert_not_called()
+        self.manifest = self.load()
+        self.manifest["persistent"] = True
+        self.save()
+        self.assertFalse(core.sync_task_chat_name_solved(self.task_dir, self.root, solved=False))
+        self.lark.assert_not_called()
+
+    def test_done_resume_close_name_and_board_lifecycle_hooks(self) -> None:
+        with mock.patch.object(bridge, "run_agy_cli_turn", return_value=("sid", "TASK_STATE: DONE_PAUSED\nDone")), mock.patch.object(core, "send_role_feishu_message"):
+            bridge.execute_role_turn(self.task_dir, "coordinator", [self.human()])
+        self.assertEqual(self.load()["feishu"]["chat_name"], "[SOLVED] [A2A] Status")
+        self.assertEqual(self.load()["pause_reason"], "done")
+        self.assertTrue((self.task_dir / "status-card-dirty").exists())
+        with mock.patch.object(bridge, "run_agy_cli_turn", return_value=("sid", "NEXT_TARGET: @worker-reviewer\nContinue review")), mock.patch.object(core, "send_role_feishu_message"):
+            bridge.execute_role_turn(self.task_dir, "coordinator", [self.human()])
+        self.assertEqual(self.load()["status"], "active")
+        self.assertEqual(self.load()["feishu"]["chat_name"], "[A2A] Status")
+        args = SimpleNamespace(root=self.root, query=self.tid, restart_tmux=False)
+        with mock.patch.object(core, "current_host_kind", return_value="BOE-CN"):
+            core.cmd_set_status(args, "paused")
+            core.sync_task_chat_name_solved(self.task_dir, self.root)
+            core.cmd_set_status(args, "active")
+        self.assertEqual(self.load()["feishu"]["chat_name"], "[A2A] Status")
+        close_args = SimpleNamespace(root=self.root, query=self.tid, keep_worktrees=True, kill_tmux=False, merge_to_devbox=False)
+        with mock.patch.object(core, "export_full_chat_transcript", return_value=0):
+            core.cmd_close(close_args)
+        self.assertEqual(self.load()["status"], "closed")
+        self.assertEqual(self.load()["feishu"]["chat_name"], "[SOLVED] [A2A] Status")
+
+    def test_attach_detach_marks_board_dirty(self) -> None:
+        args = SimpleNamespace(root=self.root, query=self.tid, role="worker-reviewer", agent="none", host="BOE-CN", model="", no_start_tmux=True)
+        with mock.patch.object(core, "current_host_kind", return_value="BOE-CN"):
+            core.cmd_attach_role(args)
+        self.assertNotIn("worker-reviewer", self.load()["roles"])
+        self.assertTrue((self.task_dir / "status-card-dirty").exists())
+
+    def test_hub_consumes_remote_lifecycle_without_waking_auditor(self) -> None:
+        self.manifest["roles"]["auditor"] = core.validate_role_spec("auditor", "claude-code", "mac", "claude-proxy:opus", self.tid)
+        self.save()
+        hub = hub_mod.A2AHub(self.root, host_kind="mac")
+        hub.refresh_rooms()
+        for tag, status, reason in (("NEED_INPUT", "paused", "need_input"), ("DONE_PAUSED", "paused", "done"), ("RESUMED", "active", "")):
+            card = core.build_role_card_json("coordinator", "agy@BOE-CN", "all", self.tid, "Status changed", tag=tag)
+            msg = {"chat_id": "oc_status", "message_id": f"om_{tag}", "msg_type": "interactive", "content": card, "sender": {"sender_type": "app"}}
+            with mock.patch.object(hub, "get_runtime") as runtime:
+                self.assertEqual(hub.handle_incoming_msg(msg), [])
+                runtime.assert_not_called()
+            self.assertEqual(self.load()["status"], status)
+            self.assertEqual(self.load()["pause_reason"], reason)
+
+    def test_hub_restart_restores_history_without_stale_running_refreshes(self) -> None:
+        self.manifest["roles"]["worker"]["runtime"] = {"running": True, "started_at": 100, "last_finished_at": 90, "error": ""}
+        self.save()
+        hub = hub_mod.A2AHub(self.root, host_kind="BOE-CN")
+        hub.restore_role_states()
+        self.assertFalse(self.load()["roles"]["worker"]["runtime"]["running"])
+        self.assertEqual(hub._role_states[(self.tid, "worker")]["last_finished_at"], 90)
+        hub.refresh_status_boards()
+        self.lark.reset_mock()
+        with mock.patch.object(hub_mod.time, "monotonic", return_value=10**9):
+            hub.refresh_status_boards()
+        self.lark.assert_not_called()
+
+    def test_hub_unhandled_worker_error_updates_board_and_signal(self) -> None:
+        hub = hub_mod.A2AHub(self.root, host_kind="BOE-CN")
+        rt = hub.get_runtime(self.tid, "worker-reviewer")
+        rt.running = True
+        rt.queue.append({"source": "agent", "from_role": "coordinator", "body": "review", "tag": "DISPATCH"})
+        with mock.patch.object(bridge, "execute_role_turn", side_effect=RuntimeError("unexpected failure")), mock.patch.object(core, "send_role_feishu_message") as alert, mock.patch.object(hub, "dispatch_in_process_handoff") as handoff:
+            rt._drain_loop()
+        self.assertEqual(alert.call_args.kwargs["tag"], "ROLE_ERROR")
+        self.assertEqual(handoff.call_args.kwargs["tag"], "WORKER_ERROR_LOCAL")
+        self.assertIn("unexpected failure", self.load()["roles"]["worker-reviewer"]["runtime"]["error"])
+        self.assertIn("unexpected failure", core.read_local_role_signal(self.task_dir, "worker-reviewer")["summary"])
+
+    def test_reviewer_success_hands_off_and_writes_named_signal(self) -> None:
+        hub = hub_mod.A2AHub(self.root, host_kind="BOE-CN")
+        rt = hub.get_runtime(self.tid, "worker-reviewer")
+        rt.running = True
+        rt.queue.append({"source": "agent", "from_role": "coordinator", "body": "review", "tag": "DISPATCH"})
+        with mock.patch.object(bridge, "run_agy_cli_turn", return_value=("sid_review", "Review passed")), mock.patch.object(hub, "dispatch_in_process_handoff") as handoff:
+            rt._drain_loop()
+        self.assertEqual(handoff.call_args.kwargs["tag"], "WORKER_DONE_LOCAL")
+        self.assertEqual(core.read_local_role_signal(self.task_dir, "worker-reviewer")["summary"], "Review passed")
+        self.assertFalse(self.load()["roles"]["worker-reviewer"]["runtime"]["running"])
+        self.lark.assert_not_called()
+
+    def test_summon_requests_board_and_cli_lifecycle_does_not_nest_locks(self) -> None:
+        argv = ["a2a", "--root", str(self.root), "summon", "summon-status", "--yes-user-confirmed", "--chat-id", "oc_new", "--worker-agent", "none", "--auditor-agent", "none", "--no-start-tmux", "--skip-skill-sync"]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(core, "current_host_kind", return_value="BOE-CN"):
+            core.main()
+        summoned = next(t for t in core.load_tasks(self.root) if t["task_id"] != self.tid)
+        self.assertTrue((Path(summoned["paths"]["dir"]) / "status-card-dirty").exists())
+        for cmd in ("pause", "resume", "close"):
+            argv = ["a2a", "--root", str(self.root), cmd, self.tid]
+            if cmd == "close":
+                argv += ["--no-merge-to-devbox", "--keep-worktrees"]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(core, "current_host_kind", return_value="BOE-CN"), mock.patch.object(core, "export_full_chat_transcript", return_value=0):
+                core.main()
+        self.assertEqual(self.load()["status"], "closed")
+        self.assertTrue(self.load()["feishu"]["chat_name"].startswith("[SOLVED]"))
+
+    def test_status_and_name_api_failures_are_nonfatal(self) -> None:
+        self.lark.return_value = {"ok": False, "error": {"message": "permission denied"}}
+        core.ensure_and_update_status_card(self.task_dir, self.root)
+        core.sync_task_chat_name_solved(self.task_dir, self.root)
+        self.assertNotIn("status_card_message_id", self.load()["feishu"])
+        self.assertEqual(self.load()["feishu"]["chat_name"], "[A2A] Status")
+        self.lark.side_effect = [{"ok": True, "data": {"message_id": "om_unpinned"}}, {"ok": False}]
+        core.ensure_and_update_status_card(self.task_dir, self.root)
+        self.assertEqual(self.load()["feishu"]["status_card_message_id"], "om_unpinned")
+
+    def test_local_mode_never_calls_feishu(self) -> None:
+        self.manifest["mode"] = "local_files"
+        self.save()
+        core.ensure_and_update_status_card(self.task_dir, self.root)
+        core.sync_task_chat_name_solved(self.task_dir, self.root)
+        core.request_status_card_update(self.task_dir)
+        hub_mod.A2AHub(self.root).refresh_status_boards()
+        self.lark.assert_not_called()
 
 
 if __name__ == "__main__":

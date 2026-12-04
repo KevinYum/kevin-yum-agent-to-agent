@@ -495,6 +495,7 @@ def build_role_card_json(
     body: str,
     tag: str = "",
     color_override: str = "",
+    mention_open_id: str = "",
 ) -> str:
     """Build a clean Feishu Card 2.0 JSON payload with role-colored header (blue/green/orange/purple)."""
     role_norm = role.lower()
@@ -504,6 +505,8 @@ def build_role_card_json(
     if m:
         clean_body = clean_body[m.end():].strip()
     clean_body = normalize_feishu_card_markdown(clean_body)
+    if mention_open_id:
+        clean_body = f"<at id={mention_open_id}></at>\n\n{clean_body}"
     tag_clean = single_line(tag, "tag") if tag else ""
     is_purple = color_override == "purple" or (not color_override and tag_clean.upper() in PURPLE_TAGS)
     color = color_override or ("purple" if is_purple else ROLE_CARD_COLOR.get(base_role, "blue"))
@@ -554,10 +557,12 @@ def send_role_feishu_message(
     body: str,
     tag: str = "",
     color_override: str = "",
+    mention_open_id: str = "",
 ) -> dict:
     """Send role-colored Card 2.0 message to Feishu group (fallback to markdown post if card fails)."""
     card_json = build_role_card_json(
-        role, actor_label, to_role, task_id, body, tag=tag, color_override=color_override
+        role, actor_label, to_role, task_id, body, tag=tag, color_override=color_override,
+        mention_open_id=mention_open_id,
     )
     res = run_lark_json(
         ["im", "+messages-send", "--chat-id", chat_id, "--msg-type", "interactive", "--content", card_json, "--as", "bot"],
@@ -567,6 +572,224 @@ def send_role_feishu_message(
         return res
     fallback = format_protocol_message(role, actor_label, to_role, task_id, body, tag=tag)
     return run_lark_json(["im", "+messages-send", "--chat-id", chat_id, "--markdown", fallback, "--as", "bot"])
+
+
+def summarize_model_health(task_dir: Path) -> dict[str, dict]:
+    """Aggregate the existing turn log; optional external entries use the same sample schema."""
+    path = task_dir / "model-health.jsonl"
+    summaries: dict[str, dict] = {}
+    if not path.is_file():
+        return summaries
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                # A concurrent writer may not have finished its last line yet.
+                continue
+            samples = dict(record.get("external") or {})
+            if record.get("role"):
+                samples[record["role"]] = record
+            for role, sample in samples.items():
+                stats = summaries.setdefault(role, {
+                    "turns": 0, "errors": 0, "fair_share": 0, "queue": 0, "reconnect": 0,
+                    "max_model_wait_sec": 0, "slow_wait_count": 0, "whole_turn_fallback": False,
+                })
+                if not sample.get("interrupted"):
+                    stats["turns"] += 1
+                    stats["errors"] += int(not sample.get("ok", False))
+                events = sample.get("error_queue_events") or {}
+                for key in ("fair_share", "queue", "reconnect"):
+                    stats[key] += events.get(key, 0)
+                stats["max_model_wait_sec"] = max(stats["max_model_wait_sec"], sample.get("max_model_wait_sec", 0))
+                stats["slow_wait_count"] += sample.get("slow_wait_count", 0)
+                stats["whole_turn_fallback"] |= sample.get("agent") == "claude-code"
+    return summaries
+
+
+def build_status_board_card_json(
+    manifest: dict, *, task_dir: Path | None = None, now: float | None = None,
+) -> str:
+    """Build a non-protocol, read-only board for all enabled roles."""
+    now = time.time() if now is None else now
+    roles = {rn: sp for rn, sp in manifest["roles"].items() if sp.get("enabled")}
+    states = [sp.get("runtime") or {} for sp in roles.values()]
+    paused = manifest.get("status") in ("paused", "closed")
+    reason = manifest.get("pause_reason", "")
+    if any(st.get("error") for st in states):
+        label, color = "异常", "red"
+    elif paused and reason == "need_input":
+        label, color = "待拍板", "purple"
+    elif paused and reason == "done":
+        label, color = "待验收", "green"
+    elif paused:
+        label, color = "已暂停", "grey"
+    elif any(st.get("running") for st in states):
+        label, color = "运行中", "blue"
+    else:
+        label, color = "待命中", "turquoise"
+
+    def compact(value: str, limit: int = 20) -> str:
+        value = " ".join(value.split())
+        return value if len(value) <= limit else value[:limit - 1] + "…"
+
+    rows = []
+    for rn, sp in roles.items():
+        st = sp.get("runtime") or {}
+        status = label if paused else "待命中"
+        detail = ""
+        if st.get("error"):
+            status, detail = "异常", str(st["error"])
+        elif st.get("running"):
+            status = "运行中"
+            detail = "始于 " + datetime.fromtimestamp(st["started_at"]).strftime("%H:%M")
+        elif st.get("last_finished_at"):
+            detail = "完成 " + datetime.fromtimestamp(st["last_finished_at"]).strftime("%H:%M:%S")
+        model = str(sp.get("codex_model") or sp.get("model_route") or sp.get("agent", ""))
+        model = model.removeprefix("agy-cli:").removeprefix("claude-proxy:")
+        host = str(sp.get("host") or "-")
+        rows.append({
+            "role": compact(rn),
+            "model": f"{compact(model, 19 - len(host))}@{host}",
+            "status": status,
+            "detail": compact(detail or "等待事件"),
+        })
+    health = summarize_model_health(task_dir) if task_dir is not None else {}
+    health_parts = []
+    for rn in [*roles, *(rn for rn in health if not is_valid_role_name(rn))]:
+        stats = health.get(rn) or (roles.get(rn, {}).get("runtime") or {}).get("health") or {}
+        name = {"coordinator": "Coord", "worker": "Worker", "auditor": "Auditor"}.get(rn, rn)
+        turns = stats.get("turns", 0)
+        if not turns:
+            health_parts.append(f"{name} 待采集")
+            continue
+        errors = stats["errors"]
+        text = f"{name} {errors / turns:.0%} err ({turns - errors}/{turns})"
+        text += f" FS/排队/重连 {stats['fair_share']}/{stats['queue']}/{stats['reconnect']}"
+        peak_label = "整轮峰值" if stats["whole_turn_fallback"] else "慢步峰值"
+        text += f" {peak_label} {stats['max_model_wait_sec']:.0f}s (>45s {stats['slow_wait_count']}步)"
+        health_parts.append(text)
+    return json.dumps({
+        "schema": "2.0",
+        "config": {"update_multi": True, "width_mode": "fill", "summary": {"content": f"任务实时状态 · {label}"}},
+        "header": {
+            "template": color,
+            "title": {"tag": "plain_text", "content": "任务实时状态"},
+            "subtitle": {"tag": "plain_text", "content": label},
+        },
+        "body": {"elements": [
+            {"tag": "table", "page_size": 10, "row_height": "low",
+             "header_style": {"bold": True, "lines": 1},
+             "columns": [
+                 {"name": key, "display_name": title, "data_type": "text"}
+                 for key, title in (("role", "角色"), ("model", "模型@主机"), ("status", "状态"), ("detail", "详情"))
+             ], "rows": rows},
+            {"tag": "markdown", "text_size": "notation",
+             "content": "模型健康：" + " · ".join(health_parts)},
+            {"tag": "markdown", "text_size": "notation",
+             "content": f"<font color='grey'>更新于 {datetime.fromtimestamp(now).strftime('%H:%M:%S')}</font>"},
+        ]},
+    }, ensure_ascii=False)
+
+
+def ensure_and_update_status_card(task_dir: Path, root: Path) -> None:
+    """Publish from the room's single Hub writer; failures never stop role execution."""
+    try:
+        with registry_lock(root):
+            manifest = find_task(root, task_dir.name)["_manifest"]
+        if is_local_mode(manifest):
+            return
+        feishu = manifest.get("feishu") or {}
+        chat_id = feishu.get("chat_id")
+        if not chat_id:
+            return
+        content = build_status_board_card_json(manifest, task_dir=task_dir)
+        message_id = feishu.get("status_card_message_id", "")
+        if message_id:
+            result = run_lark_json([
+                "im", "messages", "patch", "--params", json.dumps({"message_id": message_id}),
+                "--data", json.dumps({"content": content}), "--as", "bot",
+            ], check=False)
+            if result.get("ok"):
+                return
+            error = json.dumps(result, ensure_ascii=False)
+            print(f"[status-board] patch failed: {error}", file=sys.stderr, flush=True)
+            if not any(term in error.lower() for term in (
+                "14 day", "14天", "expired", "deleted", "recalled", "not found", "not exist", "invalid message",
+            )):
+                return
+            unpin = run_lark_json([
+                "im", "pins", "delete", "--params", json.dumps({"message_id": message_id}), "--yes", "--as", "bot",
+            ], check=False)
+            if not unpin.get("ok"):
+                print(f"[status-board] unpin failed: {unpin}", file=sys.stderr, flush=True)
+        result = run_lark_json([
+            "im", "+messages-send", "--chat-id", chat_id,
+            "--msg-type", "interactive", "--content", content, "--as", "bot",
+        ], check=False)
+        message_id = (result.get("data") or {}).get("message_id", "")
+        if not result.get("ok") or not message_id:
+            print(f"[status-board] send failed: {result}", file=sys.stderr, flush=True)
+            return
+        with registry_lock(root):
+            task = find_task(root, task_dir.name)
+            task["_manifest"].setdefault("feishu", {})["status_card_message_id"] = message_id
+            save_manifest(task)
+        result = run_lark_json([
+            "im", "pins", "create", "--data", json.dumps({"message_id": message_id}), "--as", "bot",
+        ], check=False)
+        if not result.get("ok"):
+            print(f"[status-board] pin failed: {result}", file=sys.stderr, flush=True)
+    except Exception as exc:
+        print(f"[status-board] update failed: {exc}", file=sys.stderr, flush=True)
+
+
+def request_status_card_update(task_dir: Path) -> None:
+    """Wake the Hub's board writer without blocking a role or command on IM APIs."""
+    try:
+        (task_dir / "status-card-dirty").touch()
+    except OSError as exc:
+        print(f"[status-board] refresh request failed: {exc}", file=sys.stderr, flush=True)
+
+
+def format_solved_chat_name(name: str, *, solved: bool = True) -> str:
+    name = name.strip()
+    if not solved:
+        return re.sub(r"^\[SOLVED\]\s*", "", name, flags=re.IGNORECASE)[:60]
+    if re.search(r"^\[SOLVED\]|\[SOLVED\]\s*(?=\[A2A\])", name, re.IGNORECASE):
+        return name[:60]
+    a2a = re.search(r"\[A2A\]", name, re.IGNORECASE)
+    pos = a2a.start() if a2a else 0
+    return (name[:pos] + "[SOLVED] " + name[pos:])[:60]
+
+
+def sync_task_chat_name_solved(task_dir: Path, root: Path, *, solved: bool = True) -> bool:
+    """Idempotently mark one-shot rooms solved, or remove the mark when resumed."""
+    try:
+        with registry_lock(root):
+            manifest = find_task(root, task_dir.name)["_manifest"]
+        if manifest.get("persistent") or is_local_mode(manifest):
+            return False
+        feishu = manifest.get("feishu") or {}
+        name = feishu.get("chat_name", "")
+        new_name = format_solved_chat_name(name, solved=solved)
+        if not feishu.get("chat_id") or not name or name == new_name:
+            return False
+        argv = ["im", "+chat-update", "--chat-id", feishu["chat_id"], "--name", new_name]
+        result = run_lark_json([*argv, "--as", "bot"], check=False)
+        if not result.get("ok"):
+            result = run_lark_json([*argv, "--as", "user"], check=False)
+        if not result.get("ok"):
+            print(f"[chat-name] update failed: {result}", file=sys.stderr, flush=True)
+            return False
+        with registry_lock(root):
+            task = find_task(root, task_dir.name)
+            task["_manifest"]["feishu"]["chat_name"] = new_name
+            save_manifest(task)
+        return True
+    except Exception as exc:
+        print(f"[chat-name] update failed: {exc}", file=sys.stderr, flush=True)
+        return False
 
 
 def add_message_reaction(message_id: str, emoji_type: str = "") -> str:
@@ -1547,6 +1770,8 @@ def cmd_summon(args: argparse.Namespace) -> None:
             "root = m.default_tasks_root()\n"
             "tdir = root / d['slug']\n"
             "m.init_task_files_locally(tdir, d['manifest'])\n"
+            "if not m.is_local_mode(d['manifest']):\n"
+            "    m.request_status_card_update(tdir)\n"
             "if d.get('write_d001'):\n"
             "    m.append_decision_row(tdir / 'decisions.md', 'D-001', d['d001_title'], d['d001_detail'])\n"
             "print(str(tdir))\n"
@@ -1599,8 +1824,7 @@ def cmd_summon(args: argparse.Namespace) -> None:
             tag="D-001" if worker_enabled else "READY",
         )
         msg_id = (sent.get("data") or {}).get("message_id", "")
-        if msg_id:
-            run_lark_json(["im", "pins", "create", "--data", json.dumps({"message_id": msg_id}), "--as", "bot"], check=False)
+        request_status_card_update(local_task_dir)
 
     # Summon runtime listener:
     # - In `hub` mode: ensure ONE single host-wide `a2a_hub` tmux daemon per involved host (zero per-task tmux sprawl!).
@@ -2063,6 +2287,8 @@ def cmd_attach_role(args: argparse.Namespace) -> None:
     else:
         manifest.setdefault("roles", {})[rname] = new_spec
     save_manifest(task)
+    if not is_local_mode(manifest):
+        request_status_card_update(Path(task["paths"]["dir"]))
 
     # Mirror updated role spec to BOE-CN when invoked on Mac and BOE-CN holds a task dir
     involved_hosts = {
@@ -2092,6 +2318,8 @@ def cmd_attach_role(args: argparse.Namespace) -> None:
             "    else:\n"
             "        cur.setdefault('roles', {})[d['role']] = d['spec']\n"
             "    m.atomic_write_json(tdir / 'manifest.json', cur)\n"
+            "if not m.is_local_mode(d['manifest']):\n"
+            "    m.request_status_card_update(tdir)\n"
         )
         run_on_host(host, f"python3 -c {shlex.quote(py)}", input_text=payload, timeout=15)
 
@@ -2655,10 +2883,17 @@ def start_role_tmux_sessions(manifest: dict, slug: str, repos: list[str]) -> lis
 
 
 def cmd_set_status(args: argparse.Namespace, status: str) -> None:
-    task = find_task(args.root, args.query)
-    manifest = task["_manifest"]
-    manifest["status"] = status
-    save_manifest(task)
+    with registry_lock(args.root):
+        task = find_task(args.root, args.query)
+        manifest = task["_manifest"]
+        manifest["status"] = status
+        manifest["pause_reason"] = ""
+        save_manifest(task)
+    if not is_local_mode(manifest):
+        task_dir = Path(task["paths"]["dir"])
+        request_status_card_update(task_dir)
+        if status == "active":
+            sync_task_chat_name_solved(task_dir, args.root, solved=False)
     # Mirror status to reachable remote hosts (mac -> BOE-CN via SSH; BOE-CN -> mac syncs via Feishu PAUSED/RESUMED card)
     for rname, spec in (manifest.get("roles") or {}).items():
         host = (spec or {}).get("host", "")
@@ -2669,7 +2904,9 @@ def cmd_set_status(args: argparse.Namespace, status: str) -> None:
                 "if p.is_file():\n"
                 "    d = json.loads(p.read_text(encoding='utf-8'))\n"
                 "    d['status'] = sys.argv[2]\n"
+                "    d['pause_reason'] = ''\n"
                 "    p.write_text(json.dumps(d, ensure_ascii=False, indent=2) + '\\n', encoding='utf-8')\n"
+                "    (p.parent / 'status-card-dirty').touch()\n"
             )
             run_on_host(host, f"python3 -c {shlex.quote(sync_st)} {shlex.quote(task['slug'])} {shlex.quote(status)}", timeout=15)
     restarted: list[dict] = []
@@ -2965,8 +3202,16 @@ def cmd_close(args: argparse.Namespace) -> None:
     exported_count = export_full_chat_transcript(task_dir, chat_id)
 
     # 3. Mark closed locally
-    manifest["status"] = "closed"
-    save_manifest(task)
+    with registry_lock(args.root):
+        task = find_task(args.root, args.query)
+        manifest = task["_manifest"]
+        manifest["status"] = "closed"
+        manifest["pause_reason"] = ""
+        save_manifest(task)
+    if not is_local_mode(manifest):
+        request_status_card_update(task_dir)
+        sync_task_chat_name_solved(task_dir, args.root)
+        manifest = find_task(args.root, args.query)["_manifest"]
 
     # 4. Stop role tmux sessions cleanly across hosts if requested
     stopped_tmux: list[str] = []
@@ -3298,6 +3543,12 @@ def main() -> None:
         if args.cmd == "dispatch":
             cmd_dispatch(args)
             return
+        if args.cmd in ("pause", "resume"):
+            cmd_set_status(args, "paused" if args.cmd == "pause" else "active")
+            return
+        if args.cmd == "close":
+            cmd_close(args)
+            return
         with registry_lock(args.root):
             if args.cmd == "summon":
                 cmd_summon(args)
@@ -3313,14 +3564,8 @@ def main() -> None:
                 cmd_attach_role(args)
             elif args.cmd == "resolve":
                 cmd_resolve(args)
-            elif args.cmd == "pause":
-                cmd_set_status(args, "paused")
-            elif args.cmd == "resume":
-                cmd_set_status(args, "active")
             elif args.cmd == "cleanup":
                 cmd_cleanup(args)
-            elif args.cmd == "close":
-                cmd_close(args)
     except (OSError, ValueError, RuntimeError) as exc:
         raise SystemExit(f"a2a-botmux: {exc}") from exc
 

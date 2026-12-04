@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -219,7 +220,9 @@ class RoleRuntime:
                         batch = pending_notes + batch
 
                 patrol_min = bridge.default_patrol_minutes(self.role, manifest)
-                self.hub.mark_active_turn(self.task_id, self.role, True)
+                action = "回复用户" if any(m.get("source") == "human" for m in batch) else ("巡检" if is_patrol else "交棒处理")
+                self.hub.mark_active_turn(self.task_id, self.role, True, action=action)
+                turn_error = ""
                 try:
                     res = bridge.execute_role_turn(
                         task_dir,
@@ -230,7 +233,10 @@ class RoleRuntime:
                         interrupt_ctrl=self.interrupt_ctrl,
                         prior_unreplied_human_msgs=self.unreplied_human_msgs if self.role == "coordinator" else None,
                     )
+                    if isinstance(res, dict):
+                        turn_error = str(res.get("error") or "")
                 except Exception as exc:
+                    turn_error = f"{type(exc).__name__}: {exc}"
                     print(f"[hub:{self.task_id}:{self.role}] turn error: {exc}", file=sys.stderr, flush=True)
                     chat_id_err = (manifest.get("feishu") or {}).get("chat_id", "")
                     sp_err = (manifest.get("roles") or {}).get(self.role) or {}
@@ -246,9 +252,11 @@ class RoleRuntime:
                         )
                     if self.role == "coordinator":
                         bridge.clear_ack_reactions([*self.unreplied_human_msgs, *self.uncommitted_human_msgs, *batch])
-                    res = None
+                    if core.is_worker_role(self.role):
+                        bridge.write_local_role_signal(task_dir, self.role, turn_error, str(sp_err.get("cli_session_id") or ""))
+                    res = {"ok": False, "error": turn_error}
                 finally:
-                    self.hub.mark_active_turn(self.task_id, self.role, False)
+                    self.hub.mark_active_turn(self.task_id, self.role, False, error=turn_error)
 
                 task = self.hub.resolve_task_by_id(self.task_id) or task
 
@@ -336,6 +344,7 @@ class A2AHub:
         self._runtimes: dict[tuple[str, str], RoleRuntime] = {}
         self._room_ingress_locks: dict[str, threading.Lock] = {}
         self._active_turns: set[str] = set()
+        self._role_states: dict[tuple[str, str], dict] = {}
         self.ws_connected = False
         self.ws_connects = 0
         self.events_received = 0
@@ -368,20 +377,87 @@ class A2AHub:
                     for tid, t in sorted(self._tasks_by_id.items())
                 ],
                 "active_turns": sorted(self._active_turns),
+                "role_states": {f"{tid}:{role}": dict(st) for (tid, role), st in self._role_states.items()},
             }
         try:
             core.atomic_write_json(self.status_file_path(), snap)
         except OSError:
             pass
 
-    def mark_active_turn(self, task_id: str, role: str, active: bool) -> None:
+    def mark_active_turn(self, task_id: str, role: str, active: bool, *, action: str = "", error: str = "") -> None:
         key = f"{task_id}:{role}"
         with self._lock:
             if active:
                 self._active_turns.add(key)
             else:
                 self._active_turns.discard(key)
+            state = self._role_states.setdefault((task_id, role), {})
+            state.update(running=active, error=error)
+            if active:
+                state.update(started_at=time.time(), action=action)
+            else:
+                state["last_finished_at"] = time.time()
+            state = dict(state)
+        with core.registry_lock(self.root):
+            task = core.find_task(self.root, task_id)
+            spec = task["_manifest"]["roles"].get(role)
+            if spec is not None:
+                spec["runtime"] = state
+                core.save_manifest(task)
+        core.request_status_card_update(Path(task["paths"]["dir"]))
         self.write_status_snapshot()
+
+    def refresh_status_boards(self) -> None:
+        """Consume state-change requests; elapsed time alone never triggers an API call."""
+        for task in core.load_tasks(self.root):
+            manifest = task["_manifest"]
+            if core.is_local_mode(manifest) or (not self.include_all and not core.is_hub_driver(manifest)):
+                continue
+            task_dir = Path(task["paths"]["dir"])
+            dirty = task_dir / "status-card-dirty"
+            coord_host = manifest["roles"]["coordinator"].get("host")
+            is_publisher = coord_host == self.host_kind
+            if not dirty.exists():
+                continue
+            dirty.unlink(missing_ok=True)
+            if is_publisher:
+                core.ensure_and_update_status_card(task_dir, self.root)
+            else:
+                # Remote roles publish their state to the Coordinator host, never a second card.
+                states = {
+                    rn: sp["runtime"] for rn, sp in manifest["roles"].items()
+                    if sp.get("host") == self.host_kind and "runtime" in sp
+                }
+                if not states:
+                    continue
+                health = core.summarize_model_health(task_dir)
+                for rn, state in states.items():
+                    state["health"] = health.get(rn, {})
+                payload = json.dumps({"task_id": task["task_id"], "states": states})
+                script = (
+                    "import json, pathlib, sys\n"
+                    f"sys.path.insert(0, str(pathlib.Path.home() / '.agents/skills/{core.SKILL_NAME}/scripts'))\n"
+                    "import a2a_botmux as core\n"
+                    "d = json.loads(sys.stdin.read())\n"
+                    "root = core.default_tasks_root()\n"
+                    "with core.registry_lock(root):\n"
+                    "    task = core.find_task(root, d['task_id'])\n"
+                    "    for role, state in d['states'].items():\n"
+                    "        if role in task['_manifest']['roles']:\n"
+                    "            task['_manifest']['roles'][role]['runtime'] = state\n"
+                    "    core.save_manifest(task)\n"
+                    "core.request_status_card_update(pathlib.Path(task['paths']['dir']))\n"
+                )
+                result = core.run_on_host(coord_host, f"python3 -c {shlex.quote(script)}", input_text=payload)
+                if result.returncode:
+                    print(f"[hub:status-board] remote state sync failed: {result.stderr}", file=sys.stderr, flush=True)
+
+    def _run_status_board_loop(self) -> None:
+        while not self.stop_event.wait(timeout=1.0):
+            try:
+                self.refresh_status_boards()
+            except Exception as exc:
+                print(f"[hub:status-board] update failed: {exc}", file=sys.stderr, flush=True)
 
     def refresh_rooms(self) -> None:
         tasks = core.load_tasks(self.root)
@@ -404,6 +480,26 @@ class A2AHub:
             self._tasks_by_id = by_id
             self._chat_to_task_id = by_chat
         self.write_status_snapshot()
+
+    def restore_role_states(self) -> None:
+        """Restore history without treating a previous Hub's turns as still running."""
+        with core.registry_lock(self.root):
+            for task in core.load_tasks(self.root):
+                manifest = task["_manifest"]
+                if core.is_local_mode(manifest) or (not self.include_all and not core.is_hub_driver(manifest)):
+                    continue
+                changed = False
+                for role, spec in manifest["roles"].items():
+                    if spec.get("host") != self.host_kind or "runtime" not in spec:
+                        continue
+                    state = spec["runtime"]
+                    if state.get("running"):
+                        state["running"] = False
+                        changed = True
+                    self._role_states[(task["task_id"], role)] = dict(state)
+                if changed:
+                    core.save_manifest(task)
+                    core.request_status_card_update(Path(task["paths"]["dir"]))
 
     def resolve_task_by_id(self, task_id: str) -> dict | None:
         try:
@@ -540,6 +636,10 @@ class A2AHub:
                 with core.registry_lock(self.root):
                     if not _mark_message_seen(task, rname, mid):
                         continue
+                    if rname != "coordinator":
+                        _, remaining = bridge.apply_lifecycle_sync_from_batch(task, rname, [parsed])
+                        if not remaining:
+                            continue
 
                 # Respect paused state: only human messages pass through while paused
                 if task["status"] == "paused" and parsed.get("source") != "human":
@@ -632,6 +732,7 @@ class A2AHub:
                         rt.trigger_patrol()
 
     def run_forever(self) -> None:
+        self.restore_role_states()
         self.refresh_rooms()
         print(
             f"[hub] starting A2A WebSocket Hub (host={self.host_kind}, skill={core.SKILL_NAME}, "
@@ -640,6 +741,7 @@ class A2AHub:
         )
         t_patrol = threading.Thread(target=self._run_patrol_and_heartbeat_loop, daemon=True)
         t_patrol.start()
+        threading.Thread(target=self._run_status_board_loop, daemon=True).start()
 
         lark_bin = shutil.which("lark-cli", path=core.enriched_env().get("PATH")) or str(Path.home() / ".local/bin/lark-cli")
         backoff = 1.0

@@ -12,7 +12,7 @@
 | 目标 Skill | 适配手册 | 核心协同形态 |
 | --- | --- | --- |
 | `mock-service-development` | [mock-service-development.md](mock-service-development.md) | 纯代码/CI/多仓联动：CLI + Service 隔离 worktree、多域互斥写域、先 CLI 后 Service 顺序合入、零磁盘门槛 |
-| `rl-case-creator` | [rl-case-creator.md](rl-case-creator.md) | 强审执分离：Worker(Codex) 严禁自审、Coordinator(Gemini) 亲自担纲 S2R/S3R/S5R Reviewer、跨题流水线并行与 NH 当场清理 |
+| `rl-case-creator` | [rl-case-creator.md](rl-case-creator.md) | 强审执分离：Executor(Codex) 严禁自审、独立 worker-reviewer(Gemini) 承担 S2R/S3R/S5R、Coordinator 轻调度与闭环 |
 
 ---
 
