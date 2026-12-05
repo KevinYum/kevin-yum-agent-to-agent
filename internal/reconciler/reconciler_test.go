@@ -535,7 +535,7 @@ func TestCoordinatorGuideAndMultipleNextTargets(t *testing.T) {
 	for range 2 {
 		child := nextStart(t, peer)
 		seen[child.Agent.RoleID] = true
-		if child.TimeoutSeconds != 1800 || child.Prompt != "" || child.AdminSocket != "" {
+		if child.TimeoutSeconds != 0 || child.Prompt != "" || child.AdminSocket != "" {
 			t.Fatal(child)
 		}
 	}
@@ -713,6 +713,14 @@ func TestBudgetDefaultEnvAndZeroUnlimited(t *testing.T) {
 	var status string
 	if err := test.database.ReadDB.QueryRow("SELECT status FROM rooms WHERE room_id='room'").Scan(&status); err != nil || status != "active" {
 		t.Fatalf("budget=0 paused room: %s %v", status, err)
+	}
+	t.Setenv("A2A_WORKER_TIMEOUT_SECONDS", "")
+	if got := defaultWorkerTimeout(); got != 0 {
+		t.Fatalf("defaultWorkerTimeout=%d want 0", got)
+	}
+	t.Setenv("A2A_WORKER_TIMEOUT_SECONDS", "3600")
+	if got := defaultWorkerTimeout(); got != 3600 {
+		t.Fatalf("defaultWorkerTimeout env=3600 got %d", got)
 	}
 }
 

@@ -50,6 +50,15 @@ type Reconciler struct {
 	stopped        chan struct{}
 }
 
+func defaultWorkerTimeout() int {
+	if raw := strings.TrimSpace(os.Getenv("A2A_WORKER_TIMEOUT_SECONDS")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 0 {
+			return parsed
+		}
+	}
+	return 0
+}
+
 func defaultBudget() int {
 	if raw := strings.TrimSpace(os.Getenv("A2A_AUTO_BUDGET")); raw != "" {
 		if parsed, err := strconv.Atoi(raw); err == nil {
@@ -785,7 +794,7 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 				turn.Phase, turn.Reason = model.Running, "dispatching"
 				turn.Request = &model.Start{TurnID: turn.TurnID, SessionEpoch: turn.SessionEpoch,
 					Agent: agent, Prompt: turn.Prompt, InputIDs: turn.InputIDs,
-					TimeoutSeconds: 1800}
+					TimeoutSeconds: defaultWorkerTimeout()}
 				if agent.RoleType == "coordinator" {
 					turn.Request.AdminSocket = reconciler.AdminSocket
 					turn.Request.TimeoutSeconds = 900

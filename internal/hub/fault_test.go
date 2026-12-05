@@ -536,7 +536,7 @@ fi
 					timeout := 900
 					socket := config.AdminSocket
 					if turn.RoleID == "worker-1" {
-						timeout = 1800
+						timeout = 0
 						socket = ""
 					}
 					if turn.CauseID != "human" || turn.Request.AdminSocket != socket || turn.Request.TimeoutSeconds != timeout {
