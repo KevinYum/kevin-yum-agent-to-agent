@@ -229,3 +229,103 @@ func TestInteractiveWriteLockHonorsCallbackDeadline(t *testing.T) {
 		t.Fatal("failed hold left room blocked")
 	}
 }
+
+func TestResurfaceOrderWithdrawAndStubFallback(t *testing.T) {
+	t.Run("withdraw-primary", func(t *testing.T) {
+		var ops []string
+		adapter, _ := setup(t, func(writer http.ResponseWriter, request *http.Request) {
+			ops = append(ops, request.Method+" "+request.URL.Path)
+			if request.Method == "POST" && strings.HasSuffix(request.URL.Path, "/messages") {
+				fmt.Fprint(writer, `{"code":0,"data":{"message_id":"new-bottom"}}`)
+				return
+			}
+			fmt.Fprint(writer, `{"code":0,"data":{}}`)
+		})
+		now := time.Now()
+		if _, err := adapter.Store.WriteDB.Exec("UPDATE rooms SET pinned_card_id='old-top',pinned_card_created_at=?", now.Unix()); err != nil {
+			t.Fatal(err)
+		}
+		cards := NewCards(adapter.Store, adapter.Bot)
+		cards.Limiter = rate.NewLimiter(rate.Inf, 1)
+		if err := cards.ResurfaceCard(context.Background(), "room", Card("console", "fresh", "blue"), now); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{
+			"POST /open-apis/im/v1/messages",
+			"POST /open-apis/im/v1/pins",
+			"DELETE /open-apis/im/v1/pins/old-top",
+			"DELETE /open-apis/im/v1/messages/old-top",
+		}
+		if len(ops) != len(want) {
+			t.Fatalf("ops=%v want=%v", ops, want)
+		}
+		for i := range want {
+			if ops[i] != want[i] {
+				t.Fatalf("op[%d]=%s want %s (all=%v)", i, ops[i], want[i], ops)
+			}
+		}
+		room, err := adapter.Store.Room(context.Background(), "room")
+		if err != nil || room.PinnedCardID != "new-bottom" {
+			t.Fatalf("pinned_card_id=%s err=%v", room.PinnedCardID, err)
+		}
+		// Subsequent update patches the new bottom card, never old-top.
+		ops = nil
+		if err := cards.UpdateCard(context.Background(), "room", Card("console", "v2", "blue"), now.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if len(ops) != 1 || ops[0] != "PATCH /open-apis/im/v1/messages/new-bottom" {
+			t.Fatalf("subsequent update ops=%v", ops)
+		}
+	})
+
+	t.Run("stub-fallback-and-transient-retry", func(t *testing.T) {
+		var withdrawAttempts atomic.Int32
+		var stubPatched string
+		var sends atomic.Int32
+		adapter, _ := setup(t, func(writer http.ResponseWriter, request *http.Request) {
+			if request.Method == "POST" && strings.HasSuffix(request.URL.Path, "/messages") {
+				sends.Add(1)
+				fmt.Fprint(writer, `{"code":0,"data":{"message_id":"new-card"}}`)
+				return
+			}
+			if request.Method == "DELETE" && strings.HasSuffix(request.URL.Path, "/messages/old-card") {
+				if withdrawAttempts.Add(1) == 1 {
+					writer.WriteHeader(http.StatusInternalServerError)
+					fmt.Fprint(writer, `{"code":500,"msg":"transient"}`)
+					return
+				}
+				writer.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(writer, `{"code":230010,"msg":"cannot recall"}`)
+				return
+			}
+			if request.Method == "PATCH" && strings.HasSuffix(request.URL.Path, "/messages/old-card") {
+				var payload map[string]string
+				_ = json.NewDecoder(request.Body).Decode(&payload)
+				stubPatched = payload["content"]
+				fmt.Fprint(writer, `{"code":0}`)
+				return
+			}
+			fmt.Fprint(writer, `{"code":0,"data":{}}`)
+		})
+		now := time.Now()
+		if _, err := adapter.Store.WriteDB.Exec("UPDATE rooms SET pinned_card_id='old-card',pinned_card_created_at=?", now.Unix()); err != nil {
+			t.Fatal(err)
+		}
+		cards := NewCards(adapter.Store, adapter.Bot)
+		cards.Limiter = rate.NewLimiter(rate.Inf, 1)
+		// First call hits transient 500 on withdraw; new card is already pinned and saved.
+		if err := cards.ResurfaceCard(context.Background(), "room", Card("console", "fresh", "blue"), now); err == nil {
+			t.Fatal("expected transient withdraw failure to retry")
+		}
+		// Retry via normal UpdateCard finishes retirement without resending a duplicate card, falling back to A2 stub.
+		if err := cards.UpdateCard(context.Background(), "room", Card("console", "fresh", "blue"), now.Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if sends.Load() != 1 {
+			t.Fatalf("duplicate card sent on retry: %d", sends.Load())
+		}
+		if !strings.Contains(stubPatched, "控制台已移至会话底部最新消息") {
+			t.Fatalf("A2 stub fallback missing: %q", stubPatched)
+		}
+	})
+}

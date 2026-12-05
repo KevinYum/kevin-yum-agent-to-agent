@@ -28,6 +28,7 @@ type Adapter struct {
 	Owner        string
 	Wake         func()
 	StateChanged func()
+	ReplySent    func(roomID string, at time.Time)
 	CardAction   func(context.Context, *callback.CardActionTriggerEvent) (*callback.CardActionTriggerResponse, error)
 	FFmpeg       string
 	connected    atomic.Bool

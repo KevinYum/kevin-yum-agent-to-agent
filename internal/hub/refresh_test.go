@@ -136,3 +136,47 @@ func TestDiscreteHealthUsesTenMinuteWindowOnly(t *testing.T) {
 		t.Fatal("expired error band not refreshed")
 	}
 }
+
+func TestConciergeResurfacePolicyGuardrails(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	concierge := console.Room{ID: "c", Kind: "concierge", Status: "active", Roles: []console.Role{{ID: "coordinator", Enabled: true}}}
+	task := console.Room{ID: "t", Kind: "task", Status: "active"}
+	view := &consoleView{Bucket: "10m"}
+
+	if shouldResurfaceConcierge(concierge, view, now) {
+		t.Fatal("resurfaced with zero replies")
+	}
+	view.LastReplyAt, view.RepliesSinceResurface = now.Add(-10*time.Second), 5
+	if shouldResurfaceConcierge(task, view, now) {
+		t.Fatal("task room resurfaced")
+	}
+	busy := concierge
+	busy.Roles = []console.Role{{ID: "coordinator", Enabled: true, Turns: []console.Turn{{Phase: "Running"}}}}
+	if shouldResurfaceConcierge(busy, view, now) {
+		t.Fatal("resurfaced while coordinator busy")
+	}
+	view.LastReplyAt = now.Add(-2 * time.Second)
+	if shouldResurfaceConcierge(concierge, view, now) {
+		t.Fatal("resurfaced before quiet debounce")
+	}
+	view.LastReplyAt = now.Add(-6 * time.Second)
+	if !shouldResurfaceConcierge(concierge, view, now) {
+		t.Fatal("first resurface blocked after quiet debounce")
+	}
+	view.LastResurfaceAt, view.RepliesSinceResurface = now, 0
+	if shouldResurfaceConcierge(concierge, view, now.Add(10*time.Minute)) {
+		t.Fatal("resurfaced without new reply")
+	}
+	view.LastReplyAt, view.RepliesSinceResurface = now.Add(30*time.Second), 1
+	if shouldResurfaceConcierge(concierge, view, now.Add(40*time.Second)) {
+		t.Fatal("resurfaced inside cooldown with 1 reply")
+	}
+	view.RepliesSinceResurface = 3
+	if !shouldResurfaceConcierge(concierge, view, now.Add(40*time.Second)) {
+		t.Fatal("blocked resurface after 3 replies")
+	}
+	view.RepliesSinceResurface = 1
+	if !shouldResurfaceConcierge(concierge, view, now.Add(2*time.Minute+10*time.Second)) {
+		t.Fatal("blocked resurface after cooldown")
+	}
+}

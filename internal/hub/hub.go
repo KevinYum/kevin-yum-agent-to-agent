@@ -132,6 +132,7 @@ func Open(ctx context.Context, config Config) (*Hub, error) {
 	database.Changed = func() { adapter.Notify(); hub.wakeSnapshots() }
 	transport.Changed = func() { control.Wake(); hub.wakeSnapshots() }
 	adapter.StateChanged = hub.wakeSnapshots
+	adapter.ReplySent = hub.onRoomReplySent
 	hub.consoleViews = make(map[string]*consoleView)
 	hub.consoleContext, hub.consoleCancel = context.WithCancel(ctx)
 	hub.consoleRead = hub.readConsoleSnapshot

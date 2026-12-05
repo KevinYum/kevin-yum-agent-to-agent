@@ -12,9 +12,23 @@ import (
 )
 
 type consoleView struct {
-	Bucket     string
-	Refreshing bool
-	Pending    bool
+	Bucket                string
+	Refreshing            bool
+	Pending               bool
+	LastReplyAt           time.Time
+	LastResurfaceAt       time.Time
+	RepliesSinceResurface int
+}
+
+func (hub *Hub) onRoomReplySent(roomID string, at time.Time) {
+	hub.consoleMu.Lock()
+	view := hub.consoleView(roomID)
+	if at.After(view.LastReplyAt) {
+		view.LastReplyAt = at
+	}
+	view.RepliesSinceResurface++
+	hub.consoleMu.Unlock()
+	hub.wakeSnapshots()
 }
 
 func (hub *Hub) readConsoleSnapshot(ctx context.Context) (console.Snapshot, error) {

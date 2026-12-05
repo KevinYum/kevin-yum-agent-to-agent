@@ -24,6 +24,7 @@ type cardUpdate struct {
 	buttons                     []Button
 	first, last, retry, checked time.Time
 	dirty                       bool
+	resurface                   bool
 	attempts                    int
 	revision                    uint64
 }
@@ -42,11 +43,12 @@ type Cards struct {
 }
 
 type cardReceipt struct {
-	Hash          string `json:"hash"`
-	Candidate     string `json:"candidate"`
-	CandidateHash string `json:"candidate_hash"`
-	Previous      string `json:"previous"`
-	CreatedAt     int64  `json:"created_at"`
+	Hash           string `json:"hash"`
+	Candidate      string `json:"candidate"`
+	CandidateHash  string `json:"candidate_hash"`
+	Previous       string `json:"previous"`
+	RetirePrevious bool   `json:"retire_previous,omitempty"`
+	CreatedAt      int64  `json:"created_at"`
 }
 
 func NewCards(database *store.Store, bot *Bot) *Cards {
@@ -67,7 +69,7 @@ func (cards *Cards) lockWrite(ctx context.Context) error {
 func (cards *Cards) unlockWrite() { <-cards.writeGate }
 
 func (cards *Cards) Request(roomID, title, body string, now time.Time, buttons ...Button) {
-	cards.request(roomID, title, body, "", now, buttons...)
+	cards.request(roomID, title, body, "", now, false, buttons...)
 }
 
 func (cards *Cards) RequestCard(roomID string, card map[string]any, now time.Time) error {
@@ -75,18 +77,27 @@ func (cards *Cards) RequestCard(roomID string, card map[string]any, now time.Tim
 	if err != nil {
 		return err
 	}
-	cards.request(roomID, "", "", string(data), now)
+	cards.request(roomID, "", "", string(data), now, false)
 	return nil
 }
 
-func (cards *Cards) request(roomID, title, body, business string, now time.Time, buttons ...Button) {
+func (cards *Cards) RequestResurfaceCard(roomID string, card map[string]any, now time.Time) error {
+	data, err := json.Marshal(card)
+	if err != nil {
+		return err
+	}
+	cards.request(roomID, "", "", string(data), now, true)
+	return nil
+}
+
+func (cards *Cards) request(roomID, title, body, business string, now time.Time, resurface bool, buttons ...Button) {
 	cards.mu.Lock()
 	defer cards.mu.Unlock()
 	if cards.held[roomID] {
 		return
 	}
 	update := cards.pending[roomID]
-	if update.title == title && update.body == body && update.business == business && slices.Equal(update.buttons, buttons) && now.Sub(update.checked) < time.Hour {
+	if !resurface && update.title == title && update.body == body && update.business == business && slices.Equal(update.buttons, buttons) && now.Sub(update.checked) < time.Hour {
 		return
 	}
 	if !update.dirty {
@@ -94,6 +105,7 @@ func (cards *Cards) request(roomID, title, body, business string, now time.Time,
 	}
 	update.title, update.body, update.last, update.checked, update.dirty = title, body, now, now, true
 	update.business = business
+	update.resurface = update.resurface || resurface
 	cards.revision++
 	update.revision = cards.revision
 	update.buttons = slices.Clone(buttons)
@@ -163,10 +175,10 @@ func (cards *Cards) Run(ctx context.Context) {
 			}
 			var err error
 			if update.business != "" {
-				err = cards.updateCard(ctx, id, update.business, time.Now(), false)
+				err = cards.updateCard(ctx, id, update.business, time.Now(), false, update.resurface)
 			} else {
 				data, _ := json.Marshal(Card(update.title, update.body, "blue", update.buttons...))
-				err = cards.updateCard(ctx, id, string(data), time.Now(), false)
+				err = cards.updateCard(ctx, id, string(data), time.Now(), false, update.resurface)
 			}
 			cards.mu.Lock()
 			current = cards.pending[id]
@@ -175,7 +187,7 @@ func (cards *Cards) Run(ctx context.Context) {
 				current.retry = time.Now().Add(RetryDelay(err, current.attempts))
 				slog.Warn("Pinned card update failed", "room", id, "error", err)
 			} else if current.revision == update.revision {
-				current.dirty, current.attempts, current.retry = false, 0, time.Time{}
+				current.dirty, current.resurface, current.attempts, current.retry = false, false, 0, time.Time{}
 			}
 			cards.pending[id] = current
 			cards.mu.Unlock()
@@ -216,7 +228,22 @@ func (cards *Cards) UpdateCard(ctx context.Context, roomID string, card map[stri
 		return err
 	}
 	defer cards.unlockWrite()
-	return cards.updateCard(ctx, roomID, string(data), now, false)
+	return cards.updateCard(ctx, roomID, string(data), now, false, false)
+}
+
+func (cards *Cards) ResurfaceCard(ctx context.Context, roomID string, card map[string]any, now time.Time) error {
+	data, err := json.Marshal(card)
+	if err != nil {
+		return err
+	}
+	if err := cards.lockWrite(ctx); err != nil {
+		return err
+	}
+	defer cards.unlockWrite()
+	cards.mu.Lock()
+	delete(cards.pending, roomID)
+	cards.mu.Unlock()
+	return cards.updateCard(ctx, roomID, string(data), now, false, true)
 }
 
 func (cards *Cards) Hold(ctx context.Context, roomID string, held bool) error {
@@ -252,7 +279,7 @@ func (cards *Cards) ForceUpdateCard(ctx context.Context, roomID, messageID strin
 		return err
 	}
 	if messageID == "" || messageID == room.PinnedCardID {
-		return cards.updateCard(ctx, roomID, string(data), now, true)
+		return cards.updateCard(ctx, roomID, string(data), now, true, false)
 	}
 	stamped, err := TimestampedCard(string(data), now)
 	if err != nil {
@@ -296,7 +323,45 @@ func (cards *Cards) AcceptCallbackCard(ctx context.Context, roomID, messageID st
 	return cards.save(ctx, room, receipt)
 }
 
-func (cards *Cards) updateCard(ctx context.Context, roomID, business string, now time.Time, force bool) error {
+func archivedStubCard() map[string]any {
+	return map[string]any{
+		"schema": "2.0",
+		"body": map[string]any{
+			"elements": []any{map[string]string{
+				"tag":     "markdown",
+				"content": "<font color='grey'>↪ 控制台已移至会话底部最新消息</font>",
+			}},
+		},
+	}
+}
+
+func (cards *Cards) retirePrevious(ctx context.Context, messageID string) error {
+	err := cards.call(ctx, "DELETE", "/im/v1/messages/"+url.PathEscape(messageID), nil)
+	if err == nil {
+		return nil
+	}
+	var failure *APIError
+	if !errors.As(err, &failure) || failure.Status == 429 || failure.Status >= 500 {
+		return err
+	}
+	if failure.Status == 404 || failure.Code == 230011 {
+		return nil
+	}
+	slog.Warn("Old console card withdraw declined; collapsing to stub", "message_id", messageID, "error", err)
+	stub, _ := json.Marshal(archivedStubCard())
+	patchErr := cards.call(ctx, "PATCH", "/im/v1/messages/"+url.PathEscape(messageID), map[string]string{"content": string(stub)})
+	if patchErr == nil {
+		return nil
+	}
+	var patchFailure *APIError
+	if !errors.As(patchErr, &patchFailure) || patchFailure.Status == 429 || patchFailure.Status >= 500 {
+		return patchErr
+	}
+	slog.Warn("Old console card stub collapse skipped", "message_id", messageID, "error", patchErr)
+	return nil
+}
+
+func (cards *Cards) updateCard(ctx context.Context, roomID, business string, now time.Time, force, resurface bool) error {
 	var receipt cardReceipt
 	room, err := cards.Store.Room(ctx, roomID)
 	if err != nil {
@@ -318,7 +383,7 @@ func (cards *Cards) updateCard(ctx context.Context, roomID, business string, now
 		return err
 	}
 	expired := !force && now.Sub(time.Unix(room.PinnedCardCreatedAt, 0)) > 13*24*time.Hour
-	rotate := room.PinnedCardID == "" || expired || receipt.Candidate != ""
+	rotate := room.PinnedCardID == "" || expired || receipt.Candidate != "" || resurface
 	if !rotate && (force || receipt.Hash != hash) {
 		content, _ := json.Marshal(card)
 		err := cards.call(ctx, "PATCH", "/im/v1/messages/"+url.PathEscape(room.PinnedCardID), map[string]string{"content": string(content)})
@@ -374,6 +439,9 @@ func (cards *Cards) updateCard(ctx context.Context, roomID, business string, now
 				}
 			}
 			receipt.Candidate, receipt.CreatedAt, receipt.CandidateHash = messageID, original.CreatedAt, original.Hash
+			if resurface && room.PinnedCardID != "" {
+				receipt.RetirePrevious = true
+			}
 			if err := cards.save(ctx, room, receipt); err != nil {
 				return err
 			}
@@ -383,6 +451,9 @@ func (cards *Cards) updateCard(ctx context.Context, roomID, business string, now
 		}
 		receipt.Previous, room.PinnedCardID = room.PinnedCardID, receipt.Candidate
 		room.PinnedCardCreatedAt = receipt.CreatedAt
+		if resurface && receipt.Previous != "" {
+			receipt.RetirePrevious = true
+		}
 		receipt.Candidate, receipt.Hash = "", receipt.CandidateHash
 		if err := cards.save(ctx, room, receipt); err != nil {
 			return err
@@ -395,13 +466,18 @@ func (cards *Cards) updateCard(ctx context.Context, roomID, business string, now
 				return err
 			}
 		}
-		receipt.Previous = ""
+		if receipt.RetirePrevious {
+			if err := cards.retirePrevious(ctx, receipt.Previous); err != nil {
+				return err
+			}
+		}
+		receipt.Previous, receipt.RetirePrevious = "", false
 		if err := cards.save(ctx, room, receipt); err != nil {
 			return err
 		}
 	}
 	if receipt.Hash != hash {
-		return cards.updateCard(ctx, roomID, business, now, false)
+		return cards.updateCard(ctx, roomID, business, now, false, false)
 	}
 	return nil
 }

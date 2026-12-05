@@ -50,6 +50,41 @@ func (contract *refreshContract) request(state console.Snapshot, now time.Time) 
 	return changed || window
 }
 
+const (
+	conciergeResurfaceQuiet    = 5 * time.Second
+	conciergeResurfaceCooldown = 2 * time.Minute
+	conciergeResurfaceReplies  = 3
+)
+
+func conciergeCoordinatorBusy(room console.Room) bool {
+	for _, role := range room.Roles {
+		if role.ID == "coordinator" && role.Active() {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldResurfaceConcierge(room console.Room, view *consoleView, now time.Time) bool {
+	if room.Kind != "concierge" || room.Status == "closed" || view.Refreshing {
+		return false
+	}
+	if view.LastReplyAt.IsZero() || !view.LastReplyAt.After(view.LastResurfaceAt) {
+		return false
+	}
+	if conciergeCoordinatorBusy(room) {
+		return false
+	}
+	if now.Sub(view.LastReplyAt) < conciergeResurfaceQuiet {
+		return false
+	}
+	if view.LastResurfaceAt.IsZero() {
+		return true
+	}
+	return now.Sub(view.LastResurfaceAt) >= conciergeResurfaceCooldown ||
+		view.RepliesSinceResurface >= conciergeResurfaceReplies
+}
+
 func (hub *Hub) snapshots(ctx context.Context) error {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
@@ -71,7 +106,8 @@ func (hub *Hub) snapshots(ctx context.Context) error {
 		hub.cacheConsoleState(state)
 		state = *hub.consoleState
 		hub.consoleMu.Unlock()
-		requested := contract.request(state, time.Now())
+		now := time.Now()
+		requested := contract.request(state, now)
 		for _, room := range state.Rooms {
 			if room.Status == "closed" {
 				continue
@@ -82,13 +118,25 @@ func (hub *Hub) snapshots(ctx context.Context) error {
 				hub.consoleMu.Unlock()
 				continue
 			}
-			if !requested && !view.Pending {
+			resurface := shouldResurfaceConcierge(room, view, now)
+			if !requested && !view.Pending && !resurface {
 				hub.consoleMu.Unlock()
 				continue
 			}
-			err := hub.Cards.RequestCard(room.ID, console.RenderCardView(state, room.ID, hub.Config.ConsoleURL, view.Bucket, false), time.Now())
-			if err == nil {
-				view.Pending = false
+			card := console.RenderCardView(state, room.ID, hub.Config.ConsoleURL, view.Bucket, false)
+			var err error
+			if resurface {
+				err = hub.Cards.RequestResurfaceCard(room.ID, card, now)
+				if err == nil {
+					view.LastResurfaceAt = now
+					view.RepliesSinceResurface = 0
+					view.Pending = false
+				}
+			} else {
+				err = hub.Cards.RequestCard(room.ID, card, now)
+				if err == nil {
+					view.Pending = false
+				}
 			}
 			hub.consoleMu.Unlock()
 			if err != nil {

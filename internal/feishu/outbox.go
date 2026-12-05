@@ -126,6 +126,9 @@ func (adapter *Adapter) FlushMessages(ctx context.Context) error {
 		}); err != nil {
 			return err
 		}
+		if failure == nil && adapter.ReplySent != nil {
+			adapter.ReplySent(item.RoomID, time.Now())
+		}
 	}
 	return nil
 }
