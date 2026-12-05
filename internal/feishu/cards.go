@@ -21,7 +21,8 @@ import (
 )
 
 type cardUpdate struct {
-	title, body, color          string
+	roomID, slot                string
+	content                     PinnedContent
 	buttons                     []Button
 	first, last, retry, checked time.Time
 	dirty                       bool
@@ -29,6 +30,8 @@ type cardUpdate struct {
 }
 
 type Cards struct {
+	Rasterizer        func(context.Context, string) ([]byte, error)
+	imageMu           sync.Mutex
 	Store             *store.Store
 	Bot               *Bot
 	Limiter           *rate.Limiter
@@ -39,16 +42,19 @@ type Cards struct {
 }
 
 type cardReceipt struct {
-	Hash          string `json:"hash"`
-	Candidate     string `json:"candidate"`
-	CandidateHash string `json:"candidate_hash"`
-	Previous      string `json:"previous"`
-	CreatedAt     int64  `json:"created_at"`
+	PinnedCardID        string `json:"pinned_card_id,omitempty"`
+	PinnedCardCreatedAt int64  `json:"pinned_card_created_at,omitempty"`
+	Hash                string `json:"hash"`
+	Candidate           string `json:"candidate"`
+	CandidateHash       string `json:"candidate_hash"`
+	Previous            string `json:"previous"`
+	CreatedAt           int64  `json:"created_at"`
 }
 
 func NewCards(database *store.Store, bot *Bot) *Cards {
 	return &Cards{Store: database, Bot: bot, Limiter: rate.NewLimiter(2, 1),
-		Debounce: 3 * time.Second, MaxWait: 10 * time.Second, pending: make(map[string]cardUpdate), wake: make(chan struct{}, 1)}
+		Rasterizer: RasterizeSVG,
+		Debounce:   3 * time.Second, MaxWait: 10 * time.Second, pending: make(map[string]cardUpdate), wake: make(chan struct{}, 1)}
 }
 
 func (cards *Cards) Request(roomID, title, body string, now time.Time, buttons ...Button) {
@@ -56,19 +62,34 @@ func (cards *Cards) Request(roomID, title, body string, now time.Time, buttons .
 }
 
 func (cards *Cards) RequestWithColor(roomID, title, body, color string, now time.Time, buttons ...Button) {
+	cards.RequestSlot(roomID, "", PinnedContent{Title: title, Text: body, Color: color}, now, buttons...)
+}
+
+type PinnedContent struct {
+	Title, Text, Color string
+	ImageSVG           string
+	Fallback           string
+	ImageAfterText     bool
+}
+
+func (cards *Cards) RequestSlot(roomID, slot string, content PinnedContent, now time.Time, buttons ...Button) {
+	key := roomID
+	if slot != "" {
+		key += "\x00" + slot
+	}
 	cards.mu.Lock()
 	defer cards.mu.Unlock()
-	update := cards.pending[roomID]
-	if update.title == title && update.body == body && update.color == color && slices.Equal(update.buttons, buttons) && now.Sub(update.checked) < time.Hour {
+	update := cards.pending[key]
+	if update.content == content && slices.Equal(update.buttons, buttons) && now.Sub(update.checked) < time.Hour {
 		return
 	}
 	if !update.dirty {
 		update.first = now
 	}
-	update.title, update.body, update.last, update.checked, update.dirty = title, body, now, now, true
-	update.color = color
+	update.roomID, update.slot, update.content = roomID, slot, content
+	update.last, update.checked, update.dirty = now, now, true
 	update.buttons = slices.Clone(buttons)
-	cards.pending[roomID] = update
+	cards.pending[key] = update
 	select {
 	case cards.wake <- struct{}{}:
 	default:
@@ -106,14 +127,14 @@ func (cards *Cards) Run(ctx context.Context) {
 		}
 		cards.mu.Unlock()
 		for id, update := range batch {
-			err := cards.UpdateWithColor(ctx, id, update.title, update.body, update.color, time.Now(), update.buttons...)
+			err := cards.UpdateSlot(ctx, update.roomID, update.slot, update.content, time.Now(), update.buttons...)
 			cards.mu.Lock()
 			current := cards.pending[id]
 			if err != nil {
 				current.attempts++
 				current.retry = time.Now().Add(RetryDelay(err, current.attempts))
 				slog.Warn("Pinned card update failed", "room", id, "error", err)
-			} else if current.body == update.body && current.title == update.title && current.color == update.color && slices.Equal(current.buttons, update.buttons) {
+			} else if current.content == update.content && slices.Equal(current.buttons, update.buttons) {
 				current.dirty, current.attempts, current.retry = false, 0, time.Time{}
 			}
 			cards.pending[id] = current
@@ -122,8 +143,13 @@ func (cards *Cards) Run(ctx context.Context) {
 	}
 }
 
-func (cards *Cards) save(ctx context.Context, room model.Room, receipt cardReceipt) error {
+func (cards *Cards) save(ctx context.Context, room model.Room, slot string, receipt cardReceipt) error {
 	return cards.Store.Write(ctx, func(transaction *store.Tx) error {
+		if slot != "" {
+			receipt.PinnedCardID, receipt.PinnedCardCreatedAt = room.PinnedCardID, room.PinnedCardCreatedAt
+			data, _ := json.Marshal(receipt)
+			return transaction.SetMeta(cardMetaKey(room.RoomID, slot), string(data))
+		}
 		if _, err := transaction.Exec("UPDATE rooms SET pinned_card_id=?,pinned_card_created_at=? WHERE room_id=?",
 			room.PinnedCardID, room.PinnedCardCreatedAt, room.RoomID); err != nil {
 			return err
@@ -146,12 +172,26 @@ func (cards *Cards) Update(ctx context.Context, roomID, title, body string, now 
 }
 
 func (cards *Cards) UpdateWithColor(ctx context.Context, roomID, title, body, color string, now time.Time, buttons ...Button) error {
+	return cards.UpdateSlot(ctx, roomID, "", PinnedContent{Title: title, Text: body, Color: color}, now, buttons...)
+}
+
+func cardMetaKey(roomID, slot string) string {
+	if slot == "" {
+		return "card:" + roomID
+	}
+	return "card_slot:" + roomID + ":" + slot
+}
+
+func (cards *Cards) UpdateSlot(ctx context.Context, roomID, slot string, content PinnedContent, now time.Time, buttons ...Button) error {
+	if slot != "" && slot != "brief" {
+		return errors.New("unknown pinned card slot")
+	}
 	var receipt cardReceipt
 	room, err := cards.Store.Room(ctx, roomID)
 	if err != nil {
 		return err
 	}
-	saved, err := cards.Store.Meta(ctx, "card:"+roomID)
+	saved, err := cards.Store.Meta(ctx, cardMetaKey(roomID, slot))
 	if err != nil {
 		return err
 	}
@@ -160,10 +200,39 @@ func (cards *Cards) UpdateWithColor(ctx context.Context, roomID, title, body, co
 			return err
 		}
 	}
-	fingerprint, _ := json.Marshal(pinnedCard(title, body, color, buttons...))
+	if slot != "" {
+		room.PinnedCardID, room.PinnedCardCreatedAt = receipt.PinnedCardID, receipt.PinnedCardCreatedAt
+	}
+	title, body, color := content.Title, content.Text, content.Color
+	imgKey := cards.imageKey(ctx, content.ImageSVG)
+	if imgKey == "" && content.Fallback != "" {
+		body = content.Fallback
+	}
+	render := func(text string) map[string]any {
+		card := pinnedCard(title, text, color, buttons...)
+		if imgKey != "" {
+			elements := card["body"].(map[string]any)["elements"].([]any)
+			image := map[string]any{"tag": "img", "img_key": imgKey, "mode": "fit_horizontal", "preview": true}
+			if content.ImageAfterText {
+				elements = append(elements, image)
+			} else {
+				elements = append([]any{image}, elements...)
+			}
+			card["body"].(map[string]any)["elements"] = elements
+			encoded, _ := json.Marshal(card)
+			if len(encoded) > 24*1024 {
+				return pinnedCard(title, workflow.Truncate(text, 2000), color)
+			}
+		}
+		return card
+	}
+	fingerprint, _ := json.Marshal(render(body))
 	digest := sha256.Sum256(fingerprint)
 	hash := hex.EncodeToString(digest[:])
-	card := pinnedCard(title, body+"\n\n快照于 "+FormatBeijingTime(now), color, buttons...)
+	card := render(body)
+	if content.ImageSVG == "" {
+		card = render(body + "\n\n快照于 " + FormatBeijingTime(now))
+	}
 	expired := now.Sub(time.Unix(room.PinnedCardCreatedAt, 0)) > 13*24*time.Hour
 	rotate := room.PinnedCardID == "" || expired || receipt.Candidate != ""
 	if !rotate && receipt.Hash != hash {
@@ -176,14 +245,18 @@ func (cards *Cards) UpdateWithColor(ctx context.Context, roomID, title, body, co
 			return err
 		} else {
 			receipt.Hash = hash
-			if err := cards.save(ctx, room, receipt); err != nil {
+			if err := cards.save(ctx, room, slot, receipt); err != nil {
 				return err
 			}
 		}
 	}
 	if rotate {
 		if receipt.Candidate == "" {
-			dedup := uuid.NewSHA1(uuid.NameSpaceOID, []byte("pin:"+roomID+":"+room.PinnedCardID)).String()
+			identity := roomID
+			if slot != "" {
+				identity += ":" + slot
+			}
+			dedup := uuid.NewSHA1(uuid.NameSpaceOID, []byte("pin:"+identity+":"+room.PinnedCardID)).String()
 			payload, _ := json.Marshal(map[string]any{"pinned": true, "card": card, "hash": hash, "created_at": now.Unix()})
 			var messageID string
 			var stored string
@@ -221,7 +294,7 @@ func (cards *Cards) UpdateWithColor(ctx context.Context, roomID, title, body, co
 				}
 			}
 			receipt.Candidate, receipt.CreatedAt, receipt.CandidateHash = messageID, original.CreatedAt, original.Hash
-			if err := cards.save(ctx, room, receipt); err != nil {
+			if err := cards.save(ctx, room, slot, receipt); err != nil {
 				return err
 			}
 		}
@@ -231,7 +304,7 @@ func (cards *Cards) UpdateWithColor(ctx context.Context, roomID, title, body, co
 		receipt.Previous, room.PinnedCardID = room.PinnedCardID, receipt.Candidate
 		room.PinnedCardCreatedAt = receipt.CreatedAt
 		receipt.Candidate, receipt.Hash = "", receipt.CandidateHash
-		if err := cards.save(ctx, room, receipt); err != nil {
+		if err := cards.save(ctx, room, slot, receipt); err != nil {
 			return err
 		}
 	}
@@ -243,12 +316,12 @@ func (cards *Cards) UpdateWithColor(ctx context.Context, roomID, title, body, co
 			}
 		}
 		receipt.Previous = ""
-		if err := cards.save(ctx, room, receipt); err != nil {
+		if err := cards.save(ctx, room, slot, receipt); err != nil {
 			return err
 		}
 	}
 	if receipt.Hash != hash {
-		return cards.UpdateWithColor(ctx, roomID, title, body, color, now, buttons...)
+		return cards.UpdateSlot(ctx, roomID, slot, content, now, buttons...)
 	}
 	return nil
 }

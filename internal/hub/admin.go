@@ -182,7 +182,7 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 		if command.Operation != "say" {
 			text = "/" + strings.TrimPrefix(command.Operation, "room ")
 		}
-		if command.Operation == "say" && strings.HasPrefix(strings.TrimSpace(text), "/approve") {
+		if command.Operation == "say" && (strings.HasPrefix(strings.TrimSpace(text), "/approve") || strings.HasPrefix(strings.TrimSpace(text), "/solved")) {
 			if err := hub.Store.Write(ctx, func(transaction *store.Tx) error {
 				return requireHumanApprovalOrigin(transaction, command.TurnID)
 			}); err != nil {
@@ -213,7 +213,7 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 		}
 		return command.MessageID, hub.Reconciler.Ingest(ctx, model.InboxEvent{
 			MessageID: command.MessageID, RoomID: command.Room.RoomID, SenderOpenID: hub.Config.OwnerOpenID,
-			Source: "cli", TargetRole: command.Agent.RoleID, Body: text})
+			Source: "cli", TargetRole: command.Agent.RoleID, Body: text, CallerTurnID: command.TurnID})
 	case "role attach", "role detach", "role move":
 		err := hub.Store.Write(ctx, func(transaction *store.Tx) error {
 			agent := command.Agent

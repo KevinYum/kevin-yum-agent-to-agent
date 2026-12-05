@@ -157,16 +157,28 @@ func (adapter *Adapter) FlushMessages(ctx context.Context) error {
 		}
 		id, failure := adapter.Bot.send(ctx, chat, item.FeishuUUID, ReplyCardWithContext(item.Payload, item.Kind,
 			CardContext{RoomKind: roomKind, RoomSlug: slug, Owner: adapter.Owner, Meta: item.Meta, At: time.Now()}))
+		checkCompletion := false
 		if err := adapter.Store.Write(ctx, func(transaction *store.Tx) error {
 			state, retry := "sent", int64(0)
 			if failure != nil {
 				state, retry = "failed", time.Now().Add(RetryDelay(failure, item.Attempts)).UnixMilli()
 			} else if _, err := transaction.Exec("UPDATE outbox SET message_id=? WHERE outbox_id=?", id, item.OutboxID); err != nil {
 				return err
+			} else {
+				var err error
+				checkCompletion, err = transaction.BindSolveMessage(item.RoomID, item.OutboxID, id)
+				if err != nil {
+					return err
+				}
 			}
 			return transaction.OutboxAttempt(item.OutboxID, state, retry)
 		}); err != nil {
 			return err
+		}
+		if checkCompletion {
+			if err := adapter.checkCompletionReaction(ctx, item.RoomID, id); err != nil && ctx.Err() == nil {
+				slog.Warn("Completion reaction catchup failed", "room", item.RoomID, "error", err)
+			}
 		}
 	}
 	return nil
@@ -181,6 +193,9 @@ func (adapter *Adapter) SyncNames(ctx context.Context) error {
 		desired, err := adapter.Store.Meta(ctx, "room_state:"+room.RoomID)
 		if err != nil {
 			return err
+		}
+		if desired == "DONE_PAUSED" {
+			desired = "ACTIVE"
 		}
 		applied, err := adapter.Store.Meta(ctx, "room_name_state:"+room.RoomID)
 		if err != nil {
@@ -197,7 +212,7 @@ func (adapter *Adapter) SyncNames(ctx context.Context) error {
 			return err
 		}
 		name := strings.TrimPrefix(chat.Name, "[SOLVED] ")
-		if desired == "DONE_PAUSED" {
+		if desired == "SOLVED" {
 			name = "[SOLVED] " + name
 		}
 		if name != chat.Name {

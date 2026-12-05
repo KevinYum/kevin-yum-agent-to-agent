@@ -698,7 +698,8 @@ func TestSolvedOnlyForOneOffDoneAndResumeRemovesPrefix(t *testing.T) {
 	}{
 		{"NEED_INPUT", false, "Task"},
 		{"DONE_PAUSED", true, "Task"},
-		{"DONE_PAUSED", false, "[SOLVED] Task"},
+		{"DONE_PAUSED", false, "Task"},
+		{"SOLVED", false, "[SOLVED] Task"},
 		{"RESUME", false, "Task"},
 	} {
 		adapter.Store.Write(context.Background(), func(transaction *store.Tx) error {

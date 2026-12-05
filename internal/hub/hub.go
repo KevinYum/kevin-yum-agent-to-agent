@@ -22,7 +22,6 @@ import (
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/reconciler"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
-	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/workflow"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -119,6 +118,7 @@ func Open(ctx context.Context, config Config) (*Hub, error) {
 	control := reconciler.New(database, transport, config.OwnerOpenID)
 	control.AdminSocket = config.AdminSocket
 	adapter := feishu.New(database, bot, config.OwnerOpenID, control.Wake)
+	adapter.AcceptSolved = control.AcceptSolved
 	hub := &Hub{Config: config, Store: database, Broker: transport, Reconciler: control,
 		Feishu: adapter, Cards: feishu.NewCards(database, bot), Artifacts: &artifact.ArtifactPublisher{Root: config.Root},
 		Started: time.Now(), lock: lock, snapshotWake: make(chan struct{}, 1)}
@@ -365,7 +365,6 @@ FROM model_health WHERE hour>=?`, time.Now().Add(-24*time.Hour).Unix()/3600*3600
 				continue
 			}
 			title, body, color := "📋 任务看板 · "+room.Slug, room.Slug+": "+room.Status+"\n", "blue"
-			hasWorkflow := false
 			var buttons []feishu.Button
 			if room.Kind == "concierge" {
 				title, body = "🌐 A2A 全局控制台", global+health
@@ -384,15 +383,16 @@ FROM model_health WHERE hour>=?`, time.Now().Add(-24*time.Hour).Unix()/3600*3600
 					continue
 				}
 				if err == nil {
-					hasWorkflow = true
-					body = workflow.BoardSummary(wf) + "\n" + workflow.RenderBoard(room, wf, turns)
-					color = workflow.BoardColor(room, wf)
+					if err := hub.workflowCards(ctx, room, wf, turns); err != nil {
+						slog.Warn("Workflow cards failed", "error", err)
+					}
+					continue
 				} else if room.Status == "paused" {
 					color = "grey"
 				}
 			}
 			for _, turn := range turns {
-				if room.Kind == "concierge" || (!hasWorkflow && turn.RoomID == room.RoomID) {
+				if room.Kind == "concierge" || turn.RoomID == room.RoomID {
 					body += fmt.Sprintf("%s/%s: %s (%s) | %s\n", turn.RoomID, turn.RoleID, turn.Phase,
 						turn.Reason, feishu.FormatBeijingTime(time.UnixMilli(turn.CreatedAt)))
 				}

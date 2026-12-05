@@ -1,6 +1,7 @@
 package feishu
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -114,6 +115,18 @@ func (bot *Bot) send(ctx context.Context, chatID, dedup string, card any) (strin
 	return result.MessageID, err
 }
 
+func (bot *Bot) UploadImage(ctx context.Context, pngBytes []byte) (string, error) {
+	var result struct {
+		ImageKey string `json:"image_key"`
+	}
+	body := larkcore.NewFormdata().AddField("image_type", "message").AddFileWithName("image", "dag.png", bytes.NewReader(pngBytes))
+	_, err := bot.request(ctx, "POST", "/im/v1/images", nil, body, &result)
+	if err == nil && result.ImageKey == "" {
+		err = errors.New("missing image key")
+	}
+	return result.ImageKey, err
+}
+
 func (bot *Bot) identity(ctx context.Context) (string, error) {
 	bot.identityMu.Lock()
 	defer bot.identityMu.Unlock()
@@ -165,7 +178,14 @@ func FormatBeijingTime(at time.Time) string {
 }
 
 func Card(title, text, color string, buttons ...Button) map[string]any {
+	return CardWithImage(title, text, color, "", buttons...)
+}
+
+func CardWithImage(title, text, color, imgKey string, buttons ...Button) map[string]any {
 	elements := []any{map[string]string{"tag": "markdown", "content": text}}
+	if imgKey != "" {
+		elements = append([]any{map[string]any{"tag": "img", "img_key": imgKey, "mode": "fit_horizontal", "preview": true}}, elements...)
+	}
 	for _, button := range buttons {
 		elements = append(elements, map[string]any{
 			"tag": "button", "type": "primary",

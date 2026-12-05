@@ -33,6 +33,8 @@ type WorkflowNode struct {
 	Title      string       `json:"title,omitempty"`
 	Role       string       `json:"role"`
 	DependsOn  []string     `json:"depends_on,omitempty"`
+	RetryTo    []string     `json:"retry_to,omitempty"`
+	MaxBounces int          `json:"max_bounces,omitempty"`
 	MaxRetries int          `json:"max_retries"`
 	Notify     NotifyPolicy `json:"notify,omitempty"`
 	HumanGate  bool         `json:"human_gate,omitempty"`
@@ -40,12 +42,14 @@ type WorkflowNode struct {
 }
 
 type WorkflowSpec struct {
+	Title      string         `json:"title,omitempty"`
 	Template   string         `json:"template,omitempty"`
 	MaxBounces int            `json:"max_bounces,omitempty"`
 	Nodes      []WorkflowNode `json:"nodes"`
 }
 
 type WorkflowNodeState struct {
+	Bounces       int                `json:"bounces,omitempty"`
 	Status        WorkflowNodeStatus `json:"status"`
 	Attempts      int                `json:"attempts"`
 	TotalAttempts int                `json:"total_attempts"`

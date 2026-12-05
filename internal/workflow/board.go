@@ -96,7 +96,16 @@ func RenderBoard(room model.Room, wf model.Workflow, activeTurns []model.Turn) s
 			if state.Status == model.NodeRunning || state.Status == model.NodePending {
 				retries = state.Attempts
 			}
-			fmt.Fprintf(&body, " · 重试 %d/%d", retries, node.MaxRetries+state.ExtraRetries)
+			if retries > 0 {
+				fmt.Fprintf(&body, " · 重试 %d/%d", retries, node.MaxRetries+state.ExtraRetries)
+			}
+		}
+		if state.Bounces > 0 {
+			limit := node.MaxBounces
+			if limit == 0 {
+				limit = 3
+			}
+			fmt.Fprintf(&body, " · 打回 %d/%d", state.Bounces, limit)
 		}
 		if len(node.DependsOn) > 0 {
 			fmt.Fprintf(&body, " ← %s", strings.Join(node.DependsOn, ", "))
@@ -106,4 +115,45 @@ func RenderBoard(room model.Room, wf model.Workflow, activeTurns []model.Turn) s
 		}
 	}
 	return body.String()
+}
+
+const BoardCommands = "/approve · /retry <step> · /skip <step> · /cancel <role> · /solved"
+
+func LiveSummary(room model.Room, wf model.Workflow, turns []model.Turn) string {
+	done, total := Progress(wf)
+	running := 0
+	for _, turn := range turns {
+		if turn.RoomID == room.RoomID && turn.WorkflowNodeID != "" && turn.Phase == model.Running {
+			running++
+		}
+	}
+	text := fmt.Sprintf("进度 %d/%d · 运行中 %d", done, total, running)
+	if room.Status == "paused" {
+		text += " · ⏸️ 已手动暂停"
+	}
+	var gates, failed, waiting []string
+	for _, node := range wf.Spec.Nodes {
+		state := wf.State.Nodes[node.ID]
+		if state == nil {
+			continue
+		}
+		switch state.Status {
+		case model.NodeWaitingGate:
+			gates = append(gates, node.ID)
+		case model.NodeFailed:
+			failed = append(failed, node.ID)
+		}
+		if strings.HasPrefix(state.LastError, "waiting_role:") {
+			waiting = append(waiting, node.Role)
+		}
+	}
+	for _, group := range []struct {
+		label string
+		steps []string
+	}{{"🙋 待拍板", gates}, {"❌ 失败", failed}, {"⏳ 待角色", waiting}} {
+		if len(group.steps) > 0 {
+			text += " · " + group.label + ": " + strings.Join(group.steps, ", ")
+		}
+	}
+	return text + "\n" + BoardCommands
 }

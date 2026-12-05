@@ -7,7 +7,7 @@
 - **灵活拓扑（`1 Coordinator + 0–N Worker + 0–1 Auditor`）**：支持纯 Coordinator 常驻群（如 `A2A 总控台`，`patrol=0m`，可直接查代码/答问题/改简单文件），也支持随时用 `attach-role` 热挂载/卸载多个并行 Worker（`worker` / `worker-1` / `worker-fe`）与 Auditor。
 - **原生飞书群语音输入（方案 3 · 飞书 `speech_to_text`）**：在群里直接按住发语音条，自动经 `lark-cli` 下载 → `uv` 缓存的 `imageio-ffmpeg` 解码 16kHz PCM → 飞书开放平台 ASR（>55s 自动按 50s 分片）→ 蓝卡顶部回显转写原文并缓存归档。
 - **即时表情确认 + 人类对话零 debounce 抢占**：收到消息 `<300ms` 自动贴 `OnIt` 表情确认、回复完成后自动撤销；连发消息直接 `SIGINT` 打断 Coordinator 的人类对话轮次，基于 `agy` `stream-json` 的 `user_input DONE` 精确 ACK 合并 Confirm 回显。巡检/Worker 交棒轮次不被普通消息误杀，排队后立即处理；`/new /pause /stop /close` 仍立即抢占。
-- **置顶实时状态与收口提醒**：每群一张原位刷新的状态活卡，列清启用角色、模型@主机、运行态与 `始于 HH:MM`；仅状态变更和 `/status` 刷新，无定时推送。底部直接聚合 `model-health.jsonl` 的错误率、fair-share/排队/重连与慢步峰值。`NEED_INPUT` / `DONE_PAUSED` 自动 `@owner`；一次性群全部交付与合入完成才标 `[SOLVED]`，待拍板合入/推送时用 `NEED_INPUT`，恢复时移除前缀。
+- **置顶实时状态与收口提醒**：Go 工作流任务双置顶「任务档案 + 实时进度」，静态结构/动态状态 DAG 分离，图片不可用时自动回退文字；总控仍单卡。`NEED_INPUT` / `DONE_PAUSED` 自动 `@owner`，完成只发待验收绿卡；群主点完成卡 👍/OK/DONE、发 `/solved` 或批准最终门后才标 `[SOLVED]`，新工作自动移除。详见 [工作流指南](docs/workflow-v2.md)。
 - **双模式通信 + 统一运行目录**：支持 `feishu`（默认）与 `local`（零飞书文件总线）双模式；所有任务与常驻群运行态统一存放在本仓被 `.gitignore` 忽略的 `tasks/` 目录下。
 
 ---

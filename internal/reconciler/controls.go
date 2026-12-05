@@ -11,7 +11,7 @@ import (
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/workflow"
 )
 
-const Help = "/help /status /workflow /approve [step] /retry <step> [reason] /skip <step> /cancel <role> [reason] /new /pause /resume /stop /close /worker <message> /worker-<name> <message>"
+const Help = "/help /status /workflow /approve [step] /solved /retry <step> [reason] /skip <step> /cancel <role> [reason] /new /pause /resume /stop /close /worker <message> /worker-<name> <message>"
 
 func (reconciler *Reconciler) controls(transaction *store.Tx, jobs *[]job) error {
 	inputs, err := transaction.PendingInbox()
@@ -24,6 +24,20 @@ func (reconciler *Reconciler) controls(transaction *store.Tx, jobs *[]job) error
 		}
 		body := strings.TrimSpace(event.Body)
 		fields := strings.Fields(body)
+		if body == "/solved" {
+			if err := acceptSolved(transaction, event.RoomID, "", "chat"); err != nil {
+				if !errors.Is(err, errNoCompletion) {
+					return err
+				}
+				if err := notice(transaction, event.RoomID, event.MessageID, "status_card", "solved", err.Error()); err != nil {
+					return err
+				}
+			}
+			if err := transaction.InputState([]string{event.MessageID}, "committed", ""); err != nil {
+				return err
+			}
+			continue
+		}
 		if len(fields) > 0 && fields[0] == "/cancel" {
 			target := model.Turn{RoomID: event.RoomID}
 			if len(fields) > 1 {

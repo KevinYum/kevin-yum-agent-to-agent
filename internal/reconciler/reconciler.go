@@ -252,8 +252,14 @@ func addEvent(transaction *store.Tx, roomID, turnID, kind string, payload any) e
 
 func notice(transaction *store.Tx, roomID, turnID, kind, key string, payload any) error {
 	data, _ := json.Marshal(payload)
+	var meta json.RawMessage
+	if text, ok := payload.(string); ok && kind == "reply" {
+		if parsed, _ := ParseReplyMeta(text); parsed.State == "DONE_PAUSED" {
+			meta = json.RawMessage(`{"card_kind":"done","solve_on_ack":true}`)
+		}
+	}
 	return transaction.PutOutbox(model.OutboxItem{OutboxID: uuid.NewString(), RoomID: roomID, TurnID: turnID,
-		Kind: kind, FeishuUUID: uuid.NewSHA1(uuid.NameSpaceOID, []byte(turnID+":"+key)).String(), Payload: data, State: "pending"})
+		Kind: kind, FeishuUUID: uuid.NewSHA1(uuid.NameSpaceOID, []byte(turnID+":"+key)).String(), Payload: data, Meta: meta, State: "pending"})
 }
 
 func (reconciler *Reconciler) apply(transaction *store.Tx, input request, jobs *[]job) error {
@@ -870,7 +876,7 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 
 const coordinatorGuide = `你是唯一向用户发声的角色；收到指令先简短、及时回复用户。
 回复可用独立行 CARD_TITLE: <24字内标题>、TASK_STATE: NEED_INPUT|DONE_PAUSED|ACTIVE。
-工作流由 DAG 自动调度；用 a2a ctl workflow show|set|retry|skip 管理，activate/approve 仅可转达人类确认，工作流轮次禁止自批。
+工作流由 DAG 自动调度；用 a2a ctl workflow show|set|retry|skip 管理，activate/approve、/solved 仅可转达人类确认，禁止自批；完成只发待验收绿卡。
 [WORKFLOW_NODE] 验收需打回时用 NODE_RETRY: <上游step> <原因>；工作流轮次不要使用 NEXT_TARGET 或自行派单。
 fork worker 用 a2a ctl role attach --role worker-<name> --workdir <dir>；异步派单用 a2a ctl dispatch --role worker-<name> --text "..."，或回复末尾独立行 NEXT_TARGET: @worker-<name>。
 独立子任务群用 a2a ctl room create --room-id t_<id> --slug "<name>" --workdir <dir>。

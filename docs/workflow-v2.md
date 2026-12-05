@@ -22,7 +22,7 @@ a2a ctl workflow retry --room demo --step implement --text "补充边界测试"
 a2a ctl workflow skip --room demo --step implement
 ```
 
-`workflow set` 仅草稿可用，支持互斥的 `--template`、`--file`、`--spec`。自定义 JSON 用 `nodes` 数组，节点字段为 `id`、`title`、`role`、`depends_on`、`max_retries`、`notify`（`silent|milestone`）、`human_gate`、`prompt`；总节点数 1–32，必须无环。`max_bounces` 默认 3。
+`workflow set` 仅草稿可用，支持互斥的 `--template`、`--file`、`--spec`。自定义 JSON 可带工作流 `title`；`nodes` 支持 `id`、`title`、`role`、`depends_on`、`max_retries`、`max_bounces`（每节点默认 3）、`retry_to`、`notify`（`silent|milestone`）、`human_gate`、`prompt`；总节点数 1–32，必须无环。`retry_to` 只能引用严格上游，用于图中打回虚线，不限制运行时合法的上游打回。旧工作流级 bounce 字段保留兼容，但不再决定审阅节点额度。
 
 群内 `/workflow` 查看，`/approve [step]` 激活草稿或批准等待节点，`/retry <step> [原因]` 重跑节点及非跳过的下游，`/skip <step>` 跳过。多门等待时必须指定 step。`activate --approve design` 可在同一事务内确认 DAG 并批准初始根门。门只修改节点状态，不暂停房间，其他就绪分支继续执行。`/pause` 是手动暂停，`/resume` 恢复；关闭房间与总控房间拒绝工作流命令。
 
@@ -32,7 +32,7 @@ a2a ctl workflow skip --room demo --step implement
 
 - 派发不消耗尝试次数；仅成功/失败终态增加 `attempts` 和 `total_attempts`。普通 CLI 失败可自动重试，即使 Codex/Claude 的 `InputEvidence=Unknown`；明确 `claude_safeguard_refusal` 不自动重试。
 - `Interrupted/Unknown` 失败且阻塞当前角色 epoch，先 `/new` 再 `/retry`。已知取消、暂停、换会话及本地 superseded 不扣尝试次数。
-- Coordinator 工作流回复可写 `NODE_RETRY: <严格上游节点> [原因]`。成功打回清零当前尝试次数、保留累计次数与跳过的下游。非法目标或繁忙子树将当前节点停在待确认；可等分支结束后 `/retry`，或 `/approve` 放弃打回。超过 `max_bounces` 标记目标失败并发红卡。
+- 任意当前工作流节点（含 worker-reviewer）可写 `NODE_RETRY: <严格上游节点> [原因]`。成功打回清零当前尝试次数，保留累计次数、跳过的下游和发起节点的 `bounces`。每个审阅节点独立计数，与 CLI `max_retries` 无关。默认前三次自动打回，第四次停在待确认并发紫色 @owner 卡，不把祖先标为失败；可 `/retry <target>` 人工重跑，或 `/approve <review>` 放行。非法目标或繁忙子树同样停在待确认，不消耗 bounce 额度。
 - 自动派发最多 1000 轮，同一 CauseID 达限明确失败并红卡告警。缺角色不失败，显示 `waiting_role`，挂载后继续。
 - 工作流轮次不走 `NEXT_TARGET` 或旧 `[WORKER_RESULT]` 回调；自由聊天与 DAG 队列隔离，不因 `TASK_STATE` 暂停工作流房间。临时人类 Coordinator 轮次附 `[WORKFLOW_STATE]`。
 
@@ -51,9 +51,30 @@ a2a ctl turn cancel --room demo --role worker-coder
 
 ## 看板与卡片
 
-任务置顶 `📋 任务看板 · <slug>` 实时显示 DAG、排队/运行、重试次数、依赖与手动暂停；超过 10 个节点折叠已完成项，序列化超过 24 KB 自动转紧凑看板。总控保留 `🌐 A2A 全局控制台` 与实时控制台按钮。Web Console、Runner 与总控置顶展示由并行分支维护，本分支不修改其基线。
+有工作流的任务固定两张置顶卡：`📌 任务档案 · <slug>`（brief）仅两行模板/并发/启用角色及按角色着色的结构图；`📋 实时进度 · <slug>`（原 live 槽）显示同布局状态图，图下只有进度/阻塞摘要和命令行，不重复列节点。brief 不随执行状态变化；live 的运行分钟数随快照刷新。零次重试不显示。PNG 渲染或上传不可用时，live 回退文字 DAG，超过 10 节点折叠完成项；卡片序列化上限 24 KB。
+
+Go 纯函数生成 SVG；可选 rasterizer 通过 `uv run --no-project --index-url https://bytedpypi.byted.org/simple --with resvg-py` 使用系统 Noto Sans CJK 字体，限时 5 秒，失败不阻断卡片。图片按 SVG SHA-256 缓存在 `img_cache:*`；brief 的置顶 ID/轮换状态放 `card_slot:<room>:brief`，不改 rooms 表。总控仍只有原 `🌐 A2A 全局控制台` 与控制台按钮；Console、Runner、总控展示保持基线。
 
 回复指令行 `CARD_TITLE:`（最多 24 字）、`TASK_STATE:`、`NODE_RETRY:`、`NEXT_TARGET:` 不出现在正文。异常红、系统回执灰、待拍板紫、完成待验收绿、进展青、总控/Coordinator 默认蓝；Worker 默认静默，仅更新置顶卡。所有卡片带去 Markdown/@ 的 60 字内会话摘要，完成终门只发一次绿卡，批准时只发灰色回执。
+
+### 人工验收与群名
+
+`DONE_PAUSED`、`WorkflowDone` 和终门完成只发绿卡 @owner，不自动标 `[SOLVED]`。完成回执带 `solve_on_ack=true`，事务内保存 `solve_state:<room>`；发送成功仅给仍匹配该 outbox ID 的回执绑定 message ID。群主对该卡点 👍（`THUMBSUP`）、`OK` 或 `DONE`，发 `/solved`，或批准使 DAG 完成的最终门，才幂等设置 `room_state=SOLVED` 并发灰色验收回执。Agent 不能通过 `say "/solved"` 自验收。
+
+既有 WS 订阅 reaction-created 事件；发送完成卡后及 WS 重连补偿时各检查一次未验收卡的 reaction，无逐群轮询。比 `done_at` 更新的人类工作消息自动移除 `[SOLVED]`、作废旧回执；`/solved`、`/approve`、`/status`、`/workflow`、`/help` 不作废。旧卡的延迟发送或 reaction 不能恢复失效的验收状态。
+
+### JSON 冷启动与本地图
+
+领域编排在外部 JSON，不内置 Go 模板。三路采购出题示例含 S2R/S3R/S5R 审阅及打回边；按实际任务补充 prompt、挂载启用角色并配置各自工作目录后由人类激活。
+
+```bash
+a2a ctl room create --room cases --slug cases --template none --workdir /work
+a2a ctl workflow set --room cases --file skills/agent-to-agent/skill-playbooks/rl-case-creator.workflow.json
+python3 scripts/render_workflow_dag.py --spec skills/agent-to-agent/skill-playbooks/rl-case-creator.workflow.json --out /tmp/cases.png
+a2a ctl workflow activate --room cases
+```
+
+独立脚本接受 WorkflowSpec 或 `workflow show` 导出的完整 JSON，输出同名 SVG 与 PNG；依赖可选的 uv/resvg-py，不增加 Go 依赖。
 
 ## 存储与验收
 

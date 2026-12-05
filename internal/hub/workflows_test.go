@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -65,6 +66,9 @@ func TestWorkflowAdminDefaultsDraftEditingAndApprovalOrigins(t *testing.T) {
 		}
 	}
 	for _, origin := range []string{"workflow", "callback", "timer", "dispatch", "human-workflow", "missing"} {
+		if _, err := control.Execute(ctx, Command{Operation: "say", Room: model.Room{RoomID: "task"}, TurnID: origin, Text: "  /solved"}); err == nil || !strings.Contains(err.Error(), "human turn") {
+			t.Fatalf("self-solved accepted from %s: %v", origin, err)
+		}
 		for _, action := range []string{"workflow activate", "workflow approve", "say"} {
 			_, err := control.Execute(ctx, Command{Operation: action, Room: model.Room{RoomID: "task"}, TurnID: origin, Text: "  /approve root"})
 			if err == nil || !strings.Contains(err.Error(), "human turn") {
@@ -140,6 +144,7 @@ func TestPinnedWorkflowSnapshotsRenderedThroughFakeFeishu(t *testing.T) {
 		t.Fatal(err)
 	}
 	cards := make(chan string, 20)
+	var briefUpdates atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
 		if strings.Contains(request.URL.Path, "tenant_access_token") {
@@ -154,6 +159,9 @@ func TestPinnedWorkflowSnapshotsRenderedThroughFakeFeishu(t *testing.T) {
 				t.Error(err)
 			}
 			cards <- payload.Content
+			if strings.Contains(payload.Content, "📌 任务档案") {
+				briefUpdates.Add(1)
+			}
 		}
 		fmt.Fprint(writer, `{"code":0,"data":{"message_id":"pinned"}}`)
 	}))
@@ -163,6 +171,7 @@ func TestPinnedWorkflowSnapshotsRenderedThroughFakeFeishu(t *testing.T) {
 		t.Fatal(err)
 	}
 	control.Cards.Bot = bot
+	control.Cards.Rasterizer = nil
 	control.Cards.Limiter = rate.NewLimiter(rate.Inf, 1)
 	control.Cards.Debounce, control.Cards.MaxWait = 0, 0
 	ctx, cancel := context.WithCancel(context.Background())
@@ -173,40 +182,56 @@ func TestPinnedWorkflowSnapshotsRenderedThroughFakeFeishu(t *testing.T) {
 	defer func() { cancel(); workers.Wait() }()
 	read := func(color string, texts ...string) {
 		t.Helper()
-		select {
-		case raw := <-cards:
-			var card struct {
-				Header struct {
-					Template string `json:"template"`
-				} `json:"header"`
-				Config struct {
-					Multi   bool `json:"update_multi"`
-					Summary struct {
-						Content string `json:"content"`
-					} `json:"summary"`
-				} `json:"config"`
-			}
-			if err := json.Unmarshal([]byte(raw), &card); err != nil {
-				t.Fatal(err)
-			}
-			if card.Header.Template != color || !card.Config.Multi || !strings.HasPrefix(card.Config.Summary.Content, "任务看板 ·") {
-				t.Fatal(raw)
-			}
-			for _, text := range texts {
-				if !strings.Contains(raw, text) {
-					t.Fatal("missing", text, raw)
+		for {
+			select {
+			case raw := <-cards:
+				if strings.Contains(raw, "📌 任务档案") {
+					continue
 				}
+				var card struct {
+					Header struct {
+						Template string `json:"template"`
+					} `json:"header"`
+					Config struct {
+						Multi   bool `json:"update_multi"`
+						Summary struct {
+							Content string `json:"content"`
+						} `json:"summary"`
+					} `json:"config"`
+				}
+				if err := json.Unmarshal([]byte(raw), &card); err != nil {
+					t.Fatal(err)
+				}
+				if card.Header.Template != color || !card.Config.Multi || !strings.Contains(card.Config.Summary.Content, "实时进度") {
+					t.Fatal(raw)
+				}
+				for _, text := range texts {
+					if !strings.Contains(raw, text) {
+						t.Fatal("missing", text, raw)
+					}
+				}
+				return
+			case <-time.After(5 * time.Second):
+				t.Fatal("missing pinned card")
 			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("missing pinned card")
 		}
 	}
-	read("purple", "📋 任务看板 · demo", "design", "implement", "verify", "draft")
+	read("purple", "📋 实时进度 · demo", "design", "implement", "verify", "draft")
+	await(t, func() bool { return briefUpdates.Load() == 1 })
 	if _, err := control.Store.WriteDB.Exec("UPDATE rooms SET status='paused'"); err != nil {
 		t.Fatal(err)
 	}
 	control.wakeSnapshots()
 	read("grey", "手动暂停")
+	if briefUpdates.Load() != 1 {
+		t.Fatal("brief changed with execution state")
+	}
+	if err := control.Store.Write(context.Background(), func(transaction *store.Tx) error {
+		return transaction.PutAgent(model.Agent{RoomID: "room", RoleID: "worker-new", RoleType: "worker", Node: "mac", Runner: "codex", Provider: "ferry", Enabled: true})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	await(t, func() bool { return briefUpdates.Load() == 2 })
 }
 
 func TestWorkflowHubCancellationDuringReconcile(t *testing.T) {

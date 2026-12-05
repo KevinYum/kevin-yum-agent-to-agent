@@ -209,6 +209,9 @@ ON CONFLICT(message_id) DO NOTHING`, event.MessageID, event.RoomID, event.Sender
 	count, err := result.RowsAffected()
 	if err == nil && count != 0 {
 		_, err = transaction.Exec("UPDATE rooms SET last_seen_create_time=MAX(last_seen_create_time,?) WHERE room_id=?", event.CreatedAt, event.RoomID)
+		if err == nil {
+			err = transaction.newHumanWork(event)
+		}
 	}
 	return count != 0, err
 }
@@ -343,9 +346,16 @@ AND json_extract(request_json,'$.agent.workdir')=? AND json_extract(request_json
 }
 
 func (transaction *Tx) PutOutbox(item model.OutboxItem) error {
-	_, err := transaction.Exec(`INSERT INTO outbox(outbox_id,room_id,turn_id,kind,feishu_uuid,payload_json,state,attempts,next_retry_at,meta_json) VALUES(?,?,?,?,?,?,?,?,?,?)
+	result, err := transaction.Exec(`INSERT INTO outbox(outbox_id,room_id,turn_id,kind,feishu_uuid,payload_json,state,attempts,next_retry_at,meta_json) VALUES(?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(feishu_uuid) DO NOTHING`, item.OutboxID, item.RoomID, item.TurnID, item.Kind,
 		item.FeishuUUID, string(item.Payload), item.State, item.Attempts, item.NextRetryAt, string(item.Meta))
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count > 0 {
+		err = transaction.completionEnqueued(item)
+	}
 	return err
 }
 

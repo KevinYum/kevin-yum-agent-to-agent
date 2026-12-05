@@ -106,7 +106,7 @@ func TestWorkflowOutboxAndPinnedColorSizeThroughTransport(t *testing.T) {
 	cards.pending["room"] = update
 	cards.mu.Unlock()
 	cards.RequestWithColor("room", "title", "body", "red", now.Add(time.Second))
-	if !cards.pending["room"].dirty || cards.pending["room"].color != "red" {
+	if !cards.pending["room"].dirty || cards.pending["room"].content.Color != "red" {
 		t.Fatal("color equality ignored")
 	}
 	large := "任务看板 · active (1/32)\n**状态**：active\n✅ 1 已完成\n🔄 build\n🙋 review\n❌ failed\n" + strings.Repeat("<&字", 20000)

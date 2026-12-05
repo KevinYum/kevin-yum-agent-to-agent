@@ -188,7 +188,7 @@ func TestWorkflowDevShipGatesSilentHandoffAndRetries(t *testing.T) {
 		var jobs []job
 		return harness.control.control(transaction, model.InboxEvent{MessageID: "resume-done", RoomID: "room", Body: "/resume"}, &jobs)
 	})
-	if state, err := harness.database.Meta(context.Background(), "room_state:room"); err != nil || state != "DONE_PAUSED" {
+	if state, err := harness.database.Meta(context.Background(), "room_state:room"); err != nil || state != "SOLVED" {
 		t.Fatal("manual resume overrode derived workflow completion", state, err)
 	}
 }
@@ -296,7 +296,7 @@ func TestWorkflowBounceInvalidBusyExhaustedAndSkipped(t *testing.T) {
 					}
 					wf.State.Nodes["branch"].Status = model.NodeSkipped
 					if scenario == "exhausted" {
-						wf.State.Bounces = wf.Spec.MaxBounces
+						wf.State.Nodes["verify"].Bounces = 3
 					}
 					return transaction.PutWorkflow(wf)
 				})
@@ -310,7 +310,7 @@ func TestWorkflowBounceInvalidBusyExhaustedAndSkipped(t *testing.T) {
 			wf := harness.workflow()
 			if scenario == "valid" {
 				if wf.State.Nodes["implement"].Status != model.NodePending || wf.State.Nodes["verify"].Status != model.NodePending ||
-					wf.State.Nodes["branch"].Status != model.NodeSkipped || wf.State.Bounces != 1 ||
+					wf.State.Nodes["branch"].Status != model.NodeSkipped || wf.State.Nodes["verify"].Bounces != 1 ||
 					wf.State.Nodes["implement"].RetryFeedback != "fix tests" || wf.State.Nodes["implement"].Attempts != 0 ||
 					wf.State.Nodes["implement"].TotalAttempts != 1 {
 					t.Fatal(wf)
@@ -324,7 +324,7 @@ func TestWorkflowBounceInvalidBusyExhaustedAndSkipped(t *testing.T) {
 					t.Fatal("settlement stranded node running", wf)
 				}
 				if scenario == "exhausted" {
-					if wf.State.Nodes["implement"].Status != model.NodeFailed || len(harness.outbox("alert")) != 1 {
+					if wf.State.Nodes["implement"].Status != model.NodeDone || len(harness.outbox("alert")) != 0 || len(harness.outbox("reply")) != 1 {
 						t.Fatal(wf)
 					}
 				} else {

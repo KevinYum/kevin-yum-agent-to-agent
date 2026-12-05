@@ -22,7 +22,7 @@ func ValidateSpec(spec *model.WorkflowSpec) error {
 	}
 	for _, node := range spec.Nodes {
 		if !nodeID.MatchString(node.ID) || utf8.RuneCountInString(node.Title) > 40 ||
-			!roleID.MatchString(node.Role) || node.MaxRetries < 0 || node.MaxRetries > 10 ||
+			!roleID.MatchString(node.Role) || node.MaxRetries < 0 || node.MaxRetries > 10 || node.MaxBounces < 0 ||
 			(node.Notify != "" && node.Notify != model.NotifySilent && node.Notify != model.NotifyMilestone) {
 			return fmt.Errorf("invalid workflow node %q", node.ID)
 		}
@@ -38,6 +38,17 @@ func ValidateSpec(spec *model.WorkflowSpec) error {
 	}
 	for index := range spec.Nodes {
 		node := &spec.Nodes[index]
+		ancestors := StrictAncestors(*spec, node.ID)
+		seen := make(map[string]bool)
+		for _, target := range node.RetryTo {
+			if !ancestors[target] || seen[target] {
+				return fmt.Errorf("retry_to %q on %q must be a unique strict ancestor", target, node.ID)
+			}
+			seen[target] = true
+		}
+		if node.MaxBounces == 0 {
+			node.MaxBounces = 3
+		}
 		if node.Title == "" {
 			node.Title = node.ID
 		}

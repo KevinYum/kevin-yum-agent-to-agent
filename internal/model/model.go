@@ -90,6 +90,7 @@ type Turn struct {
 }
 
 type InboxEvent struct {
+	CallerTurnID      string `json:"-"`
 	MessageID         string `json:"message_id"`
 	RoomID            string `json:"room_id"`
 	SenderOpenID      string `json:"sender_open_id"`

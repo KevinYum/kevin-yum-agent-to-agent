@@ -26,11 +26,6 @@ func workflowNode(wf model.Workflow, id string) (model.WorkflowNode, error) {
 }
 
 func saveWorkflow(transaction *store.Tx, wf model.Workflow) error {
-	if workflow.DeriveStatus(wf.Spec, wf.State) == model.WorkflowDone {
-		if err := transaction.SetMeta("room_state:"+wf.RoomID, "DONE_PAUSED"); err != nil {
-			return err
-		}
-	}
 	return transaction.PutWorkflow(wf)
 }
 
@@ -79,6 +74,7 @@ func WorkflowControl(transaction *store.Tx, roomID, action, step, reason string)
 		turns, err := transaction.Turns("WHERE room_id=? AND phase IN ('Queued','Running')", roomID)
 		return workflow.RenderBoard(room, wf, turns), err
 	}
+	approvedGate := false
 	if action == "activate" || (action == "approve" && !wf.State.Activated) {
 		if wf.State.Activated {
 			return "", errors.New("workflow already activated")
@@ -119,6 +115,7 @@ func WorkflowControl(transaction *store.Tx, roomID, action, step, reason string)
 				return "", errors.New("step is not waiting for approval")
 			}
 			state.Status = model.NodeDone
+			approvedGate = true
 		case "retry", "skip":
 			affected := workflow.Descendants(wf.Spec, step)
 			affected[step] = true
@@ -128,6 +125,9 @@ func WorkflowControl(transaction *store.Tx, roomID, action, step, reason string)
 			}
 			if busy {
 				return "", errors.New("step or descendants still running; /pause first and wait for settlement")
+			}
+			if err := transaction.InvalidateSolved(roomID); err != nil {
+				return "", err
 			}
 			if action == "skip" {
 				state.Status = model.NodeSkipped
@@ -161,7 +161,15 @@ AND (reason='Unknown' OR json_extract(result_json,'$.input_evidence')='Unknown')
 		}
 		state.UpdatedAt = time.Now().UnixMilli()
 	}
-	return "Workflow " + action + " " + step, saveWorkflow(transaction, wf)
+	if err := saveWorkflow(transaction, wf); err != nil {
+		return "", err
+	}
+	if approvedGate && workflow.DeriveStatus(wf.Spec, wf.State) == model.WorkflowDone {
+		if err := acceptSolved(transaction, roomID, "", "approve"); err != nil {
+			return "", err
+		}
+	}
+	return "Workflow " + action + " " + step, nil
 }
 
 func (reconciler *Reconciler) reconcileWorkflows(transaction *store.Tx, jobs *[]job) error {
@@ -287,7 +295,7 @@ func (reconciler *Reconciler) reconcileWorkflows(transaction *store.Tx, jobs *[]
 
 func workflowCard(transaction *store.Tx, turn model.Turn, kind, title, body string) error {
 	payload, _ := json.Marshal(body)
-	meta, _ := json.Marshal(map[string]string{"card_kind": kind, "title": workflow.Truncate(title, 24)})
+	meta, _ := json.Marshal(map[string]any{"card_kind": kind, "title": workflow.Truncate(title, 24), "solve_on_ack": kind == "done"})
 	return transaction.PutOutbox(model.OutboxItem{OutboxID: uuid.NewString(), RoomID: turn.RoomID, TurnID: turn.TurnID,
 		Kind: "reply", FeishuUUID: uuid.NewSHA1(uuid.NameSpaceOID, []byte(turn.TurnID+":reply")).String(),
 		Payload: payload, Meta: meta, State: "pending"})
@@ -326,7 +334,7 @@ func (reconciler *Reconciler) settleWorkflowTurn(transaction *store.Tx, turn mod
 				return err
 			}
 		}
-		if meta.RetryNode != "" && node.Role == "coordinator" {
+		if meta.RetryNode != "" {
 			state.Status = model.NodeWaitingGate
 			target := meta.RetryNode
 			if !workflow.StrictAncestors(wf.Spec, node.ID)[target] {
@@ -347,14 +355,13 @@ func (reconciler *Reconciler) settleWorkflowTurn(transaction *store.Tx, turn mod
 					"下游分支仍在运行，暂无法打回：可等待分支完成后 /retry "+target+"，或发送 /approve 跳过打回。"); err != nil {
 					return err
 				}
-			} else if wf.State.Bounces >= wf.Spec.MaxBounces {
-				wf.State.Nodes[target].Status, wf.State.Nodes[target].LastError = model.NodeFailed, "max_bounces exceeded"
-				if err := notice(transaction, turn.RoomID, turn.TurnID, "alert", "error", map[string]string{
-					"tag": "ROLE_ERROR", "role_id": turn.RoleID, "phase": string(result.Phase), "reason": "max_bounces exceeded: " + target, "to_role": "user"}); err != nil {
+			} else if state.Bounces >= bounceLimit(node) {
+				if err := workflowCard(transaction, turn, "gate", node.Title,
+					fmt.Sprintf("已达打回上限 %d 轮，请人工拍板：`/retry %s` 继续打回 或 `/approve %s` 放行", bounceLimit(node), target, node.ID)); err != nil {
 					return err
 				}
 			} else {
-				wf.State.Bounces++
+				state.Bounces++
 				resetSubtree(&wf, target)
 				feedback := meta.RetryReason
 				if feedback == "" {
@@ -434,4 +441,11 @@ func (reconciler *Reconciler) settleWorkflowTurn(transaction *store.Tx, turn mod
 		}
 	}
 	return saveWorkflow(transaction, wf)
+}
+
+func bounceLimit(node model.WorkflowNode) int {
+	if node.MaxBounces > 0 {
+		return node.MaxBounces
+	}
+	return 3
 }
