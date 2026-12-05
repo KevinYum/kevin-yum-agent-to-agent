@@ -303,7 +303,7 @@ func TestCardRendersEveryActiveRoomBeyondDefaultQuota(t *testing.T) {
 		t.Fatal("expected flat room list + footer", len(groups))
 	}
 	body := groups[0].(map[string]any)["content"].(string)
-	for _, want := range []string{"🚨 **真实群名-00** · 1 error", "worker-error", "🙋 **真实群名-01**", "🟢 **真实群名-02** · 1 running", "worker-run"} {
+	for _, want := range []string{"🚨 **真实群名-00** · 1 error", "worker-error", "🙋 **真实群名-01**", "🟢 **真实群名-02** · 1 running", "worker-run", "🟢 **总控**"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("missing %q in flat room list:\n%s", want, body)
 		}
@@ -317,30 +317,30 @@ func TestCardRendersEveryActiveRoomBeyondDefaultQuota(t *testing.T) {
 	}
 }
 
-func TestCollapsedRoomHeaderSummarizesPriorityWithoutCountingHiddenConcierge(t *testing.T) {
+func TestCollapsedRoomHeaderSummarizesPriorityIncludingConcierge(t *testing.T) {
 	concierge := Room{ID: "concierge", Kind: "concierge", Status: "active"}
 	for _, test := range []struct {
 		name  string
 		rooms []Room
 		want  string
 	}{
-		{"empty", nil, "任务房间 · 0 活跃"},
+		{"empty", nil, "任务房间 · 🟢 1"},
 		{"inactive", []Room{
 			{ID: "paused", Status: "paused"},
 			{ID: "done", Status: "paused", RoomState: "DONE_PAUSED"},
 			{ID: "closed", Status: "closed", Roles: []Role{{Enabled: true, LastOutcome: "Failed"}}},
-		}, "任务房间 · 0 活跃"},
+		}, "任务房间 · 🟢 1"},
 		{"mixed", []Room{
 			{ID: "waiting", Kind: "task", Status: "active"},
 			{ID: "active", Kind: "task", Status: "paused", RoomState: "NEED_INPUT",
 				Roles: []Role{{Enabled: true, Turns: []Turn{{Phase: "Running"}}}}},
 			{ID: "paused", Status: "paused"},
-		}, "任务房间 · 🙋 1 · 🟢 1"},
+		}, "任务房间 · 🙋 1 · 🟢 2"},
 		{"error", []Room{
 			{ID: "error", Status: "active", Roles: []Role{{Enabled: true, LastOutcome: "Failed"}}},
 			{ID: "waiting", Status: "active", RoomState: "NEED_INPUT"},
 			{ID: "active", Status: "active", ActiveTimers: 1},
-		}, "任务房间 · 🚨 1 · 🙋 1 · 🟢 1"},
+		}, "任务房间 · 🚨 1 · 🙋 1 · 🟢 2"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			state := Snapshot{DisplayLimit: 1, Rooms: append([]Room{concierge}, test.rooms...)}

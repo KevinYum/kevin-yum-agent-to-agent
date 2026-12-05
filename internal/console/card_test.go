@@ -134,8 +134,10 @@ func TestCardGroupsRolesByRealRoomNameAndOmitsVolatileFields(t *testing.T) {
 	}
 	elements := card["body"].(map[string]any)["elements"].([]any)
 	groups := elements[1].(map[string]any)["elements"].([]any)
-	if len(groups) != 1 || groups[0].(map[string]any)["tag"] != "markdown" || !strings.Contains(groups[0].(map[string]any)["content"].(string), "worker-active") {
-		t.Fatal("expected flat uniform room list without nested box, omitting idle concierge and idle roles", groups)
+	if len(groups) != 1 || groups[0].(map[string]any)["tag"] != "markdown" ||
+		!strings.Contains(groups[0].(map[string]any)["content"].(string), "worker-active") ||
+		!strings.Contains(groups[0].(map[string]any)["content"].(string), "总控") {
+		t.Fatal("expected flat uniform room list without nested box, keeping concierge visible and omitting idle roles", groups)
 	}
 	state.At = state.At.Add(time.Hour)
 	state.Hub.Uptime += 3600

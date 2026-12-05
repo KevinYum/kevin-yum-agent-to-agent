@@ -67,8 +67,8 @@ func conciergeCoordinatorBusy(room console.Room) bool {
 	return false
 }
 
-func shouldResurfaceConcierge(room console.Room, view *consoleView, now time.Time) bool {
-	if room.Kind != "concierge" || room.Status == "closed" || view.Refreshing {
+func shouldResurfaceBottom(room console.Room, view *consoleView, now time.Time) bool {
+	if room.Status == "closed" || view.Refreshing {
 		return false
 	}
 	if view.LastReplyAt.IsZero() || !view.LastReplyAt.After(view.LastResurfaceAt) {
@@ -85,6 +85,13 @@ func shouldResurfaceConcierge(room console.Room, view *consoleView, now time.Tim
 	}
 	return now.Sub(view.LastResurfaceAt) >= conciergeResurfaceCooldown ||
 		view.RepliesSinceResurface >= conciergeResurfaceReplies
+}
+
+func shouldResurfaceConcierge(room console.Room, view *consoleView, now time.Time) bool {
+	if room.Kind != "concierge" {
+		return false
+	}
+	return shouldResurfaceBottom(room, view, now)
 }
 
 func (hub *Hub) snapshots(ctx context.Context) error {
@@ -131,7 +138,15 @@ func (hub *Hub) snapshots(ctx context.Context) error {
 						slog.Warn("Snapshot workflow turns read failed", "room", room.ID, "error", err)
 						continue
 					}
-					if err := hub.workflowCards(ctx, taskRoom, wf, turns); err != nil {
+					hub.consoleMu.Lock()
+					view := hub.consoleView(room.ID)
+					resurface := shouldResurfaceBottom(room, view, now)
+					if resurface {
+						view.LastResurfaceAt = now
+						view.RepliesSinceResurface = 0
+					}
+					hub.consoleMu.Unlock()
+					if err := hub.workflowCards(ctx, taskRoom, wf, turns, resurface); err != nil {
 						slog.Warn("Workflow cards failed", "room", room.ID, "error", err)
 					}
 					continue

@@ -113,6 +113,10 @@ func (cards *Cards) RequestSlot(roomID, slot string, content PinnedContent, now 
 	cards.request(roomID, slot, content, "", now, false, buttons...)
 }
 
+func (cards *Cards) RequestResurfaceSlot(roomID, slot string, content PinnedContent, now time.Time, buttons ...Button) {
+	cards.request(roomID, slot, content, "", now, true, buttons...)
+}
+
 func (cards *Cards) request(roomID, slot string, content PinnedContent, business string, now time.Time, resurface bool, buttons ...Button) {
 	key := roomID
 	if slot != "" {
@@ -205,7 +209,7 @@ func (cards *Cards) Run(ctx context.Context) {
 			if update.business != "" {
 				err = cards.updateCard(ctx, update.roomID, update.business, time.Now(), false, update.resurface)
 			} else {
-				err = cards.updateSlot(ctx, update.roomID, update.slot, update.content, time.Now(), update.buttons...)
+				err = cards.updateSlot(ctx, update.roomID, update.slot, update.content, time.Now(), update.resurface, update.buttons...)
 			}
 			cards.mu.Lock()
 			current = cards.pending[id]
@@ -417,10 +421,10 @@ func (cards *Cards) UpdateSlot(ctx context.Context, roomID, slot string, content
 		return err
 	}
 	defer cards.unlockWrite()
-	return cards.updateSlot(ctx, roomID, slot, content, now, buttons...)
+	return cards.updateSlot(ctx, roomID, slot, content, now, false, buttons...)
 }
 
-func (cards *Cards) updateSlot(ctx context.Context, roomID, slot string, content PinnedContent, now time.Time, buttons ...Button) error {
+func (cards *Cards) updateSlot(ctx context.Context, roomID, slot string, content PinnedContent, now time.Time, resurface bool, buttons ...Button) error {
 	if slot != "" && slot != "brief" {
 		return errors.New("unknown pinned card slot")
 	}
@@ -452,7 +456,7 @@ func (cards *Cards) updateSlot(ctx context.Context, roomID, slot string, content
 	if content.ImageSVG == "" {
 		card = render(body + "\n\n快照于 " + FormatBeijingTime(now))
 	}
-	return cards.updatePinnedCard(ctx, roomID, slot, string(fingerprint), card, now, false, false)
+	return cards.updatePinnedCard(ctx, roomID, slot, string(fingerprint), card, now, false, resurface)
 }
 
 func (cards *Cards) updatePinnedCard(ctx context.Context, roomID, slot, business string, card map[string]any, now time.Time, force, resurface bool) error {

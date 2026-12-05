@@ -179,4 +179,12 @@ func TestConciergeResurfacePolicyGuardrails(t *testing.T) {
 	if !shouldResurfaceConcierge(concierge, view, now.Add(2*time.Minute+10*time.Second)) {
 		t.Fatal("blocked resurface after cooldown")
 	}
+	// Workflow task rooms also use shouldResurfaceBottom for their live progress card.
+	taskView := &consoleView{Bucket: "10m", LastReplyAt: now.Add(-6 * time.Second), RepliesSinceResurface: 1}
+	if !shouldResurfaceBottom(task, taskView, now) {
+		t.Fatal("task workflow progress card should resurface after reply settles")
+	}
+	if got := formatBriefRole("worker-hardener", "codex", "ferry", "ferry-gpt-6-astra-ap"); got != "- `worker-hardener` · Codex/Ferry（`gpt-6-astra-ap`）" {
+		t.Fatalf("unexpected brief role line: %s", got)
+	}
 }

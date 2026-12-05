@@ -326,18 +326,31 @@ func TestWorkflowDualPinsRemainIsolatedFromConciergeResurface(t *testing.T) {
 				}
 			} else {
 				sends.Add(1)
-				if payload.ReceiveID != "concierge" || card.Header.Title.Content != "🌐 A2A 全局控制台" {
-					t.Error("task reply triggered resurface", payload.ReceiveID, card.Header.Title.Content)
+				switch payload.ReceiveID {
+				case "concierge":
+					if card.Header.Title.Content != "🌐 A2A 全局控制台" {
+						t.Error("unexpected concierge resurface title", card.Header.Title.Content)
+					}
+					fmt.Fprint(writer, `{"code":0,"data":{"message_id":"concierge-new"}}`)
+					return
+				case "task":
+					if !strings.HasPrefix(card.Header.Title.Content, "📋 实时进度") {
+						t.Error("unexpected task resurface title (brief must stay static)", card.Header.Title.Content)
+					}
+					fmt.Fprint(writer, `{"code":0,"data":{"message_id":"task-new"}}`)
+					return
+				default:
+					t.Error("unexpected resurface target", payload.ReceiveID, card.Header.Title.Content)
 				}
 			}
 		}
 		if request.Method == "DELETE" && strings.Contains(request.URL.Path, "/messages/") {
-			if !strings.HasSuffix(request.URL.Path, "/concierge-pin") {
-				t.Error("resurface retired a task card", request.URL.Path)
+			if !strings.HasSuffix(request.URL.Path, "/concierge-pin") && !strings.HasSuffix(request.URL.Path, "/task-pin") {
+				t.Error("resurface retired unexpected card", request.URL.Path)
 			}
 			retired.Add(1)
 		}
-		fmt.Fprint(writer, `{"code":0,"data":{"message_id":"concierge-new"}}`)
+		fmt.Fprint(writer, `{"code":0,"data":{"message_id":"unused-new"}}`)
 	}))
 	defer api.Close()
 	control.Cards.Bot, err = feishu.NewBot("workflow-isolation", "test-secret", lark.WithOpenBaseUrl(api.URL))
@@ -355,15 +368,15 @@ func TestWorkflowDualPinsRemainIsolatedFromConciergeResurface(t *testing.T) {
 	await(t, func() bool { return patches.Load() >= 3 })
 	control.Feishu.ReplySent("task", now.Add(-10*time.Second))
 	control.Feishu.ReplySent("concierge", now.Add(-10*time.Second))
-	await(t, func() bool { return retired.Load() == 1 })
-	if sends.Load() != 1 || patches.Load() != 3 {
-		t.Fatal("unchanged task pins refreshed or resurfaced with concierge", sends.Load(), patches.Load())
+	await(t, func() bool { return retired.Load() == 2 })
+	if sends.Load() != 2 || patches.Load() != 3 {
+		t.Fatal("expected concierge + task live progress to resurface once each while brief stays static", sends.Load(), patches.Load())
 	}
 	task, _ := control.Store.Room(ctx, "task")
 	concierge, _ := control.Store.Room(ctx, "concierge")
 	brief, _ := control.Store.Meta(ctx, "card_slot:task:brief")
 	consoleBrief, _ := control.Store.Meta(ctx, "card_slot:concierge:brief")
-	if task.PinnedCardID != "task-pin" || concierge.PinnedCardID != "concierge-new" ||
+	if task.PinnedCardID != "task-new" || concierge.PinnedCardID != "concierge-new" ||
 		!strings.Contains(brief, `"pinned_card_id":"task-brief"`) || consoleBrief != "" {
 		t.Fatal("slot receipts mixed across task and concierge", task.PinnedCardID, concierge.PinnedCardID, brief, consoleBrief)
 	}

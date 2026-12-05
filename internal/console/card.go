@@ -129,18 +129,6 @@ func RenderCard(state Snapshot, roomID, consoleURL string) map[string]any {
 	return RenderCardView(state, roomID, consoleURL, "10m", false)
 }
 
-func conciergeHasActiveWorker(room Room) bool {
-	for _, role := range room.Roles {
-		if role.ID == "coordinator" {
-			continue
-		}
-		if role.State() == "Error" || role.Active() {
-			return true
-		}
-	}
-	return false
-}
-
 func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshing bool) map[string]any {
 	models, modelTitle := state.Models10m, "模型 · 最近 10 分钟"
 	if bucket == "24h" {
@@ -165,12 +153,7 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 	}
 	var displaySource []Room
 	if selected.Kind == "concierge" {
-		for _, room := range state.Rooms {
-			if room.Kind == "concierge" && !conciergeHasActiveWorker(room) {
-				continue
-			}
-			displaySource = append(displaySource, room)
-		}
+		displaySource = state.Rooms
 	} else {
 		displaySource = []Room{selected}
 	}
