@@ -5,7 +5,7 @@
 ## 启用与配置
 
 - Codex Turn 的 `Agent.Provider=auto`，或直接收到未指定 provider 的 Turn 时，Node 首次按需读取 `$CODEX_HOME/config.toml`（默认 `~/.codex/config.toml`）。两段 `[model_providers.model_hub]` 与 `[model_providers.ferry]` 均加载成功才启用；缺失、凭据失败或配置无效时不阻止原有节点运行，`auto` 不传给 Codex，回退到 Codex 自身默认 provider。
-- 显式 `provider=ferry` / `model_hub` 仍直连，不受自适应限流影响。既有 Agent 不会被修改；Hub 原有建角色默认值保持不变，需要动态路由的角色应显式选择 `--provider auto`。
+- 显式 `provider=ferry` / `model_hub` 仍直连，不受自适应限流影响。既有 Agent 不会被修改；新挂载且未显式指定 `--provider` 的 Codex Worker 默认采用 `provider=auto`（`model=gpt-6-astra`），自动接入动态路由；如需固定来源可显式指定 `--provider model_hub` 或 `--provider ferry`。
 - 上游读取 `base_url`、`http_headers`、`env_http_headers`；凭据优先级为 `env_key` → `auth.env_key` / `auth.env` → `auth.token_file` / `auth.file` → `auth.command` + `auth.args` → 已配置的认证 Header。相对 token 文件路径基于 config 所在目录，支持 `~/`。命令不隐式经过 shell，超时 5s、输出上限 64KiB，错误不携带命令、输出或凭据。配置及凭据按 Node 进程首次启用时读取，轮换后须经授权重启 Node。
 - TOML 使用 `github.com/pelletier/go-toml/v2` 解析，不自行实现不完整的 TOML 子集；无 CGO、无额外运行进程。
 
