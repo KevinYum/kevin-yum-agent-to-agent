@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/broker"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/gptrouter"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/runner"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/version"
@@ -36,31 +37,36 @@ type RunRecord struct {
 }
 
 type Node struct {
-	BinDir         string
-	GuardianSocket string
-	ReadyFile      string
-	upgrade        upgradeState
-	upgradeBusy    bool
-	connected      bool
-	upgradeWorkers sync.WaitGroup
-	Name           string
-	RunEpoch       string
-	HubURL         string
-	Token          string
-	Directory      string
-	Client         *http.Client
-	Runner         runner.Runner
-	Reconnect      time.Duration
-	PingEvery      time.Duration
-	ReadTimeout    time.Duration
-	mu             sync.Mutex
-	records        map[string]RunRecord
-	results        map[string]model.Result
-	running        map[string]context.CancelFunc
-	notify         chan struct{}
-	failures       chan error
-	workers        sync.WaitGroup
-	health         healthBuffer
+	CodexConfigPath string
+	routerMu        sync.Mutex
+	routerChecked   bool
+	routerClosed    bool
+	router          *gptrouter.Server
+	BinDir          string
+	GuardianSocket  string
+	ReadyFile       string
+	upgrade         upgradeState
+	upgradeBusy     bool
+	connected       bool
+	upgradeWorkers  sync.WaitGroup
+	Name            string
+	RunEpoch        string
+	HubURL          string
+	Token           string
+	Directory       string
+	Client          *http.Client
+	Runner          runner.Runner
+	Reconnect       time.Duration
+	PingEvery       time.Duration
+	ReadTimeout     time.Duration
+	mu              sync.Mutex
+	records         map[string]RunRecord
+	results         map[string]model.Result
+	running         map[string]context.CancelFunc
+	notify          chan struct{}
+	failures        chan error
+	workers         sync.WaitGroup
+	health          healthBuffer
 }
 
 func Open(name, directory string) (*Node, error) {
@@ -270,6 +276,13 @@ func (node *Node) Inventory() model.NodeHello {
 }
 
 func (node *Node) Start(ctx context.Context, start model.Start) error {
+	start.RouterBaseURL, start.RouterToken = "", ""
+	if start.Agent.Node == node.Name && start.Agent.Runner == "codex" &&
+		(start.Agent.Provider == "" || start.Agent.Provider == "auto") {
+		if router := node.gptRouter(); router != nil {
+			start.RouterBaseURL, start.RouterToken = router.BaseURL(start.TurnID), router.Token()
+		}
+	}
 	node.mu.Lock()
 	defer node.mu.Unlock()
 	if start.Agent.Node != node.Name || start.TurnID == "" || start.SessionEpoch != start.Agent.SessionEpoch {
@@ -381,6 +394,7 @@ func (node *Node) Shutdown() {
 	}
 	node.mu.Unlock()
 	node.workers.Wait()
+	node.closeRouter()
 }
 
 func (node *Node) Run(ctx context.Context) error {

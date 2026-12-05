@@ -31,6 +31,8 @@ Hub 配置文件要求仅本人可读（`0600`），示意如下；密钥占位�
 
 ## CLI
 
+Codex 可通过 `--provider auto` 选择 Node 内嵌的 ModelHub→Ferry 自适应路由（K=5、熔断、流前单次回退与自动加法恢复）；配置、运行态保密、精确请求计数与禁用回退见 [GPT 路由说明](gpt-router.md)。显式 provider 与既有角色默认值不变，缺少双上游 Codex 配置的 Mac/测试节点不受影响；不新增 schema，不自动上线或重启生产节点。
+
 Schema 6 任务 DAG、`--template`、`ctl workflow`、七类语义卡片与隔离试验见 [RFC-002 操作说明](workflow-v2.md)。以下自由派单命令仍可用于临时轮次；新任务的默认 DAG 在人类批准前保持草稿。
 
 全局 `--socket` 放在 `ctl` 后、具体命令前；其余参数放在命令后：

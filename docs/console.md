@@ -23,6 +23,7 @@
 
 ## 请求级流式探针
 
+- 使用动态 GPT Router 的 Codex Turn 以真实上游 HTTP 尝试计数，包含其内部子 Agent；ModelHub 失败与 Ferry 回退成功分别归属各自 provider/model。Node 禁用该 Turn 的 CLI 估算请求桶，复用已有 HealthReport 与请求分钟表，不重复累计，也不增加 schema。显式 provider 的 Codex 和其他 Runner 沿用以下估算探针。详见 [GPT 路由说明](gpt-router.md)。
 - Runner 在 stdout/stderr 读取热路径中只更新线程安全内存计数，不发送 WS、不写数据库、不调用模型。stderr 使用独立 goroutine 的 `bufio.Reader` 实时逐行读取，支持超过 64KB 的行，失败摘要仅保留最后非空行的有界尾部。
 - Codex 将连续 reasoning、agent_message、工具派发合为一个模型响应段；并行工具全部结束后打开下一段。每个响应段计一次 `ok`，只有 `turn.completed` 且本轮无响应段时补一次。错误、流错误、重连、失败以及命中诊断的 status 按重试序号去重，没有序号则按 2s 突发窗口去重。
 - agy 的 agent_response 和非 user_input 工具派发按 `step_index` 去重计 `ok`。只从模型响应错误、系统状态、重连或 result.error 提取模型错误，工具执行的业务报错不计 `err`，工具输出和正常回复不扫描诊断词。

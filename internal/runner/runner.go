@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -62,7 +63,19 @@ func (runner *Runner) command(start model.Start) (*exec.Cmd, string, error) {
 			args = append(args, "resume")
 		}
 		args = append(args, "--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check", "-o", output)
-		if agent.Provider != "" {
+		if start.RouterBaseURL != "" {
+			if start.RouterToken == "" {
+				return nil, output, errors.New("GPT router credential required")
+			}
+			args = append(args,
+				"-c", "model_provider=a2a_gpt",
+				"-c", `model_providers.a2a_gpt.name="a2a_gpt"`,
+				"-c", "model_providers.a2a_gpt.base_url="+strconv.Quote(start.RouterBaseURL),
+				"-c", `model_providers.a2a_gpt.wire_api="responses"`,
+				"-c", `model_providers.a2a_gpt.env_key="A2A_GPT_ROUTER_KEY"`,
+			)
+			agent.Model = "gpt-6-astra"
+		} else if agent.Provider != "" && agent.Provider != "auto" {
 			args = append(args, "-c", "model_provider="+agent.Provider)
 		}
 	case "claude":
@@ -96,13 +109,16 @@ func (runner *Runner) command(start model.Start) (*exec.Cmd, string, error) {
 	command := exec.Command(program, args...)
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
-		if key != "A2A_NODE_TOKEN" && key != "A2A_FEISHU_APP_SECRET" && key != "A2A_TURN_ID" && key != "A2A_ROOM_ID" && key != "A2A_ROLE_ID" && key != "A2A_ADMIN_SOCKET" {
+		if key != "A2A_NODE_TOKEN" && key != "A2A_FEISHU_APP_SECRET" && key != "A2A_TURN_ID" && key != "A2A_ROOM_ID" && key != "A2A_ROLE_ID" && key != "A2A_ADMIN_SOCKET" && key != "A2A_GPT_ROUTER_KEY" {
 			command.Env = append(command.Env, entry)
 		}
 	}
 	command.Env = append(command.Env, "A2A_TURN_ID="+start.TurnID, "A2A_ROOM_ID="+agent.RoomID, "A2A_ROLE_ID="+agent.RoleID)
 	if start.AdminSocket != "" {
 		command.Env = append(command.Env, "A2A_ADMIN_SOCKET="+start.AdminSocket)
+	}
+	if agent.Runner == "codex" && start.RouterBaseURL != "" {
+		command.Env = append(command.Env, "A2A_GPT_ROUTER_KEY="+start.RouterToken)
 	}
 	command.Dir = agent.Workdir
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

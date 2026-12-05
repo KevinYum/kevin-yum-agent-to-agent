@@ -1,6 +1,8 @@
 # RFC: A2A v2 架构设计（个人双机 Go 控制面 + 极简调谐状态机）
 
 > 后续扩展：RFC-002 v2.1 增加任务 DAG（Schema 6）、节点级确认/重试及语义卡片，执行规则与兼容回退见 [工作流说明](workflow-v2.md)。本文 v0.3 保留为基础架构设计。
+>
+> 执行面扩展：[GPT 动态来源路由](gpt-router.md) 在 Node 进程内实现 ModelHub AIMD/熔断与单次流前 Ferry 回退；沿用既有请求指标协议，无新 Hub、监听进程或数据库迁移。
 
 > **状态**：Draft **v0.3**（已吸收 **Astra 6 Ferry** & **Claude Opus** 双独立架构评审 + `BOE-CN` 实机探针验真；成熟后转正进入 `docs/architecture.md`）  
 > **定位**：纯粹个人使用的双机（`BOE-CN` Devbox + `Mac` 笔记本）多 Agent 协同控制面与执行系统  

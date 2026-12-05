@@ -1,0 +1,475 @@
+package gptrouter
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const completedSSE = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+
+type metric struct {
+	turn, provider, model string
+	ok                    bool
+	tags                  MetricTags
+	at                    time.Time
+}
+
+func routerFixture(t *testing.T, primary, fallback http.HandlerFunc, configure func(*Config)) (*Server, <-chan metric) {
+	t.Helper()
+	primaryServer := httptest.NewServer(primary)
+	fallbackServer := httptest.NewServer(fallback)
+	t.Cleanup(primaryServer.Close)
+	t.Cleanup(fallbackServer.Close)
+	metrics := make(chan metric, 256)
+	config := Config{
+		Primary:  Upstream{BaseURL: primaryServer.URL + "/v1", Headers: http.Header{"Authorization": {"Bearer fixture-primary"}}},
+		Fallback: Upstream{BaseURL: fallbackServer.URL + "/v1", Headers: http.Header{"Authorization": {"Bearer fixture-fallback"}}},
+		OnMetric: func(turn, provider, model string, ok bool, tags MetricTags, at time.Time) {
+			metrics <- metric{turn, provider, model, ok, tags, at}
+		},
+	}
+	if configure != nil {
+		configure(&config)
+	}
+	router, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = router.Close() })
+	return router, metrics
+}
+
+func callRouter(t *testing.T, router *Server, ctx context.Context) *http.Response {
+	t.Helper()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, router.BaseURL("turn-one")+"/responses",
+		strings.NewReader(`{"model":"ignored","store":false,"previous_response_id":null,"input":[{"content":"preserve cache"}],"number":9007199254740993}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer "+router.Token())
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return response
+}
+
+func drain(t *testing.T, response *http.Response) string {
+	t.Helper()
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+func nextMetric(t *testing.T, metrics <-chan metric) metric {
+	t.Helper()
+	select {
+	case value := <-metrics:
+		return value
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing request metric")
+		return metric{}
+	}
+}
+
+func success(writer http.ResponseWriter, _ *http.Request) {
+	writer.Header().Set("Content-Type", "text/event-stream")
+	_, _ = io.WriteString(writer, completedSSE)
+}
+
+func TestPreStreamFailoverAndExactMetrics(t *testing.T) {
+	for _, failure := range []string{"429", "503", "500", "queue_json", "fair_share_sse", "transport", "headers_timeout", "body_timeout"} {
+		t.Run(failure, func(t *testing.T) {
+			var fallbackCalls atomic.Int32
+			router, metrics := routerFixture(t, func(writer http.ResponseWriter, request *http.Request) {
+				var payload map[string]json.RawMessage
+				if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+					t.Error(err)
+				}
+				if string(payload["model"]) != `"gpt-6-astra"` || string(payload["store"]) != "false" ||
+					string(payload["previous_response_id"]) != "null" || string(payload["number"]) != "9007199254740993" ||
+					request.Header.Get("Authorization") != "Bearer fixture-primary" || request.URL.Path != "/v1/responses" {
+					t.Error("primary rewrite/auth mismatch")
+				}
+				switch failure {
+				case "429":
+					writer.WriteHeader(429)
+				case "503":
+					writer.WriteHeader(503)
+				case "500":
+					writer.WriteHeader(500)
+				case "queue_json":
+					_, _ = io.WriteString(writer, `{"error":{"message":"queued for fair_share"}}`)
+				case "fair_share_sse":
+					writer.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(writer, "data: {\"type\":\"error\",\"error\":{\"code\":\"fair_")
+					writer.(http.Flusher).Flush()
+					_, _ = io.WriteString(writer, "share\"}}\n\n")
+				case "transport":
+					connection, _, _ := writer.(http.Hijacker).Hijack()
+					_ = connection.Close()
+				case "headers_timeout":
+					<-request.Context().Done()
+				case "body_timeout":
+					writer.Header().Set("Content-Type", "text/event-stream")
+					writer.WriteHeader(200)
+					writer.(http.Flusher).Flush()
+					<-request.Context().Done()
+				}
+			}, func(writer http.ResponseWriter, request *http.Request) {
+				fallbackCalls.Add(1)
+				var payload map[string]json.RawMessage
+				_ = json.NewDecoder(request.Body).Decode(&payload)
+				if string(payload["model"]) != `"ferry-gpt-6-astra-ap"` || string(payload["number"]) != "9007199254740993" ||
+					request.Header.Get("Authorization") != "Bearer fixture-fallback" {
+					t.Error("fallback rewrite/auth mismatch")
+				}
+				success(writer, request)
+			}, func(config *Config) { config.FirstByteTimeout = 250 * time.Millisecond })
+			response := callRouter(t, router, context.Background())
+			if got := drain(t, response); got != completedSSE || response.StatusCode != 200 {
+				t.Fatal("exposed failed primary response", response.StatusCode, got)
+			}
+			first, second := nextMetric(t, metrics), nextMetric(t, metrics)
+			if first.provider != "model_hub" || first.ok || second.provider != "ferry" || !second.ok ||
+				first.turn != "turn-one" || second.turn != "turn-one" || second.tags.Reason != "failover" ||
+				first.model != "gpt-6-astra" || second.model != "ferry-gpt-6-astra-ap" {
+				t.Fatal(first, second)
+			}
+			if strings.HasSuffix(failure, "timeout") && !first.tags.FirstByteTimeout {
+				t.Fatal(first)
+			}
+			if status := router.Status(); fallbackCalls.Load() != 1 || status.TotalFailover != 1 ||
+				status.EffectiveLimit != 2 || status.InFlightModelHub != 0 || status.InFlightFerry != 0 {
+				t.Fatal(status)
+			}
+		})
+	}
+}
+
+func TestStreamingFlushAndNoRetryAfterExposure(t *testing.T) {
+	for _, ending := range []string{"error", "truncated", "completed"} {
+		t.Run(ending, func(t *testing.T) {
+			release := make(chan struct{})
+			defer close(release)
+			var fallbackCalls atomic.Int32
+			router, metrics := routerFixture(t, func(writer http.ResponseWriter, request *http.Request) {
+				writer.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(writer, "data: {\"type\":\"response.created\"}\n\n")
+				writer.(http.Flusher).Flush()
+				select {
+				case <-release:
+				case <-request.Context().Done():
+					return
+				}
+				switch ending {
+				case "error":
+					_, _ = io.WriteString(writer, "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"fair_share queued\"}}}\n\n")
+				case "completed":
+					_, _ = io.WriteString(writer, completedSSE)
+				}
+			}, func(writer http.ResponseWriter, request *http.Request) {
+				fallbackCalls.Add(1)
+				success(writer, request)
+			}, nil)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			response := callRouter(t, router, ctx)
+			reader := bufio.NewReader(response.Body)
+			line, err := reader.ReadString('\n')
+			if err != nil || !strings.Contains(line, "response.created") {
+				t.Fatal("first chunk not flushed", line, err)
+			}
+			release <- struct{}{}
+			_, readErr := io.ReadAll(reader)
+			response.Body.Close()
+			value := nextMetric(t, metrics)
+			if fallbackCalls.Load() != 0 || value.ok != (ending == "completed") {
+				t.Fatal(value, fallbackCalls.Load())
+			}
+			if ending == "truncated" && readErr == nil {
+				t.Fatal("truncated stream hidden from caller")
+			}
+			if ending == "error" && (!value.tags.Queue || !value.tags.FairShare) {
+				t.Fatal(value)
+			}
+		})
+	}
+}
+
+func TestFiveSlotsSpillAndRelease(t *testing.T) {
+	entered, release := make(chan struct{}, 5), make(chan struct{})
+	router, metrics := routerFixture(t, func(writer http.ResponseWriter, request *http.Request) {
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-request.Context().Done():
+			return
+		}
+		success(writer, request)
+	}, success, nil)
+	var workers sync.WaitGroup
+	for range 5 {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			drain(t, callRouter(t, router, context.Background()))
+		}()
+	}
+	for range 5 {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("primary not admitted")
+		}
+	}
+	drain(t, callRouter(t, router, context.Background()))
+	value := nextMetric(t, metrics)
+	if value.provider != "ferry" || value.tags.Reason != "overflow" {
+		t.Fatal(value)
+	}
+	close(release)
+	workers.Wait()
+	for range 5 {
+		nextMetric(t, metrics)
+	}
+	if status := router.Status(); status.InFlightModelHub != 0 || status.TotalPrimary != 5 || status.TotalOverflow != 1 {
+		t.Fatal(status)
+	}
+}
+
+func TestCancellationIsNotCongestion(t *testing.T) {
+	entered := make(chan struct{})
+	router, metrics := routerFixture(t, func(_ http.ResponseWriter, request *http.Request) {
+		_, _ = io.Copy(io.Discard, request.Body)
+		close(entered)
+		<-request.Context().Done()
+	}, success, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	request, _ := http.NewRequestWithContext(ctx, "POST", router.BaseURL("cancelled")+"/responses", strings.NewReader(`{}`))
+	request.Header.Set("Authorization", "Bearer "+router.Token())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		response, _ := http.DefaultClient.Do(request)
+		if response != nil {
+			response.Body.Close()
+		}
+	}()
+	<-entered
+	cancel()
+	<-done
+	value := nextMetric(t, metrics)
+	if !value.tags.Cancelled || value.tags.FirstByteTimeout || value.ok {
+		t.Fatal(value)
+	}
+	if status := router.Status(); status.EffectiveLimit != 5 || status.TotalFailover != 0 || status.InFlightModelHub != 0 {
+		t.Fatal(status)
+	}
+}
+
+func TestAuthenticationValidationAndNoRedirect(t *testing.T) {
+	var primaryCalls atomic.Int32
+	router, metrics := routerFixture(t, func(writer http.ResponseWriter, _ *http.Request) {
+		primaryCalls.Add(1)
+		writer.Header().Set("Location", "http://127.0.0.1:1/credential-theft")
+		writer.WriteHeader(http.StatusTemporaryRedirect)
+	}, success, nil)
+	for _, test := range []struct {
+		auth, method, path, body string
+		status                   int
+	}{
+		{"", "POST", "/responses", `{}`, 401},
+		{"Bearer wrong", "POST", "/responses", `{}`, 401},
+		{"valid", "GET", "/responses", `{}`, 405},
+		{"valid", "POST", "/responses", `null`, 400},
+		{"valid", "POST", "/responses", `[]`, 400},
+		{"valid", "POST", "/responses", `{`, 400},
+		{"valid", "POST", "/responses", strings.Repeat(" ", maxRequestBytes+1), 413},
+	} {
+		request, _ := http.NewRequest(test.method, router.BaseURL("turn")+test.path, strings.NewReader(test.body))
+		if test.auth == "valid" {
+			request.Header.Set("Authorization", "Bearer "+router.Token())
+		} else {
+			request.Header.Set("Authorization", test.auth)
+		}
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		drain(t, response)
+		if response.StatusCode != test.status {
+			t.Fatal(test.status, response.StatusCode)
+		}
+	}
+	if primaryCalls.Load() != 0 {
+		t.Fatal("invalid request forwarded")
+	}
+	response := callRouter(t, router, context.Background())
+	drain(t, response)
+	if response.StatusCode != 307 || response.Header.Get("Location") != "" {
+		t.Fatal("redirect followed or exposed")
+	}
+	value := nextMetric(t, metrics)
+	if value.ok || value.tags.StatusCode != 307 || router.Status().TotalFailover != 0 {
+		t.Fatal(value)
+	}
+}
+
+func TestDiagnosticsNeverScanModelOrToolContent(t *testing.T) {
+	for _, content := range []string{
+		`{"type":"response.output_text.delta","delta":"HTTP 429 fair_share queue timeout"}`,
+		`{"type":"response.completed","response":{"output":[{"text":"rate_limit queue"}]}}`,
+		`{"type":"response.output_item.done","item":{"type":"function_call","arguments":"fair_share"}}`,
+	} {
+		if tags, failed := diagnostic([]byte(content)); failed || tags.congestion() {
+			t.Fatal(tags, content)
+		}
+	}
+}
+
+func TestFallbackFailsOnlyOnce(t *testing.T) {
+	fail := func(writer http.ResponseWriter, _ *http.Request) { writer.WriteHeader(503) }
+	router, metrics := routerFixture(t, fail, fail, nil)
+	response := callRouter(t, router, context.Background())
+	drain(t, response)
+	first, second := nextMetric(t, metrics), nextMetric(t, metrics)
+	if response.StatusCode != 503 || first.ok || second.ok || second.provider != "ferry" ||
+		router.Status().TotalFailover != 1 || router.Status().InFlightFerry != 0 {
+		t.Fatal(first, second, router.Status())
+	}
+}
+
+func TestBreakerProbeAndRampOverHTTP(t *testing.T) {
+	var clock atomic.Int64
+	clock.Store(time.Now().Unix())
+	var failing atomic.Bool
+	failing.Store(true)
+	probeEntered, releaseProbe := make(chan struct{}, 1), make(chan struct{})
+	var probing atomic.Bool
+	router, metrics := routerFixture(t, func(writer http.ResponseWriter, request *http.Request) {
+		if failing.Load() {
+			writer.WriteHeader(503)
+			return
+		}
+		if probing.Load() {
+			probeEntered <- struct{}{}
+			select {
+			case <-releaseProbe:
+			case <-request.Context().Done():
+				return
+			}
+		}
+		success(writer, request)
+	}, success, func(config *Config) {
+		config.Now = func() time.Time { return time.Unix(clock.Load(), 0) }
+	})
+	for range 2 {
+		drain(t, callRouter(t, router, context.Background()))
+		nextMetric(t, metrics)
+		nextMetric(t, metrics)
+	}
+	drain(t, callRouter(t, router, context.Background()))
+	if value := nextMetric(t, metrics); value.tags.Reason != "breaker_open" || value.provider != "ferry" {
+		t.Fatal(value)
+	}
+	clock.Add(120)
+	failing.Store(false)
+	probing.Store(true)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		drain(t, callRouter(t, router, context.Background()))
+	}()
+	<-probeEntered
+	drain(t, callRouter(t, router, context.Background()))
+	if value := nextMetric(t, metrics); value.tags.Reason != "overflow" || value.provider != "ferry" {
+		t.Fatal(value)
+	}
+	probing.Store(false)
+	close(releaseProbe)
+	<-done
+	if value := nextMetric(t, metrics); value.tags.Reason != "half_open_probe" || !value.ok {
+		t.Fatal(value)
+	}
+	if status := router.Status(); status.State != "closed" || status.EffectiveLimit != 1 {
+		t.Fatal(status)
+	}
+	for limit := 2; limit <= 5; limit++ {
+		clock.Add(15)
+		for range 3 {
+			drain(t, callRouter(t, router, context.Background()))
+			nextMetric(t, metrics)
+		}
+		if status := router.Status(); status.EffectiveLimit != limit {
+			t.Fatal(status)
+		}
+	}
+}
+
+func TestMultilineAndOversizeSSEDiagnostics(t *testing.T) {
+	stream := &streamDiagnostics{}
+	input := "event: error\r\ndata: {\"error\":\r\ndata: {\"message\":\"fair_share queued\"}}\r\n\r\n"
+	for _, value := range []byte(input) {
+		stream.observe([]byte{value})
+	}
+	if !stream.failed || !stream.tags.FairShare || !stream.tags.Queue {
+		t.Fatal(stream)
+	}
+	stream = &streamDiagnostics{}
+	stream.observe([]byte("data: " + strings.Repeat("x", diagnosticLimit+10) + "\n\n"))
+	stream.observe([]byte(completedSSE))
+	if stream.failed || !stream.terminal || len(stream.pending) > diagnosticLimit || len(stream.data) > diagnosticLimit {
+		t.Fatal("oversize frame poisoned parser")
+	}
+}
+
+func TestFirstByteTimerDoesNotLimitStreamDuration(t *testing.T) {
+	router, metrics := routerFixture(t, func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(writer, "data: {\"type\":\"response.created\"}\n\n")
+		writer.(http.Flusher).Flush()
+		time.Sleep(250 * time.Millisecond)
+		_, _ = io.WriteString(writer, completedSSE)
+	}, success, func(config *Config) { config.FirstByteTimeout = 100 * time.Millisecond })
+	drain(t, callRouter(t, router, context.Background()))
+	if value := nextMetric(t, metrics); !value.ok || value.provider != "model_hub" {
+		t.Fatal(value)
+	}
+}
+
+func TestCloseCancelsActiveRequestAndReleasesSlot(t *testing.T) {
+	entered := make(chan struct{})
+	router, metrics := routerFixture(t, func(_ http.ResponseWriter, request *http.Request) {
+		_, _ = io.Copy(io.Discard, request.Body)
+		close(entered)
+		<-request.Context().Done()
+	}, success, nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		response := callRouter(t, router, context.Background())
+		drain(t, response)
+	}()
+	<-entered
+	if err := router.Close(); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if value := nextMetric(t, metrics); !value.tags.Cancelled || router.Status().InFlightModelHub != 0 ||
+		router.Status().TotalFailover != 0 {
+		t.Fatal(value, router.Status())
+	}
+}

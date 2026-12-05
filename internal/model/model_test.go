@@ -3,6 +3,7 @@ package model
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -36,5 +37,20 @@ func TestDomainAndEnvelopes(t *testing.T) {
 	status := NodeStatus{State: Ready, LastLeaseMono: time.Now()}
 	if time.Since(status.LastLeaseMono) < 0 {
 		t.Fatal("invalid monotonic lease")
+	}
+}
+
+func TestRouterOptionsNeverSerializeOrDeserialize(t *testing.T) {
+	start := Start{TurnID: "turn", RouterBaseURL: "fixture-private-url", RouterToken: "fixture-private-credential"}
+	data, err := json.Marshal(start)
+	if err != nil || strings.Contains(string(data), "fixture-private") || strings.Contains(string(data), "Router") {
+		t.Fatal("runtime options serialized")
+	}
+	var decoded Start
+	if err := json.Unmarshal([]byte(`{"RouterBaseURL":"injected","RouterToken":"injected","router_token":"injected"}`), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.RouterBaseURL != "" || decoded.RouterToken != "" {
+		t.Fatal("remote message injected runtime credentials")
 	}
 }

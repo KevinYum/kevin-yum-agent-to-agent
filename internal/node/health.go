@@ -18,6 +18,26 @@ type healthBuffer struct {
 	buckets map[model.RequestMetricKey]healthBucket
 }
 
+func (buffer *healthBuffer) addRequest(delta model.RequestMetricSnapshot) {
+	buffer.mu.Lock()
+	defer buffer.mu.Unlock()
+	if buffer.buckets == nil {
+		buffer.buckets = make(map[model.RequestMetricKey]healthBucket)
+	}
+	key := delta.Key()
+	snapshot := buffer.buckets[key].snapshot
+	delta.OK += snapshot.OK
+	delta.Err += snapshot.Err
+	delta.FairShare += snapshot.FairShare
+	delta.Queue += snapshot.Queue
+	delta.HTTP += snapshot.HTTP
+	delta.Timeout += snapshot.Timeout
+	delta.Quota += snapshot.Quota
+	delta.Reconnect += snapshot.Reconnect
+	delta.Other += snapshot.Other
+	buffer.buckets[key] = healthBucket{snapshot: delta, changed: time.Now()}
+}
+
 func (buffer *healthBuffer) add(snapshots []model.RequestMetricSnapshot, node, epoch string) {
 	buffer.mu.Lock()
 	defer buffer.mu.Unlock()

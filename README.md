@@ -51,6 +51,8 @@ A2A v2 将控制面（`BOE-CN` 唯一）与执行节点（`BOE-CN` + `Mac`）彻
 
 ## 安装与双机部署
 
+Go v2 的 Codex 角色可用 `--provider auto` 启用 [GPT 动态来源路由](docs/gpt-router.md)：ModelHub 主站共享 K=5 自适应预算，拥塞仅在流开始前单次回退 Ferry，熔断后自动探针恢复与加法升载；所有上游请求按真实来源计入现有分钟指标。显式 provider 不变，未配置双上游时保持 Codex 原有行为。
+
 ### Go v2 内置只读实时控制台
 
 在 `a2a hub --config <私有配置文件>` 的 JSON 中按需加入：

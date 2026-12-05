@@ -25,6 +25,7 @@ type requestFault struct {
 // RequestHealth does only bounded in-memory work on the pipe reader goroutines.
 // Pending stderr bursts allow stdout to win regardless of pipe scheduling order.
 type RequestHealth struct {
+	exact            bool
 	mu               sync.Mutex
 	base             model.RequestMetricSnapshot
 	buckets          map[int64]model.RequestMetricSnapshot
@@ -51,6 +52,7 @@ type RequestHealth struct {
 
 func NewRequestHealth(start model.Start) *RequestHealth {
 	return &RequestHealth{
+		exact: start.Agent.Runner == "codex" && start.RouterBaseURL != "",
 		base: model.RequestMetricSnapshot{Node: start.Agent.Node, TurnID: start.TurnID,
 			Runner: start.Agent.Runner, Provider: start.Agent.Provider, Model: model.ModelName(start.Agent.Model)},
 		buckets: make(map[int64]model.RequestMetricSnapshot), sent: make(map[int64]model.RequestMetricSnapshot),
@@ -124,6 +126,9 @@ func (h *RequestHealth) flushStderr(now time.Time, force bool) {
 }
 
 func (h *RequestHealth) Stderr(line string, now time.Time) {
+	if h.exact {
+		return
+	}
 	tags := diagnosticTags(line)
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -223,6 +228,9 @@ func (h *RequestHealth) observeFault(event map[string]any, message string, now t
 }
 
 func (h *RequestHealth) Observe(event map[string]any, now time.Time) {
+	if h.exact {
+		return
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.flushStderr(now, false)
@@ -328,6 +336,9 @@ func (h *RequestHealth) Observe(event map[string]any, now time.Time) {
 }
 
 func (h *RequestHealth) Finish(now time.Time, phase model.Phase, reason string) {
+	if h.exact {
+		return
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if phase != model.Interrupted && h.claudeError != "" {
