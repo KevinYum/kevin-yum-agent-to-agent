@@ -25,7 +25,7 @@ func TestStructuredCardFingerprintIgnoresFooterTimeAndPreservesPanels(t *testing
 		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
 			t.Error(err)
 		}
-		if !strings.Contains(payload["content"], "collapsible_panel") || !strings.Contains(payload["content"], "快照于") {
+		if !strings.Contains(payload["content"], "collapsible_panel") || !strings.Contains(payload["content"], "最近刷新：") {
 			t.Error("missing panel or footer", payload)
 		}
 		fmt.Fprint(writer, `{"code":0}`)
@@ -125,5 +125,107 @@ func TestCardRunnerWakesAtDebounceDeadlineWithoutPollingDelay(t *testing.T) {
 	case <-sent:
 	case <-time.After(time.Second):
 		t.Fatal("card runner added a polling interval beyond the debounce deadline")
+	}
+}
+
+func TestManualForcePatchBypassesHashAndTargetsOnlyRequestedMessage(t *testing.T) {
+	calls := make(chan string, 10)
+	adapter, _ := setup(t, func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != "PATCH" {
+			t.Errorf("manual update must PATCH, not %s", request.Method)
+		}
+		calls <- request.URL.Path
+		fmt.Fprint(writer, `{"code":0}`)
+	})
+	now := time.Now()
+	if _, err := adapter.Store.WriteDB.Exec("UPDATE rooms SET pinned_card_id='pinned',pinned_card_created_at=?", now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	cards := NewCards(adapter.Store, adapter.Bot)
+	cards.Limiter = rate.NewLimiter(rate.Inf, 1)
+	business := Card("console", "same", "blue")
+	if err := cards.UpdateCard(context.Background(), "room", business, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := cards.UpdateCard(context.Background(), "room", business, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 {
+		t.Fatal("normal timestamp change PATCHed", len(calls))
+	}
+	if err := cards.ForceUpdateCard(context.Background(), "room", "", business, now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 {
+		t.Fatal("manual same-hash refresh skipped")
+	}
+	before, err := adapter.Store.Meta(context.Background(), "card:room")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cards.ForceUpdateCard(context.Background(), "room", "sample", Card("sample", "different", "blue"), now); err != nil {
+		t.Fatal(err)
+	}
+	after, err := adapter.Store.Meta(context.Background(), "card:room")
+	if err != nil || before != after {
+		t.Fatal("sample changed pin receipt", before, after, err)
+	}
+	for _, expected := range []string{"pinned", "pinned", "sample"} {
+		if path := <-calls; !strings.HasSuffix(path, "/"+expected) {
+			t.Fatal(path, expected)
+		}
+	}
+	cards.Request("room", "old", "stale", now)
+	if err := cards.Hold(context.Background(), "room", true); err != nil {
+		t.Fatal(err)
+	}
+	cards.Request("room", "old", "stale", now)
+	if len(cards.pending) != 0 {
+		t.Fatal("loading room retained background update")
+	}
+	if err := cards.Hold(context.Background(), "room", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := cards.UpdateCard(context.Background(), "room", business, now.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 0 {
+		t.Fatal("force did not save pin fingerprint")
+	}
+}
+
+func TestUnifiedRefreshTimestampIsUniqueAndBeijingTime(t *testing.T) {
+	data, _ := json.Marshal(Card("title", "body", "blue"))
+	at := time.Date(2026, 12, 5, 2, 35, 15, 0, time.UTC)
+	for range 2 {
+		card, err := TimestampedCard(string(data), at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ = json.Marshal(card)
+	}
+	if strings.Count(string(data), "最近刷新：") != 1 || !strings.Contains(string(data), "最近刷新：2026-12-05 10:35:15 北京时间") ||
+		strings.Contains(string(data), "快照于") {
+		t.Fatal(string(data))
+	}
+}
+
+func TestInteractiveWriteLockHonorsCallbackDeadline(t *testing.T) {
+	cards := NewCards(nil, nil)
+	if err := cards.lockWrite(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer cards.unlockWrite()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	if err := cards.Hold(ctx, "room", true); err == nil {
+		t.Fatal("busy writer ignored callback deadline")
+	}
+	if time.Since(started) > time.Second {
+		t.Fatal("callback blocked behind network writer")
+	}
+	if cards.held["room"] {
+		t.Fatal("failed hold left room blocked")
 	}
 }

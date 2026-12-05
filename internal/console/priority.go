@@ -2,6 +2,7 @@ package console
 
 import (
 	"cmp"
+	"fmt"
 	"slices"
 )
 
@@ -35,11 +36,11 @@ func (role Role) Running() bool {
 }
 
 func (role Role) State() string {
-	if role.LastOutcome == "Failed" {
-		return "Error"
-	}
 	if role.Running() {
 		return "Running"
+	}
+	if role.LastOutcome == "Failed" {
+		return "Error"
 	}
 	return "Idle"
 }
@@ -83,18 +84,37 @@ func (room Room) Priority() int {
 func (room Room) Label() string {
 	switch room.State() {
 	case "error":
-		return "P0 🚨 error"
+		return "🚨 error"
 	case "need_input":
-		return "P1 🙋 need_input"
+		return "🙋 need_input"
 	case "active":
-		return "P2 🟢 active"
+		return "🟢 active"
 	case "done":
-		return "P3 ✅ done"
+		return "✅ done"
 	case "paused":
-		return "P3 ⏸️ paused"
+		return "⏸️ paused"
 	default:
 		return "closed"
 	}
+}
+
+func (room Room) RoleCounts() string {
+	errors, running := 0, 0
+	for _, role := range room.Roles {
+		switch role.State() {
+		case "Error":
+			errors++
+		case "Running":
+			running++
+		}
+	}
+	if errors > 0 && running > 0 {
+		return fmt.Sprintf("%d error · %d running", errors, running)
+	}
+	if errors > 0 {
+		return fmt.Sprintf("%d error", errors)
+	}
+	return fmt.Sprintf("%d running", running)
 }
 
 func PrioritizeRooms(rooms []Room) []Room {

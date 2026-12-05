@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -46,16 +47,24 @@ type Config struct {
 }
 
 type Hub struct {
-	Config       Config
-	Store        *store.Store
-	Broker       *broker.Broker
-	Reconciler   *reconciler.Reconciler
-	Feishu       *feishu.Adapter
-	Cards        *feishu.Cards
-	Artifacts    *artifact.ArtifactPublisher
-	Started      time.Time
-	lock         *os.File
-	snapshotWake chan struct{}
+	Config         Config
+	Store          *store.Store
+	Broker         *broker.Broker
+	Reconciler     *reconciler.Reconciler
+	Feishu         *feishu.Adapter
+	Cards          *feishu.Cards
+	Artifacts      *artifact.ArtifactPublisher
+	Started        time.Time
+	lock           *os.File
+	snapshotWake   chan struct{}
+	consoleMu      sync.Mutex
+	consoleViews   map[string]*consoleView
+	consoleState   *console.Snapshot
+	consoleRead    func(context.Context) (console.Snapshot, error)
+	consoleContext context.Context
+	consoleCancel  context.CancelFunc
+	consoleClosed  bool
+	consoleWorkers sync.WaitGroup
 }
 
 func Open(ctx context.Context, config Config) (*Hub, error) {
@@ -123,6 +132,10 @@ func Open(ctx context.Context, config Config) (*Hub, error) {
 	database.Changed = func() { adapter.Notify(); hub.wakeSnapshots() }
 	transport.Changed = func() { control.Wake(); hub.wakeSnapshots() }
 	adapter.StateChanged = hub.wakeSnapshots
+	hub.consoleViews = make(map[string]*consoleView)
+	hub.consoleContext, hub.consoleCancel = context.WithCancel(ctx)
+	hub.consoleRead = hub.readConsoleSnapshot
+	adapter.CardAction = hub.handleConsoleAction
 	return hub, nil
 }
 
@@ -139,6 +152,7 @@ func loopback(address string) bool {
 }
 
 func (hub *Hub) Close() error {
+	hub.stopConsole()
 	hub.Broker.Close()
 	return errors.Join(hub.Store.Close(), hub.lock.Close())
 }
@@ -186,6 +200,7 @@ func (hub *Hub) restart(ctx context.Context) error {
 }
 
 func (hub *Hub) Run(ctx context.Context) error {
+	defer hub.stopConsole()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	group, ctx := errgroup.WithContext(ctx)

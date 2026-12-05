@@ -122,10 +122,10 @@ func TestStateIsReadOnlyJSON(t *testing.T) {
 		role.Turns[0].Phase != "Running" || role.Turns[1].Phase != "Queued" || role.Turns[1].StartedAt != 0 {
 		t.Fatal(role)
 	}
-	if state.Health.Turns != 20 || state.Health.Errors != 2 || state.Health.HTTP != 10 || state.Health.Timeouts != 12 ||
-		state.Health.FairShare != 4 || state.Health.Queue != 6 || state.Health.Reconnect != 8 ||
-		state.Health.PeakWait != 47 || state.Health.SlowWaitCount != 14 {
-		t.Fatal(state.Health)
+	if state.Health24h.Turns != 20 || state.Health24h.Errors != 2 || state.Health24h.HTTP != 10 || state.Health24h.Timeouts != 12 ||
+		state.Health24h.FairShare != 4 || state.Health24h.Queue != 6 || state.Health24h.Reconnect != 8 ||
+		state.Health24h.PeakWait != 47 || state.Health24h.SlowWaitCount != 14 || state.Health.Turns != 0 {
+		t.Fatal(state.Health24h, state.Health)
 	}
 	if len(state.Events) != 50 || state.Events[0].ID != "59" || state.Events[49].ID != "10" {
 		t.Fatal(state.Events)
@@ -266,7 +266,7 @@ func TestFirstClassViewsAndProviderHealth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(state.Tasks) != 3 || len(state.Coordinators) != 1 || len(state.Workers) != 2 || len(state.Models) != 5 {
+	if len(state.Tasks) != 3 || len(state.Coordinators) != 1 || len(state.Workers) != 2 || len(state.Models24h) != 5 || len(state.Models10m) != 4 {
 		t.Fatal(state)
 	}
 	task := state.Tasks[0]
@@ -281,7 +281,7 @@ func TestFirstClassViewsAndProviderHealth(t *testing.T) {
 		state.Workers[0].RoomID != "active" || state.Workers[1].RoomID != "paused" || state.Workers[1].Enabled {
 		t.Fatal(state.Coordinators, state.Workers)
 	}
-	for _, health := range state.Models {
+	for _, health := range state.Models24h {
 		switch health.Provider {
 		case "model_hub":
 			if health.Status != "alert" || health.ErrorRate == nil || *health.ErrorRate != 100 || health.Turns != 2 || health.Errors != 0 || health.FairShare != 2 ||

@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"sort"
 	"time"
@@ -22,6 +23,9 @@ type Snapshot struct {
 	Coordinators    []AgentView   `json:"coordinators"`
 	Workers         []AgentView   `json:"workers"`
 	Models          []ModelHealth `json:"models"`
+	Models10m       []ModelHealth `json:"models_10m"`
+	Models24h       []ModelHealth `json:"models_24h"`
+	Health24h       Health        `json:"health_24h"`
 	FailureRevision int64         `json:"failure_revision"`
 	ErrorRevision   int64         `json:"error_revision"`
 }
@@ -185,7 +189,7 @@ func (health *ModelHealth) classify() {
 func (console *Console) snapshot(ctx context.Context) (Snapshot, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	now := time.Now()
+	now := console.config.Now()
 	state := Snapshot{
 		DisplayLimit: console.config.DisplayLimit,
 		At:           now,
@@ -193,7 +197,6 @@ func (console *Console) snapshot(ctx context.Context) (Snapshot, error) {
 			Uptime: max(0, now.Sub(console.config.Started).Seconds()), WSConnected: console.config.Connected()},
 		Nodes: []Node{}, Rooms: []Room{}, Events: []Event{},
 		Tasks: []Task{}, Coordinators: []AgentView{}, Workers: []AgentView{}, Models: []ModelHealth{},
-		Health: Health{From: now.Add(-24*time.Hour).Unix() / 3600 * 3600},
 	}
 	transaction, err := console.config.ReadDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -300,64 +303,15 @@ FROM turns WHERE phase IN ('Queued','Running') ORDER BY turns.created_at,turns.t
 	if err != nil {
 		return state, err
 	}
-	err = readRows(ctx, transaction, `SELECT runner,provider,COALESCE(NULLIF(trim(model),''),'default') AS model_name,COALESCE(SUM(turns),0),COALESCE(SUM(errors),0),
-COALESCE(SUM(http),0),COALESCE(SUM(timeout),0),COALESCE(SUM(fair_share),0),COALESCE(SUM(queue),0),
-COALESCE(SUM(reconnect),0),COALESCE(MAX(max_wait),0),COALESCE(SUM(slow_wait_count),0),
-SUM(quota),SUM(affected_turns),SUM(classified_turns)
-FROM model_health WHERE hour>=? AND hour<=? GROUP BY runner,provider,model_name ORDER BY runner,provider,model_name`,
-		func(rows *sql.Rows) error {
-			health := ModelHealth{Status: "healthy"}
-			if err := rows.Scan(&health.Runner, &health.Provider, &health.Model, &health.Turns,
-				&health.Errors, &health.HTTP, &health.Timeouts, &health.FairShare, &health.Queue,
-				&health.Reconnect, &health.PeakWait, &health.SlowWaitCount,
-				&health.Quota, &health.AffectedTurns, &health.ClassifiedTurns); err != nil {
-				return err
-			}
-			health.From = state.Health.From
-			health.classify()
-			state.Models = append(state.Models, health)
-			state.Health.Turns += health.Turns
-			state.Health.Errors += health.Errors
-			state.Health.HTTP += health.HTTP
-			state.Health.Timeouts += health.Timeouts
-			state.Health.FairShare += health.FairShare
-			state.Health.Queue += health.Queue
-			state.Health.Reconnect += health.Reconnect
-			state.Health.SlowWaitCount += health.SlowWaitCount
-			state.Health.PeakWait = max(state.Health.PeakWait, health.PeakWait)
-			state.Health.Quota += health.Quota
-			state.Health.AffectedTurns += health.AffectedTurns
-			state.Health.ClassifiedTurns += health.ClassifiedTurns
-			return nil
-		}, state.Health.From, now.Unix()/3600*3600)
+	state.Models10m, state.Health, err = readModels(ctx, transaction, state.Rooms, "model_health_1m", "minute", (now.Unix()-600)/60*60, now.Unix()/60*60)
 	if err != nil {
 		return state, err
 	}
-	models := make(map[[3]string]bool)
-	for _, health := range state.Models {
-		models[[3]string{health.Runner, health.Provider, health.Model}] = true
+	state.Models24h, state.Health24h, err = readModels(ctx, transaction, state.Rooms, "model_health", "hour", (now.Unix()-86400)/3600*3600, now.Unix()/3600*3600)
+	if err != nil {
+		return state, err
 	}
-	for _, room := range state.Rooms {
-		for _, role := range room.Roles {
-			key := [3]string{role.Runner, role.Provider, role.Model}
-			if !models[key] {
-				health := ModelHealth{Runner: role.Runner, Provider: role.Provider, Model: role.Model, Health: Health{From: state.Health.From}}
-				health.classify()
-				state.Models = append(state.Models, health)
-				models[key] = true
-			}
-		}
-	}
-	sort.Slice(state.Models, func(first, second int) bool {
-		left, right := state.Models[first], state.Models[second]
-		if left.Runner != right.Runner {
-			return left.Runner < right.Runner
-		}
-		if left.Provider != right.Provider {
-			return left.Provider < right.Provider
-		}
-		return left.Model < right.Model
-	})
+	state.Models = state.Models10m
 	if err := transaction.QueryRowContext(ctx, `SELECT COALESCE(MAX(rowid),0) FROM events WHERE kind='TurnFailed'`).Scan(&state.FailureRevision); err != nil {
 		return state, err
 	}
@@ -428,4 +382,65 @@ FROM events ORDER BY created_at DESC,rowid DESC LIMIT 50`, func(rows *sql.Rows) 
 			ActiveTurns: activeTurns[name]})
 	}
 	return state, nil
+}
+
+func readModels(ctx context.Context, transaction *sql.Tx, rooms []Room, table, column string, from, until int64) ([]ModelHealth, Health, error) {
+	models := []ModelHealth{}
+	total := Health{From: from}
+	err := readRows(ctx, transaction, fmt.Sprintf(`SELECT runner,provider,COALESCE(NULLIF(trim(model),''),'default') AS model_name,
+SUM(turns),SUM(errors),SUM(http),SUM(timeout),SUM(fair_share),SUM(queue),SUM(reconnect),MAX(max_wait),
+SUM(slow_wait_count),SUM(quota),SUM(affected_turns),SUM(classified_turns)
+FROM %s WHERE %s>=? AND %s<=? GROUP BY runner,provider,model_name`, table, column, column), func(rows *sql.Rows) error {
+		health := ModelHealth{Health: Health{From: from}}
+		if err := rows.Scan(&health.Runner, &health.Provider, &health.Model, &health.Turns,
+			&health.Errors, &health.HTTP, &health.Timeouts, &health.FairShare, &health.Queue,
+			&health.Reconnect, &health.PeakWait, &health.SlowWaitCount,
+			&health.Quota, &health.AffectedTurns, &health.ClassifiedTurns); err != nil {
+			return err
+		}
+		health.classify()
+		models = append(models, health)
+		total.Turns += health.Turns
+		total.Errors += health.Errors
+		total.HTTP += health.HTTP
+		total.Timeouts += health.Timeouts
+		total.FairShare += health.FairShare
+		total.Queue += health.Queue
+		total.Reconnect += health.Reconnect
+		total.SlowWaitCount += health.SlowWaitCount
+		total.PeakWait = max(total.PeakWait, health.PeakWait)
+		total.Quota += health.Quota
+		total.AffectedTurns += health.AffectedTurns
+		total.ClassifiedTurns += health.ClassifiedTurns
+		return nil
+	}, from, until)
+	if err != nil {
+		return nil, total, err
+	}
+	seen := make(map[[3]string]bool)
+	for _, health := range models {
+		seen[[3]string{health.Runner, health.Provider, health.Model}] = true
+	}
+	for _, room := range rooms {
+		for _, role := range room.Roles {
+			key := [3]string{role.Runner, role.Provider, role.Model}
+			if !seen[key] {
+				health := ModelHealth{Runner: role.Runner, Provider: role.Provider, Model: role.Model, Health: Health{From: from}}
+				health.classify()
+				models = append(models, health)
+				seen[key] = true
+			}
+		}
+	}
+	sort.Slice(models, func(first, second int) bool {
+		left, right := models[first], models[second]
+		if left.Runner != right.Runner {
+			return left.Runner < right.Runner
+		}
+		if left.Provider != right.Provider {
+			return left.Provider < right.Provider
+		}
+		return left.Model < right.Model
+	})
+	return models, total, nil
 }

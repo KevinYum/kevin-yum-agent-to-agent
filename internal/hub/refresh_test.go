@@ -14,7 +14,7 @@ func refreshState() console.Snapshot {
 		Nodes: []console.Node{{Name: "mac", State: model.Ready}},
 		Rooms: []console.Room{{ID: "room", Name: "真实群", Status: "active",
 			Roles: []console.Role{{ID: "worker", Enabled: true}}}},
-		Models: []console.ModelHealth{{Model: "model", Status: "healthy", Health: console.Health{Turns: 100}}},
+		Models10m: []console.ModelHealth{{Model: "model", Status: "healthy", Health: console.Health{Turns: 100}}},
 	}
 }
 
@@ -30,8 +30,8 @@ func TestRefreshClassOneDiscreteTransitionsAndExceptions(t *testing.T) {
 		"running":     func(state *console.Snapshot) { state.Rooms[0].Roles[0].Turns = []console.Turn{{Phase: "Running"}} },
 		"failed":      func(state *console.Snapshot) { state.FailureRevision++ },
 		"model-error": func(state *console.Snapshot) { state.ErrorRevision++ },
-		"band-5":      func(state *console.Snapshot) { state.Models[0].Status = "degraded" },
-		"band-15":     func(state *console.Snapshot) { state.Models[0].Status = "alert" },
+		"band-5":      func(state *console.Snapshot) { state.Models10m[0].Status = "degraded" },
+		"band-15":     func(state *console.Snapshot) { state.Models10m[0].Status = "alert" },
 	}
 	now := time.Now()
 	for name, change := range changes {
@@ -91,27 +91,48 @@ func TestRefreshActivitySortingDoesNotTriggerClassOne(t *testing.T) {
 	}
 }
 
-func TestRefreshClassTwoCoalescesSuccessAndTimelineForFiveMinutes(t *testing.T) {
+func TestRefreshClassTwoCoalescesSuccessAndTimelineForTwoMinutes(t *testing.T) {
 	now := time.Now()
 	state := refreshState()
 	var contract refreshContract
 	contract.request(state, now)
-	for second := 1; second < 300; second++ {
+	for second := 1; second < 120; second++ {
 		state.At = now.Add(time.Duration(second) * time.Second)
 		state.Hub.Uptime++
 		state.Nodes[0].LastHeartbeat = &state.At
-		state.Models[0].Turns++
-		rate := 100 / float64(state.Models[0].Turns)
-		state.Models[0].ErrorRate = &rate
+		state.Models10m[0].Turns++
+		rate := 100 / float64(state.Models10m[0].Turns)
+		state.Models10m[0].ErrorRate = &rate
 		state.Events = append(state.Events, console.Event{Kind: "TurnSucceeded", CreatedAt: state.At.Unix()})
 		if contract.request(state, state.At) {
 			t.Fatal("normal metric change requested PATCH", second)
 		}
 	}
-	if !contract.request(state, now.Add(5*time.Minute)) {
-		t.Fatal("five minute window missed")
+	if !contract.request(state, now.Add(2*time.Minute)) {
+		t.Fatal("two minute window missed")
 	}
-	if contract.request(state, now.Add(5*time.Minute+time.Second)) {
+	if contract.request(state, now.Add(2*time.Minute+time.Second)) {
 		t.Fatal("window repeatedly requested")
+	}
+}
+
+func TestDiscreteHealthUsesTenMinuteWindowOnly(t *testing.T) {
+	state := refreshState()
+	before := discreteFingerprint(state)
+	state.Models24h = []console.ModelHealth{{Model: "old", Status: "alert"}}
+	state.Models = state.Models24h
+	if discreteFingerprint(state) != before {
+		t.Fatal("legacy/daily model status triggered Class 1")
+	}
+	state.Models10m[0].Status = "alert"
+	if discreteFingerprint(state) == before {
+		t.Fatal("10m alert ignored")
+	}
+	var contract refreshContract
+	now := time.Now()
+	contract.request(state, now)
+	state.Models10m[0].Status = "healthy"
+	if !contract.request(state, now.Add(time.Minute)) {
+		t.Fatal("expired error band not refreshed")
 	}
 }

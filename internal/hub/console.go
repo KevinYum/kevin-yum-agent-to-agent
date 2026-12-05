@@ -29,10 +29,10 @@ func discreteFingerprint(state console.Snapshot) [32]byte {
 		roles := slices.Clone(room.Roles)
 		slices.SortFunc(roles, func(left, right console.Role) int { return cmp.Compare(left.ID, right.ID) })
 		for _, role := range roles {
-			fields = append(fields, []any{room.ID, role.ID, role.Node, role.Runner, role.Provider, role.Model, role.Enabled, role.State(), role.Running()})
+			fields = append(fields, []any{room.ID, role.ID, role.Node, role.Runner, role.Provider, role.Model, role.Enabled, role.State(), role.LastOutcome == "Failed"})
 		}
 	}
-	for _, health := range state.Models {
+	for _, health := range state.Models10m {
 		fields = append(fields, []any{health.Runner, health.Provider, health.Model, health.Status})
 	}
 	data, _ := json.Marshal(fields)
@@ -41,7 +41,7 @@ func discreteFingerprint(state console.Snapshot) [32]byte {
 
 func (contract *refreshContract) request(state console.Snapshot, now time.Time) bool {
 	fingerprint := discreteFingerprint(state)
-	window := contract.window.IsZero() || !now.Before(contract.window.Add(5*time.Minute))
+	window := contract.window.IsZero() || !now.Before(contract.window.Add(2*time.Minute))
 	changed := fingerprint != contract.discrete
 	contract.discrete = fingerprint
 	if window {
@@ -53,8 +53,6 @@ func (contract *refreshContract) request(state console.Snapshot, now time.Time) 
 func (hub *Hub) snapshots(ctx context.Context) error {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
-	view := console.New(console.Config{ReadDB: hub.Store.ReadDB, States: hub.Broker.States,
-		Connected: hub.Feishu.Connected, Started: hub.Started, DisplayLimit: hub.Config.DisplayLimit})
 	var contract refreshContract
 	hub.wakeSnapshots()
 	for {
@@ -64,19 +62,36 @@ func (hub *Hub) snapshots(ctx context.Context) error {
 		case <-ticker.C:
 		case <-hub.snapshotWake:
 		}
-		state, err := view.Snapshot(ctx)
+		state, err := hub.consoleRead(ctx)
 		if err != nil {
 			slog.Warn("Console snapshot read failed", "error", err)
 			continue
 		}
-		if !contract.request(state, time.Now()) {
-			continue
-		}
+		hub.consoleMu.Lock()
+		hub.cacheConsoleState(state)
+		state = *hub.consoleState
+		hub.consoleMu.Unlock()
+		requested := contract.request(state, time.Now())
 		for _, room := range state.Rooms {
 			if room.Status == "closed" {
 				continue
 			}
-			if err := hub.Cards.RequestCard(room.ID, console.RenderCard(state, room.ID, hub.Config.ConsoleURL), time.Now()); err != nil {
+			hub.consoleMu.Lock()
+			view := hub.consoleView(room.ID)
+			if view.Refreshing {
+				hub.consoleMu.Unlock()
+				continue
+			}
+			if !requested && !view.Pending {
+				hub.consoleMu.Unlock()
+				continue
+			}
+			err := hub.Cards.RequestCard(room.ID, console.RenderCardView(state, room.ID, hub.Config.ConsoleURL, view.Bucket, false), time.Now())
+			if err == nil {
+				view.Pending = false
+			}
+			hub.consoleMu.Unlock()
+			if err != nil {
 				slog.Warn("Console card render failed", "room", room.ID, "error", err)
 			}
 		}

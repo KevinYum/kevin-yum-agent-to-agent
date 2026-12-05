@@ -223,12 +223,12 @@ flowchart TB
 
 总控群（`kind=concierge`）维护唯一 1 张合二为一的置顶全局状态卡（普通任务群仅维护单群状态卡）：
 - **展示内容（全部使用绝对时间戳，不写会过期的“10 秒前”）**：
-  - Hub / 节点状态 ｜ 以飞书真实群名分组的 coordinator / Workers（status、running 数、节点与模型）｜ 各模型 `error_rate / err/turns / http / timeout / max_wait(s)` ｜ 折叠 Recent Events ｜ Web 入口与预留刷新按钮 ｜ 底部快照时间。
+  - Hub / 节点状态 ｜ 以飞书真实群名分组的 coordinator / Workers（status、error/running 数、节点与模型）｜ 默认 10m、可切 24h 的模型 `error_rate / err/turns / http / timeout / max_wait(s)` ｜ 折叠 Recent Events ｜ Web 入口、Owner 刷新/切桶按钮 ｜ 统一最近刷新时间。
 - **防限流与防失效工程规则**：
-  - **`Cards.Run` 单写者串行更新**：离散状态/异常/错误率跨档事件立即 Request，**5s 防抖 / 最大等待 15s**；正常成功统计与事件滚动 **5m 合刷**；业务 JSON 的 SHA-256 不含底部快照时间，未变化零 PATCH（重启后同样适用），避免折叠面板频繁收起。
+  - **`Cards.Run` 单写者串行更新**：离散状态/异常/10m 错误率跨档事件立即 Request，**5s 防抖 / 最大等待 15s**；正常成功统计与事件滚动 **2m 合刷**；业务 JSON 的 SHA-256 不含底部刷新时间，未变化零 PATCH（重启后同样适用），避免折叠面板频繁收起。手动刷新先返回工作中卡片，再强制原位 PATCH，与自动更新串行且取消旧待发批次。
   - 卡片和 Web 共用 `internal/console` 的只读 Snapshot；群名持久化缓存与统一错误率口径详见 README「只读实时 Web 控制台」。Schema 5 的 model_hub 分子按异常轮次取并集，不将缺失新诊断字段的历史样本当作 0%。
-  - 展示态独立于调度 status：未恢复的同角色失败/ROLE_ERROR 为 P0 error，NEED_INPUT 为 P1 need_input（即使底层 paused），普通 active 为 P2，DONE_PAUSED / 人工暂停为 P3；closed 不占卡片配额。同级按完整历史的 last_activity_at（毫秒）倒序，角色按 Error > Running > Idle 后按最近活动排序；只有同角色后续成功清除错误。
-  - 根配置 display_limit 默认 8：P0/P1/P2 无条件全显，仅以余量补齐最近 P3，省略数链接到全量 Web 视图。活动引起的重新排序不进入 Class 1 离散指纹，仍每 5m 合刷；房间/角色状态改变则即时 Request。
+  - 展示态独立于调度 status：error > need_input > active > done/paused，文案不展示 P 前缀，closed 不占卡片配额。同级按完整历史的 last_activity_at（毫秒）倒序，角色按 Error > Running > Idle 后按最近活动排序。角色先判断当前 Running，历史失败仅加重试标注；未运行且最近有效结果失败才显示 Error。
+  - 根配置 display_limit 默认 8：error/need_input/active 无条件全显，仅以余量补齐最近 done/paused，省略数链接到全量 Web 视图。活动引起的重新排序不进入 Class 1 离散指纹，仍每 2m 合刷；房间/角色状态改变则即时 Request。分钟桶双写、回调配置及 Pin 升级详见 [控制台交互设计](console.md)。
   - 全局 `x/time/rate` 令牌桶限流，429 按响应退避；**卡片更新失败绝不阻塞或回滚 Turn 结算与 OnIt 撤销**；
   - **14 天自动轮换**：记录 `pinned_card_created_at`，超过 13 天或 `patch` 返回不可编辑错误时，自动发新卡 → 置顶 → 取消旧卡置顶。
 

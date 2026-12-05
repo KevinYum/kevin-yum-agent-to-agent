@@ -51,6 +51,18 @@ func ModelMetrics(health ModelHealth) string {
 }
 
 func RenderCard(state Snapshot, roomID, consoleURL string) map[string]any {
+	return RenderCardView(state, roomID, consoleURL, "10m", false)
+}
+
+func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshing bool) map[string]any {
+	models, health, modelTitle := state.Models10m, state.Health, "模型 · 最近 10 分钟"
+	nextBucket, bucketText := "24h", "📊 切到 24h"
+	if bucket == "24h" {
+		models, health, modelTitle = state.Models24h, state.Health24h, "模型 · 最近 24h（小时桶）"
+		nextBucket, bucketText = "10m", "📊 切回 10m"
+	} else {
+		bucket = "10m"
+	}
 	var selected Room
 	for _, room := range state.Rooms {
 		if room.ID == roomID {
@@ -67,7 +79,11 @@ func RenderCard(state Snapshot, roomID, consoleURL string) map[string]any {
 		running += node.ActiveTurns
 	}
 	summary := fmt.Sprintf("**%s** · %s\n**%d running** · turns %d · errors %d\nHub PID %d · WS %t",
-		escaped(selected.Name), selected.Label(), running, state.Health.Turns, state.Health.Errors, state.Hub.PID, state.Hub.WSConnected)
+		escaped(selected.Name), selected.Label(), running, health.Turns, health.Errors, state.Hub.PID, state.Hub.WSConnected)
+	summary += " · " + bucket
+	if refreshing {
+		summary = "**⏳ 正在刷新全部状态…**\n" + summary
+	}
 	if !state.Hub.StartedAt.IsZero() {
 		summary += " · started " + state.Hub.StartedAt.In(time.FixedZone("CST", 8*3600)).Format("01-02 15:04")
 	}
@@ -89,7 +105,7 @@ func RenderCard(state Snapshot, roomID, consoleURL string) map[string]any {
 				counts[priority]++
 			}
 		}
-		summary += fmt.Sprintf("\nP0 🚨 error %d · P1 🙋 need_input %d · P2 🟢 active %d · P3 ✅ done / ⏸️ paused %d\ndisplay_limit %d · 活跃项全部展示",
+		summary += fmt.Sprintf("\n🚨 error %d · 🙋 need_input %d · 🟢 active %d · ✅ done / ⏸️ paused %d\ndisplay_limit %d · 活跃项全部展示",
 			counts[0], counts[1], counts[2], counts[3], limit)
 	} else {
 		rooms, hidden = PrioritizeRooms([]Room{selected}), 0
@@ -102,21 +118,15 @@ func RenderCard(state Snapshot, roomID, consoleURL string) map[string]any {
 		if room.Status == "closed" {
 			continue
 		}
-		count := 0
 		var lines []string
 		for _, role := range room.Roles {
-			for _, turn := range role.Turns {
-				if turn.Phase == "Running" {
-					count++
-				}
-			}
 			provider := role.Provider
 			if provider == "" {
 				provider = "default"
 			}
 			status := role.State()
-			if status == "Error" && role.Running() {
-				status += " · Running"
+			if role.Running() && role.LastOutcome == "Failed" {
+				status = "Running（上轮失败重试中）"
 			}
 			if !role.Enabled {
 				status += " · Disabled"
@@ -133,7 +143,7 @@ func RenderCard(state Snapshot, roomID, consoleURL string) map[string]any {
 		if len(lines) == 0 {
 			lines = append(lines, "暂无挂载角色")
 		}
-		roomPanels = append(roomPanels, panel(fmt.Sprintf("%s · %s · %d running", room.Name, room.Label(), count),
+		roomPanels = append(roomPanels, panel(fmt.Sprintf("%s · %s · %s", room.Name, room.Label(), room.RoleCounts()),
 			room.Priority() < 3, []any{cardText(strings.Join(lines, "\n\n"))}))
 	}
 	if hidden > 0 {
@@ -141,7 +151,7 @@ func RenderCard(state Snapshot, roomID, consoleURL string) map[string]any {
 	}
 	elements = append(elements, panel("房间与协作者", true, roomPanels))
 	modelLines := []string{}
-	for _, health := range state.Models {
+	for _, health := range models {
 		provider := health.Provider
 		if provider == "" {
 			provider = "default"
@@ -153,7 +163,7 @@ func RenderCard(state Snapshot, roomID, consoleURL string) map[string]any {
 		modelLines = append(modelLines, "0 turns (暂无样本)")
 	}
 	modelLines = append(modelLines, "普通模型：errors/turns；model_hub：出现 errors 或额度/限流/排队/重连/HTTP/timeout 信号的去重轮次/turns。仅统计已结算轮次，Running 诊断尚未入库；主动中断不计，仅等待时长不计错误。")
-	elements = append(elements, panel("模型 · 最近 24h（小时桶）", true, []any{cardText(strings.Join(modelLines, "\n\n"))}))
+	elements = append(elements, panel(modelTitle, true, []any{cardText(strings.Join(modelLines, "\n\n"))}))
 	eventLines := []string{}
 	names := make(map[string]string)
 	for _, room := range state.Rooms {
@@ -184,9 +194,16 @@ func RenderCard(state Snapshot, roomID, consoleURL string) map[string]any {
 			"text":      plain("🖥️ 打开 Web 控制台（内网）"),
 			"behaviors": []any{map[string]string{"type": "open_url", "default_url": consoleURL}}})
 	}
-	actions = append(actions, map[string]any{"tag": "button", "type": "default", "text": plain("🔄 刷新"),
-		"disabled": true, "disabled_tips": plain("预留入口：回调接入后启用"),
+	refreshText := "🔄 刷新"
+	if refreshing {
+		refreshText = "⏳ 刷新中…"
+	}
+	actions = append(actions, map[string]any{"tag": "button", "type": "default", "text": plain(refreshText),
+		"disabled":  refreshing,
 		"behaviors": []any{map[string]any{"type": "callback", "value": map[string]string{"action": "console_refresh", "room_id": roomID}}}})
+	actions = append(actions, map[string]any{"tag": "button", "type": "default", "text": plain(bucketText),
+		"disabled":  refreshing,
+		"behaviors": []any{map[string]any{"type": "callback", "value": map[string]string{"action": "console_bucket", "room_id": roomID, "bucket": nextBucket}}}})
 	elements = append(elements, map[string]any{"tag": "column_set", "flex_mode": "none", "columns": []any{
 		map[string]any{"tag": "column", "width": "weighted", "weight": 1, "elements": actions}}})
 	return map[string]any{"schema": "2.0", "config": map[string]any{"update_multi": true, "width_mode": "default"},

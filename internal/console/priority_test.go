@@ -138,7 +138,7 @@ func TestSnapshotUnresolvedFailurePersistsUntilSameRoleSuccess(t *testing.T) {
 		want  string
 	}{
 		{"worker-test", model.Failed, false, "error"},
-		{"worker-test", model.Running, false, "error"},
+		{"worker-test", model.Running, false, "need_input"},
 		{"worker-test", model.Interrupted, false, "error"},
 		{"coordinator", model.Succeeded, false, "error"},
 		{"worker-test", model.Succeeded, false, "need_input"},
@@ -250,7 +250,7 @@ func TestCardLimitFooterAndWebRetainsFullSnapshot(t *testing.T) {
 		t.Fatal("missing elastic footer", string(card))
 	}
 	local, _ := json.Marshal(RenderCard(state, "paused", "http://console.test"))
-	if !strings.Contains(string(local), "room-paused · P3") || strings.Contains(string(local), "另有") {
+	if !strings.Contains(string(local), "room-paused · ⏸️ paused") || strings.Contains(string(local), "另有") {
 		t.Fatal("local room hidden by global quota")
 	}
 	view.config.DisplayLimit = 0
@@ -278,7 +278,7 @@ func TestCardRendersEveryActiveRoomBeyondDefaultQuota(t *testing.T) {
 	if len(groups) != 14 {
 		t.Fatal("active groups truncated", len(groups))
 	}
-	for index, label := range []string{"真实群名-00 · P0 🚨 error", "真实群名-01 · P1 🙋 need_input"} {
+	for index, label := range []string{"真实群名-00 · 🚨 error", "真实群名-01 · 🙋 need_input"} {
 		group := groups[index].(map[string]any)
 		title := group["header"].(map[string]any)["title"].(map[string]string)["content"]
 		if !strings.HasPrefix(title, label) || group["expanded"] != true {

@@ -42,7 +42,7 @@ VALUES(?,'mac','claude',?,1,0,0,0,0,0,0,0,0,0)`, time.Now().Unix()/3600*3600, na
 		t.Fatal("cached name or slug fallback missing", state.Rooms)
 	}
 	foundDefault, foundEmpty := 0, 0
-	for _, health := range state.Models {
+	for _, health := range state.Models24h {
 		if health.Model == "" {
 			t.Fatal("empty model row", health)
 		}
@@ -100,7 +100,7 @@ func TestCardGroupsRolesByRealRoomNameAndOmitsVolatileFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, required := range []string{"collapsible_panel", "总控", "真实任务群 · P3 ⏸️ paused · 0 running",
+	for _, required := range []string{"collapsible_panel", "总控", "真实任务群 · ⏸️ paused · 0 running",
 		"worker-other", "coordinator", "error_rate", "open_url", "console_refresh"} {
 		if !strings.Contains(string(first), required) {
 			t.Fatal("missing card field", required)
@@ -127,5 +127,70 @@ func TestCardGroupsRolesByRealRoomNameAndOmitsVolatileFields(t *testing.T) {
 	}
 	if len(first) >= 20000 {
 		t.Fatal("sample card exceeds limit", len(first))
+	}
+}
+
+func TestRetryRunningPrecedesHistoricalFailureAndMixedCounts(t *testing.T) {
+	retry := Role{ID: "worker-retry", LastOutcome: "Failed", Turns: []Turn{{Phase: "Running"}}, Enabled: true}
+	room := Room{ID: "room", Name: "任务群", Kind: "concierge", Status: "active", Roles: []Role{retry}}
+	if retry.State() != "Running" || room.State() != "active" {
+		t.Fatal("retry falsely marked error", retry.State(), room.State())
+	}
+	for _, test := range []struct {
+		errors, running int
+		want            string
+	}{
+		{0, 0, "0 running"}, {2, 0, "2 error"}, {0, 1, "1 running"}, {2, 1, "2 error · 1 running"},
+	} {
+		room.Roles = nil
+		for range test.errors {
+			room.Roles = append(room.Roles, Role{ID: "failed", LastOutcome: "Failed"})
+		}
+		for range test.running {
+			room.Roles = append(room.Roles, retry)
+		}
+		if room.RoleCounts() != test.want {
+			t.Fatal(room.RoleCounts(), test.want)
+		}
+		card, err := json.Marshal(RenderCard(Snapshot{Rooms: []Room{room}}, "room", ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(card)
+		if !strings.Contains(text, " · "+test.want) {
+			t.Fatal("missing room counts", text)
+		}
+		for _, forbidden := range []string{"P0", "P1", "P2", "P3"} {
+			if strings.Contains(text, forbidden) {
+				t.Fatal("priority prefix leaked", text)
+			}
+		}
+		if test.running > 0 && !strings.Contains(text, "Running（上轮失败重试中）") {
+			t.Fatal("retry annotation missing")
+		}
+	}
+}
+
+func TestCardModelBucketAndLoadingActions(t *testing.T) {
+	state := Snapshot{Rooms: []Room{{ID: "room", Status: "active"}},
+		Models10m: []ModelHealth{{Model: "only-10m"}}, Models24h: []ModelHealth{{Model: "only-24h"}}}
+	for _, bucket := range []string{"10m", "24h"} {
+		for _, loading := range []bool{false, true} {
+			card := RenderCardView(state, "room", "", bucket, loading)
+			raw, _ := json.Marshal(card)
+			if !strings.Contains(string(raw), "only-"+bucket) {
+				t.Fatal("wrong models selected", string(raw))
+			}
+			elements := card["body"].(map[string]any)["elements"].([]any)
+			actions := elements[len(elements)-1].(map[string]any)["columns"].([]any)[0].(map[string]any)["elements"].([]any)
+			for _, action := range actions {
+				if action.(map[string]any)["disabled"] != loading {
+					t.Fatal("action enabled during refresh", action)
+				}
+			}
+			if strings.Contains(string(raw), "⏳ 正在刷新全部状态…") != loading {
+				t.Fatal("loading indicator missing")
+			}
+		}
 	}
 }

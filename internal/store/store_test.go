@@ -385,6 +385,32 @@ func TestBackupFailureDoesNotMigrate(t *testing.T) {
 	}
 }
 
+func TestSchemaFourUpgradeAddsEmptyMinuteBuckets(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "schema4.db")
+	database, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	ctx := context.Background()
+	if err := Migrate(ctx, database, migrations, 4, path+".empty"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`INSERT INTO model_health VALUES(0,'mac','codex','model_hub','shared',2,1,0,0,0,0,0,0,0,0)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, database, migrations, 5, path+".v4"); err != nil {
+		t.Fatal(err)
+	}
+	var count, turns int
+	if err := database.QueryRow("SELECT COUNT(*) FROM model_health_1m").Scan(&count); err != nil || count != 0 {
+		t.Fatal("fabricated minute history", count, err)
+	}
+	if err := database.QueryRow("SELECT turns FROM model_health").Scan(&turns); err != nil || turns != 2 {
+		t.Fatal("lost hourly history", turns, err)
+	}
+}
+
 func TestConcurrentSettlementAndTransactionRollback(t *testing.T) {
 	database := testStore(t)
 	if err := database.Write(context.Background(), func(transaction *Tx) error {

@@ -17,6 +17,7 @@ import (
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
+	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	"github.com/larksuite/oapi-sdk-go/v3/ws"
 )
@@ -27,6 +28,7 @@ type Adapter struct {
 	Owner        string
 	Wake         func()
 	StateChanged func()
+	CardAction   func(context.Context, *callback.CardActionTriggerEvent) (*callback.CardActionTriggerResponse, error)
 	FFmpeg       string
 	connected    atomic.Bool
 	catchup      chan struct{}
@@ -69,7 +71,7 @@ func (adapter *Adapter) WS(appID, secret string) (*ws.Client, error) {
 	}
 	ready := func() { adapter.ConnectionChanged(true) }
 	disconnected := func() { adapter.ConnectionChanged(false) }
-	handler := dispatcher.NewEventDispatcher("", "").OnP2MessageReceiveV1(adapter.Handle).OnP2ChatUpdatedV1(adapter.HandleChatUpdated)
+	handler := adapter.eventDispatcher()
 	return ws.NewClient(appID, secret, ws.WithEventHandler(handler),
 		ws.WithOnReady(ready), ws.WithOnReconnected(ready),
 		ws.WithOnReconnecting(disconnected), ws.WithOnDisconnected(disconnected),
@@ -77,6 +79,26 @@ func (adapter *Adapter) WS(appID, secret string) (*ws.Client, error) {
 			disconnected()
 			slog.Warn("Feishu WebSocket error", "error", err)
 		})), nil
+}
+
+func (adapter *Adapter) eventDispatcher() *dispatcher.EventDispatcher {
+	return dispatcher.NewEventDispatcher("", "").OnP2MessageReceiveV1(adapter.Handle).
+		OnP2ChatUpdatedV1(adapter.HandleChatUpdated).OnP2CardActionTrigger(adapter.HandleCardAction)
+}
+
+func CardToast(kind, text string) *callback.CardActionTriggerResponse {
+	return &callback.CardActionTriggerResponse{Toast: &callback.Toast{Type: kind, Content: text}}
+}
+
+func (adapter *Adapter) HandleCardAction(ctx context.Context, incoming *callback.CardActionTriggerEvent) (*callback.CardActionTriggerResponse, error) {
+	if incoming == nil || incoming.Event == nil || incoming.Event.Operator == nil ||
+		adapter.Owner == "" || incoming.Event.Operator.OpenID != adapter.Owner {
+		return CardToast("warning", "仅 Owner 可操作控制台"), nil
+	}
+	if incoming.Event.Action == nil || adapter.CardAction == nil {
+		return CardToast("warning", "控制台操作暂不可用"), nil
+	}
+	return adapter.CardAction(ctx, incoming)
 }
 
 func value(pointer *string) string {

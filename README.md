@@ -64,23 +64,23 @@ A2A v2 将控制面（`BOE-CN` 唯一）与执行节点（`BOE-CN` + `Mac`）彻
 }
 ```
 
-`console_listen` 留空则不启动；监听失败只记录日志、不终止 Hub。`console_url` 是浏览器可达的地址，总控群（concierge）的「🌐 A2A 全局控制台」置顶卡自动附带「🖥️ 打开 Web 控制台（内网）」`open_url` 按钮；按钮不携带访问口令。「🔄 刷新」预留 `console_refresh` 回调入口，暂为禁用态，不假装已接通手动刷新。
+`console_listen` 留空则不启动；监听失败只记录日志、不终止 Hub。`console_url` 是浏览器可达的地址，总控群（concierge）的「🌐 A2A 全局控制台」置顶卡自动附带「🖥️ 打开 Web 控制台（内网）」`open_url` 按钮；按钮不携带访问口令。「🔄 刷新」与「📊 切到 24h / 切回 10m」通过现有 WebSocket 的 `card.action.trigger` 回调接通，仅 Owner 可操作，详见 [控制台刷新与回调](docs/console.md)。
 
-控制台顶部展示 Hub、Nodes 在线灯和 SSE 心跳，下方为可快速筛选的 **Tasks / Coordinators / Workers / Models** 四个一等板块与最近 50 条 Events；移动端单列、桌面端双列，无前端构建链、无外部资源、无新增 Go 依赖。`/api/state` 保留原 `hub/nodes/rooms/health/events` 字段，新增 `tasks/coordinators/workers/models`。快照只查询 SQLite 只读连接及内存状态，SSE 每 2s 推送，每连接单槽队列、5s 写超时，慢客户端独立断开重连。运行计时取 `TurnStarted` 事件（缺失显示 N/A），排队计时取 Turn 创建时间；健康统计沿用小时桶，起始桶可能覆盖 24h 边界前不足一小时的数据。
+控制台顶部展示 Hub、Nodes 在线灯和 SSE 心跳，下方为可快速筛选的 **Tasks / Coordinators / Workers / Models** 四个一等板块与最近 50 条 Events；移动端单列、桌面端双列，无前端构建链、无外部资源、无新增 Go 依赖。`/api/state` 保留 `hub/nodes/rooms/health/events/tasks/coordinators/workers/models`；`models` 指向默认 `models_10m`，另提供 `models_24h`、`health_24h`。Web 支持纯本地 10m / 24h 切换。快照只查询 SQLite 只读连接及内存状态，SSE 每 2s 推送，每连接单槽队列、5s 写超时，慢客户端独立断开重连。运行计时取 `TurnStarted` 事件（缺失显示 N/A），排队计时取 Turn 创建时间；10m 按分钟桶、24h 按小时桶，起始桶分别可能覆盖边界前不足一分钟/一小时的数据。
 
 房间统一优先显示真实飞书群名（`meta.chat_name:<room_id>`），无缓存回退 `slug`，不改动目录与房间标识。建群/绑定已有群、Hub 启动、每 5 分钟校验与 `im.chat.updated_v1` 事件刷新缓存；`[SOLVED]` 改名也同时更新。读取失败保留旧缓存。Web 的 Workers 与置顶卡按房间分组，组标题展示群名、status、running 数，组内展示 coordinator 与挂载角色的节点/模型/运行态。
 
-房间展示态与原始 `rooms.status` 分离，严格排序为 **P0 🚨 error > P1 🙋 need_input > P2 🟢 active > P3 ✅ done / ⏸️ paused**；同级按 `last_activity_at` 倒序，最终按 ID 稳定排序。角色按 **Error > Running > Idle** 后按最近活动排序。`error` 表示某角色最近有效结果为 Failed 或带 `ROLE_ERROR` 的轮次，只有该角色之后成功才恢复；启动重试、普通中断或其他角色成功不清除错误。其次 `meta.room_state:<room_id>=NEED_INPUT` 属于高优活跃，即使底层已 paused；`DONE_PAUSED` 显示 done；其余按原始 active/paused 展示，closed 单独保留在 Web 尾部、不占卡片配额。人工 `/pause` 将 meta 写为 `PAUSED`，避免残留 NEED_INPUT。`last_activity_at` 是毫秒时间戳，取完整 Turn/事件历史、输入和房间最后消息的最新值，不取心跳或快照时钟。
+房间展示态与原始 `rooms.status` 分离，严格排序为 **🚨 error > 🙋 need_input > 🟢 active > ✅ done / ⏸️ paused**（内部优先级 0–3，不展示 P 前缀）；同级按 `last_activity_at` 倒序，最终按 ID 稳定排序。角色按 **Error > Running > Idle** 后按最近活动排序，但角色自身判断首先检查当前 Running：历史失败重试显示 `Running（上轮失败重试中）`，不将房间误标 error。只有未在 Running 且最近有效结果为 Failed/ROLE_ERROR 的角色才为 Error；组标题按真实人数展示 `2 error · 1 running` 等多态计数。其次 `meta.room_state:<room_id>=NEED_INPUT` 属于高优活跃，即使底层已 paused；`DONE_PAUSED` 显示 done；其余按原始 active/paused 展示，closed 单独保留在 Web 尾部、不占卡片配额。人工 `/pause` 将 meta 写为 `PAUSED`，避免残留 NEED_INPUT。`last_activity_at` 是毫秒时间戳，取完整 Turn/事件历史、输入和房间最后消息的最新值，不取心跳或快照时钟。
 
-根配置 `display_limit` 默认 8（非正数也使用默认值），仅是卡片弹性配额：全部 P0/P1/P2 必须展示，即使超限；余量按最近活动补齐 P3，尾注「另有 N 个已完工/暂停任务，见 Web 控制台」。Web/API 始终保留全量任务，普通任务群的单群卡不受全局配额影响。
+根配置 `display_limit` 默认 8（非正数也使用默认值），仅是卡片弹性配额：全部 error/need_input/active 必须展示，即使超限；余量按最近活动补齐 done/paused，尾注「另有 N 个已完工/暂停任务，见 Web 控制台」。Web/API 始终保留全量任务，普通任务群的单群卡不受全局配额影响。
 
 Models 按 `(runner, provider, model)` 跨节点聚合，空模型名归一化为 `default`（如未传 `--model` 的 Claude；不猜实际路由）。配置于 agents 但窗口内无样本的模型保留为 `0 turns (暂无样本)`。统一展示 `error_rate`：普通 provider 为 `100 × errors / turns`；`model_hub` 为 `100 × affected_turns / turns`，其中每个非中断轮次出现 `Error` 或 `quota / insufficient / HTTP 4xx-5xx / timeout / fair_share / queue / rate limit / reconnect` 任一诊断信号只计一次，重复信号不重复计分，成功但有诊断信号的轮次也计入。错误率档位为 `<5%` healthy、`5–15%` degraded、`>15%` alert；等待时长仅展示 `max_wait(s)`，不影响档位。
 
 Schema 5 增加 quota、去重异常轮次和完整采集轮次；Runner 的 `signal_version=1` 标识新版诊断采集，仅扫描错误/状态/重连事件及 stderr，禁止扫描工具输出或正常回复。主动中断不进入错误率分子或分母；绝对诊断计数仍保留。旧桶/旧 Node 的 model_hub 样本缺失新采集口径，不伪造为 0%，显示 `error_rate N/A · 采集口径不足` 与完整采集覆盖量，直到窗口内样本全部由新版采集。统计在轮次结算时入库，不将尚未结算的 Running 轮次当作成功样本。历史空 provider 仍不推断归属；升级后不支持旧版写入器回退。
 
-置顶卡使用三层刷新契约：Class 1 为节点 Ready/NotReady、房间状态/群名、角色运行态、TurnFailed、新模型异常与错误率跨档，事件唤醒后立即 Request，5s Debounce / 15s MaxWait；Class 2 为正常成功的统计微变和 Recent Events，每 5m 合刷；Class 3 对不含底部时间戳的完整业务 JSON 做 SHA-256，未变化零 PATCH，指纹持久化并保留折叠面板状态。Web SSE 仍为 2s，不受卡片合刷频率限制。
+置顶卡使用三层刷新契约：Class 1 为节点 Ready/NotReady、房间状态/群名、角色运行态、TurnFailed、新模型异常与 **10m** 错误率跨档，事件唤醒后立即 Request，5s Debounce / 15s MaxWait；Class 2 为正常成功的统计微变和 Recent Events，每 **2m** 合刷；Class 3 对不含底部时间戳的完整业务 JSON 做 SHA-256，未变化零 PATCH，指纹持久化并保留折叠面板状态。底部统一为 `最近刷新：YYYY-MM-DD HH:mm:ss 北京时间`，手动刷新绕过去重，先返回工作中卡片，再异步原位 PATCH 最新全量快照。Web SSE 仍为 2s，不受卡片合刷频率限制。
 
-房间等待输入/完成、角色错误/恢复和展示配额改变属于 Class 1；离散指纹先按房间/角色 ID 规范化，因此仅活动时间改变引起的顺序变化仍走 Class 2，不会突破 5m 合刷契约。
+房间等待输入/完成、角色错误/恢复和展示配额改变属于 Class 1；离散指纹先按房间/角色 ID 规范化，因此仅活动时间改变引起的顺序变化仍走 Class 2，不会突破 2m 合刷契约。
 
 所有端点只接受 GET：`/`、`/api/state`、`/events`、`/enter?code=...`。`console_secret` 留空允许内网直开；配置后从输入页输入口令，校验成功设置 `HttpOnly; SameSite=Strict; Path=/` 会话 Cookie，再 `302 /` 清除地址栏中的口令。这里只读，不暴露任何控制/写入接口；访问口令仍应保存在私有配置中。HTTP 适合可信内网，非可信网络请通过 HTTPS 反向代理访问，并避免代理记录 `/enter` 查询串。
 
