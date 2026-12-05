@@ -49,10 +49,11 @@ func TestCongestionTripWindowsAndCooldown(t *testing.T) {
 		window time.Duration
 	}{
 		{"queue", MetricTags{Queue: true}, 3, 60 * time.Second},
-		{"fair_share", MetricTags{FairShare: true}, 3, 60 * time.Second},
+		{"fair_share", MetricTags{FairShare: true}, 2, 30 * time.Second},
 		{"429", MetricTags{HTTP: true, StatusCode: 429}, 2, 30 * time.Second},
 		{"503", MetricTags{HTTP: true, StatusCode: 503}, 2, 30 * time.Second},
 		{"timeout", MetricTags{Timeout: true, FirstByteTimeout: true}, 2, 60 * time.Second},
+		{"slow_timeout", MetricTags{Timeout: true}, 2, 60 * time.Second},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			control, now := testController(t)

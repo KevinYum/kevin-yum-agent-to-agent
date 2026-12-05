@@ -248,9 +248,9 @@ func (control *controller) finish(ticket admission, ok bool, tags MetricTags) {
 		control.generation++
 		if tags.congestion() {
 			control.status.LastEvent = "congestion"
-			control.queueEvents = recent(control.queueEvents, now, 60*time.Second, tags.Queue || tags.FairShare, 3)
-			control.httpEvents = recent(control.httpEvents, now, 30*time.Second, tags.StatusCode == 429 || tags.StatusCode == 503, 2)
-			control.timeoutEvents = recent(control.timeoutEvents, now, 60*time.Second, tags.FirstByteTimeout, 2)
+			control.queueEvents = recent(control.queueEvents, now, 60*time.Second, tags.Queue, 3)
+			control.httpEvents = recent(control.httpEvents, now, 30*time.Second, tags.StatusCode == 429 || tags.StatusCode == 503 || tags.FairShare, 2)
+			control.timeoutEvents = recent(control.timeoutEvents, now, 60*time.Second, tags.FirstByteTimeout || tags.Timeout, 2)
 			if control.status.State == "closed" {
 				control.status.EffectiveLimit = max(1, control.status.EffectiveLimit/2)
 			}

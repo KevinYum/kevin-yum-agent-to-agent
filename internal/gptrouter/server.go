@@ -158,8 +158,10 @@ func (server *Server) attempt(writer http.ResponseWriter, incoming *http.Request
 	tags := MetricTags{Reason: ticket.reason}
 	defer func() {
 		now := server.config.Now()
-		if total := now.Sub(started); ok && total > 60*time.Second {
-			slog.Warn("GPT upstream request was slow", "provider", upstream.Provider, "status", tags.StatusCode,
+		if total := now.Sub(started); ok && total > 90*time.Second {
+			ok = false
+			tags.Timeout = true
+			slog.Warn("GPT upstream request exceeded slow limit threshold", "provider", upstream.Provider, "status", tags.StatusCode,
 				"prelude_ms", prelude.Milliseconds(), "total_ms", total.Milliseconds())
 		}
 		server.control.finish(ticket, ok, tags)
@@ -212,7 +214,7 @@ func (server *Server) attempt(writer http.ResponseWriter, incoming *http.Request
 		slog.Warn("GPT upstream rejected request", "provider", upstream.Provider, "status", response.StatusCode,
 			"retry_after", response.Header.Get("Retry-After"), "request_id", response.Header.Get("X-Request-Id"),
 			"body_snippet", string(errorBody[:min(len(errorBody), 256)]))
-		if ticket.primary && (response.StatusCode == 429 || response.StatusCode >= 500) {
+		if ticket.primary && (response.StatusCode == 429 || response.StatusCode >= 500 || tags.FairShare) {
 			return incoming.Context().Err() == nil
 		}
 		if value := response.Header.Get("Retry-After"); value != "" {

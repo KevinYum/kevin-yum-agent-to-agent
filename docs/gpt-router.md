@@ -41,7 +41,7 @@ Go `Config` 同样可以直接指定上游、参数、`Now` 时钟和 `OnMetric`
 | --- | --- |
 | `closed` | 主站在途数小于 `effectiveLimit` 才接入，其余立即 `overflow` 至 Ferry；初始上限 K=5 |
 | 单次拥塞 | `effectiveLimit=max(1,effectiveLimit/2)`，例如 `5→2→1`，清零干净计数 |
-| 集中拥塞 | 60s 内 3 次 queue/fair_share，或 30s 内 2 次 429/503，或 60s 内 2 次首字节超时，进入 `open`、有效限额置 0 |
+| 集中拥塞 | 60s 内 3 次 queue，或 30s 内 2 次 429/503/fair_share（PTU 限流错误），或 60s 内 2 次超时/超慢（含单次 >90s 次级限流错误），进入 `open`、有效限额置 0 |
 | `open` 冷却中 | 全部直接 Ferry，reason=`breaker_open`；首轮 120s，后续失败探针重开时 240s、480s、900s，上限 15m |
 | 冷却到期 | 按请求驱动进入 `half_open`，仅一条 ModelHub 探针；并发请求 `overflow` 至 Ferry，不主动发模型探测请求 |
 | 探针失败 / 成功 | 失败重新熔断；成功 `closed`、限额 1，清零重复熔断与滚动拥塞历史 |
