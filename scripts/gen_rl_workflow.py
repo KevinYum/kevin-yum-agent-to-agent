@@ -15,6 +15,8 @@ CASE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,15}\Z")
 GOLDEN_RULE = (
     "Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; "
     "derive atomic checks only from real business requirements. "
+    "Never merge rubric criteria (AF-03) or deliberately split them into padded checks "
+    "based on model scores or metrics, including during rework. "
 )
 READONLY = (
     "Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B "
@@ -125,6 +127,10 @@ def generate_workflow(
             add(
                 f"{prefix}_s12", f"{case} S1/S2 立项与题面初态", executor, [previous],
                 context + "Scope real system writes and construct task, materials and initial state. "
+                "Corpus Enrich is mandatory for authoring and hardening: use real local "
+                "external_corpus_mining/ material to build rich-format enterprise procurement "
+                "originals (.xlsx/.docx/.pdf/.eml) and multi-entity system-state interactions. "
+                "Never substitute thin cards or a few hand-written lines for business originals. "
                 "Validate the case, then freeze this case snapshot for independent review. "
                 "Do not implement S3 before its dependencies pass.",
             )
@@ -155,7 +161,9 @@ def generate_workflow(
                     "and rerun native --validate-case/tests; missing approval or mismatched hashes block S3. "
                     if shipping else "S2R is explicitly deferred; retain that fact in all evidence. "
                 ) + "For rework entry=s3 use the approved frozen S2 handoff; task changes require "
-                "returning to entry=s2. Implement equal-weight atomic rubrics and sources in task-view/, "
+                "returning to entry=s2. Ground each business check in the approved rich-format "
+                "originals (.xlsx/.docx/.pdf/.eml) sourced from external_corpus_mining/, not thin cards "
+                "or a few hand-written lines. Implement equal-weight atomic rubrics and sources in task-view/, "
                 "then freeze the case. Do not run S4 or S5 in this node.",
             )
             previous = f"{prefix}_s3"
@@ -200,7 +208,12 @@ def generate_workflow(
                 context + READONLY + f"Write only audit/aud-{auditor_number}/case-{case}/round-N/. "
                 "Independently inspect actual post-copy-back code/initial state for leakage, "
                 "defensive false positives, AF-01..AF-08 and reverse-audit Coordinator decisions "
-                "against the Golden Rule. Substantively check hardening against "
+                "against the Golden Rule. Before expensive S4/S5, verify actual rich-format "
+                "originals (.xlsx/.docx/.pdf/.eml) against real local external_corpus_mining/ material "
+                "and inspect the resulting multi-entity system writes; reject thin cards or a few "
+                "hand-written lines substituted for business originals. Inspect actual rubric edits "
+                "for score/metric-driven merging (AF-03) or deliberate splitting into padded checks, "
+                "including rework; reject either. Substantively check hardening against "
                 "rl-case-creator/references/lite-weaknesses.md Part I: real multi-entity system-state "
                 "interactions (LW-01/02/04/06/07/09), not Part II's decayed single-layer subtraction "
                 "or text-only/static-table filtering. Flag shallow business depth yellow/red before "

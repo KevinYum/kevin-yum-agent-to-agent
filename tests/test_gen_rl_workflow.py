@@ -161,6 +161,31 @@ class WorkflowGeneratorTests(unittest.TestCase):
                 self.assertIn("worker-auditor-patrol in audit/patrol/", nodes["plan"]["prompt"])
                 self.assertIn("worker-shipper to ship/", nodes["plan"]["prompt"])
 
+    def test_corpus_enrichment_and_rubric_integrity_prompts(self):
+        for mode, entry in (("release", "s2"), ("explore", "s2"),
+                            ("rework", "s2"), ("rework", "s3"), ("rework", "s4"), ("rework", "s5")):
+            with self.subTest(mode=mode, entry=entry):
+                nodes, _ = self.assert_graph(GENERATOR.generate_workflow(["NM11"], mode, entry=entry))
+                for node in nodes.values():
+                    self.assertIn("Never merge rubric criteria (AF-03)", node["prompt"])
+                    self.assertIn("deliberately split them into padded checks", node["prompt"])
+                    self.assertIn("based on model scores or metrics, including during rework", node["prompt"])
+                for stage in ("s12", "s3", "codecheck"):
+                    node = nodes.get(f"c_nm11_{stage}")
+                    if node is None:
+                        continue
+                    for required in ("external_corpus_mining/", ".xlsx", ".docx", ".pdf", ".eml",
+                                     "rich-format", "thin cards", "hand-written lines"):
+                        self.assertIn(required, node["prompt"])
+                if "c_nm11_s12" in nodes:
+                    self.assertIn("Corpus Enrich is mandatory for authoring and hardening", nodes["c_nm11_s12"]["prompt"])
+                if "c_nm11_codecheck" in nodes:
+                    audit = nodes["c_nm11_codecheck"]["prompt"]
+                    for required in ("Before expensive S4/S5", "multi-entity system writes", "Inspect actual rubric edits",
+                                     "merging (AF-03)", "deliberate splitting into padded checks",
+                                     "reject either", "Part II", "single-layer subtraction", "static-table filtering"):
+                        self.assertIn(required, audit)
+
     def test_rework_entries_have_only_the_required_chain(self):
         chains = {
             "s2": "s12 s2r s2_decide s3 s3r s3_decide s3_lock codecheck s4 s5 s5r ship_decide ship",
@@ -367,6 +392,26 @@ class WorkflowGeneratorTests(unittest.TestCase):
             self.assertIn(required, text)
         first_rule = text.split("格式铁律：", 1)[1].strip().splitlines()[0]
         self.assertIn("优先级", first_rule)
+
+    def test_playbook_claude_guidance_and_substantive_audit(self):
+        text = (ROOT / "skills/agent-to-agent/skill-playbooks/rl-case-creator.md").read_text(encoding="utf-8")
+        guidance = text.split("### 欢迎使用 Claude 与敏感词规避说明", 1)[1].split("###", 1)[0]
+        for required in ("执行角色可自由使用 Codex", "独立非 GPT", "Reviewer", "Auditor",
+                         "mac / claude / opus", "boe-cn / agy / gemini-4-neon-high", "用户反馈", "Opus 5.5",
+                         "frontier LLM", "大模型对抗", "弱模型攻防", "红队", "刷分博弈",
+                         "claude_safeguard_refusal", "企业采购业务质量核验与单据数据审计",
+                         "立即改写中性业务话术或回退到 Gemini", "绝不让误拦阻塞流程"):
+            self.assertIn(required, guidance)
+        for section in (text.split("## 2.", 1)[1].split("## 3.", 1)[0],
+                        text.split("## 4.", 1)[1].split("## 5.", 1)[0]):
+            for required in ("external_corpus_mining/", ".xlsx", ".docx", ".pdf", ".eml",
+                             "多实体系统写态", "AF-03", "拆碎注水", "单层额度减法", "静态筛选表", "S4/S5"):
+                self.assertIn(required, section)
+        self.assertIn("强制资料库丰富化（Corpus Enrich）", text)
+        patrol = re.search(r"a2a ctl timer set[^\n]+", text).group(0)
+        for required in ("--interval 15m", "external_corpus_mining/", "AF-03", "故意拆碎注水",
+                         "最终指标只作问题探针", "单向回 Coordinator 纠偏 Worker"):
+            self.assertIn(required, patrol)
 
     def test_core_reporting_guides_preserve_full_details_within_budget(self):
         source = (ROOT / "internal/reconciler/reconciler.go").read_text(encoding="utf-8")

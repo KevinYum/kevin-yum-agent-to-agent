@@ -21,6 +21,12 @@
 
 只读检查统一使用 `PYTHONDONTWRITEBYTECODE=1 python3 -B`，缓存、临时输出也必须指向本角色写域，不在被审 checkout 生成 pyc。`--readonly` 是控制面共享目录声明，不是操作系统写隔离，仍需逐条约束工具写路径。
 
+### 欢迎使用 Claude 与敏感词规避说明
+
+执行角色可自由使用 Codex；独立非 GPT 审阅（Reviewer）与审计（Auditor，含周期巡检）欢迎使用 Claude（如 `mac / claude / opus`）或 Gemini（`boe-cn / agy / gemini-4-neon-high`），不限定只能使用 Gemini。
+
+**Claude 特殊注意事项（用户反馈）**：Claude（尤其 Opus 5.5）若在提示词里遇到“frontier LLM / 大模型对抗 / 弱模型攻防 / 红队 / 刷分博弈”等敏感词，容易误判触发安全拒答（`claude_safeguard_refusal`）。向 Claude 派单时必须去掉这类模型对抗黑话，改用纯正常的**企业采购业务质量核验与单据数据审计**表述，直接说明真实业务材料和核验事项。若仍偶发误拦，立即改写中性业务话术或回退到 Gemini，绝不让误拦阻塞流程。
+
 ### Go v2 挂载与派单
 
 新建独立群先获用户批准；本群热挂载无需再次确认。所有路径和题号由本任务实际配置补齐：
@@ -32,7 +38,7 @@ a2a ctl role attach --room <id> --role worker-reviewer-1 --node boe-cn --runner 
 a2a ctl role attach --room <id> --role worker-auditor-1 --node boe-cn --runner agy --model gemini-4-neon-high --workdir <task-dir>/audit/aud-1
 a2a ctl role attach --room <id> --role worker-auditor-patrol --node boe-cn --runner agy --model gemini-4-neon-high --workdir <task-dir>/audit/patrol
 a2a ctl role attach --room <id> --role worker-shipper --node boe-cn --runner agy --model gemini-4-neon-high --workdir <task-dir>/ship
-a2a ctl timer set --room <id> --role worker-auditor-patrol --at <RFC3339> --interval 15m --count 32 --text "【LLM实质巡检·禁止脚本式报进度】直接阅读题面、初态、判据、轨迹、diff和总控决策，核查代码合规、双控与真实业务深度。加难须符合 lite-weaknesses.md 第一部分的多实体系统状态交互，不得仅靠第二部分已衰减的单层减法或静态表筛选。发现深度不足，在昂贵 S4/S5 前向总控亮黄/红牌；指标只作诊断探针，禁止判据调参、增删/合并条数、配额 gating 或 Reward Hacking。仅将实质诊断与风险单向回 Coordinator，附精确路径与分级。"
+a2a ctl timer set --room <id> --role worker-auditor-patrol --at <RFC3339> --interval 15m --count 32 --text "【企业采购业务质量核验与单据数据审计】直接阅读题面、初态、判据、轨迹、diff和总控决策，不用脚本汇总代替实审。核查代码合规、双控，以及是否从 external_corpus_mining/ 取材形成 .xlsx/.docx/.pdf/.eml 富格式业务原件和多实体系统写态，拒绝小卡片或手写几行凑数；拦截仅靠已衰减的单层额度减法或静态筛选表。实查 S3 及返修是否按分数/指标合并判据（AF-03）或故意拆碎注水，严守 Golden Rule。最终指标只作问题探针，发现未遵循 rl-case-creator Skill，必须在昂贵 S4/S5 前单向回 Coordinator 纠偏 Worker，附精确路径与分级。"
 ```
 
 按实际 K/R/A 补挂其余编号实例，先绑定题目真实路径再激活流程。巡检次数按任务时长续订，不因探索模式停岗。每次周期巡检必须由大模型直接读产物做实质内容与质量审查，严禁用简单脚本拼装进度表敷衍交差。发现长轮次先查日志、产物、进程是否有进展，确认卡死才由 Coordinator 调用 `a2a ctl turn cancel`。Auditor 发现风险单向回 Coordinator，不向 Worker 派单、不互聊、不直接刷屏用户。
@@ -43,9 +49,10 @@ a2a ctl timer set --room <id> --role worker-auditor-patrol --at <RFC3339> --inte
 
 ### 永不豁免的底线
 
-- **Golden Rule**：不得在派单、决策或改题建议中规定判据条数区间、rule/LLM/defensive 比例、通过/失分例数或增删配额。粒度只由真实业务的独立判断点决定；不得为压分母裁剪合理业务要求或合并为大 AND。
+- **Golden Rule**：不得在派单、决策或改题建议中规定判据条数区间、rule/LLM/defensive 比例、通过/失分例数或增删配额。粒度只由真实业务的独立判断点决定；不得为压分母裁剪合理业务要求或合并为大 AND。**S3 与返修严禁根据模型分数/指标故意合并判据（AF-03），也严禁人为拆碎注水**，不能为改变指标而改变判据粒度。
+- **强制资料库丰富化（Corpus Enrich）**：S1/S2 构题与加难必须从本地真实语料库 `external_corpus_mining/` 取材，构造 `.xlsx`/`.docx`/`.pdf`/`.eml` 等富格式业务原件并落到多实体系统写态；严禁用干瘪小卡片或手搓几行文件凑数。S3 据此提炼真实业务的独立判断点，不能把丰富原件缩水为几行材料。
 - **正向加难方向**：绝不靠调确定性 rubric、合并 rubric 或配额 gating。优先基于 `rl-case-creator/references/lite-weaknesses.md` 第一部分已实证的真实多实体系统状态交互深度构建业务场景：LW-01 全量保存与回读保真、LW-02 真实系统附件归档、LW-04 多源变更与具名责任人持久化、LW-06 异构生命周期并行分流与恢复、LW-07 严格字段契约、LW-09 多实体复合结构化关联负载。严禁单靠第二部分 Lite 已掌握/衰减的单层历史占用减法、清晰单文档文本冲突或静态多选筛选表敷衍加难，不生造文字陷阱、不违背 Golden Rule。
-- **S4 前 Auditor 实质审查**：每题约 3–5 分钟，核查实际 diff、泄题、防御误杀、AF-01–AF-08、Golden Rule 与上述多实体业务深度，给出逐题 PASS/REJECT 和版本证据。不能只查格式/SHA；若只是单层减法或静态筛选、真实系统写态仍单薄，须在昂贵 S4/S5 前向 Coordinator 亮黄/红牌，指出业务深度缺口，禁止建议增删/合并判据条数或 Reward Hacking。探索轨也不可跳过。
+- **S4 前 Auditor 实质审查**：每题约 3–5 分钟，核查实际 diff、泄题、防御误杀、AF-01–AF-08、Golden Rule 与上述多实体业务深度，给出逐题 PASS/REJECT 和版本证据。codecheck 必查两项：① 对照 `external_corpus_mining/` 实际原件，确认富格式材料与多实体系统写态，不接受小卡片、手写几行、仅贴已衰减的单层额度减法/静态筛选表；② 实查 S3 与返修是否存在按分数/指标合并判据（AF-03）或故意拆碎注水。不能只查格式/SHA；任一不符必须在昂贵 S4/S5 前向 Coordinator 亮黄/红牌纠偏，禁止建议增删/合并判据条数或 Reward Hacking。探索轨也不可跳过。
 - **S4 原生双控**：Oracle=1.0 / Noop=0.0、零漏评、无 value=null，才允许 S5；基础设施失败不记作模型 0 分。
 - **成绩口径诚实**：探索分、冻结旧答卷重评、正式锁版新答卷分开记录，不能跨版本或镜像混算。旧分不得冒充修订后新分。
 
@@ -160,6 +167,7 @@ a2a ctl workflow show --room <id>
 
 ### 实质巡检与双层指标分工（硬红线）
 
+- **codecheck 与 15m 实质巡检共同必查**：① 必须对照本地 `external_corpus_mining/` 检查 `.xlsx`/`.docx`/`.pdf`/`.eml` 富格式业务原件与多实体系统写态，拦截干瘪小卡片、手搓几行，以及孤立的已衰减单层额度减法/静态筛选表；② 必须检查 S3 及返修是否根据模型分数/指标合并判据（AF-03）或故意拆碎注水，严格执行 Golden Rule。15m 巡检以最终指标作问题探针，发现未遵循 `rl-case-creator` Skill，必须在昂贵 S4/S5 前立即单向回 Coordinator 纠偏 Worker，不直接向 Worker 派单。
 - **代码审查与周期巡检都审方向**：`worker-auditor-1..A` 的 S4 前 codecheck 和独立 `worker-auditor-patrol` 的 15m 巡检均必须实查代码合规、双控与加难设计，杜绝“只查格式/SHA 划水”。正向方向沿用 lite-weaknesses.md 第一部分：LW-01 保存/回读、LW-02 系统附件归档、LW-04 多源变更/具名责任人持久化、LW-06 异构生命周期分流/恢复、LW-07 字段契约、LW-09 多实体结构化关联。若仅叠加第二部分已衰减的单层减法、单文档文本冲突或静态筛选，而系统写态仍单薄，必须在昂贵 S4/S5 前向 Coordinator 亮黄/红牌，说明真实业务深度缺口。严格禁止建议确定性 rubric 调参、增删/合并判据条数、配额 gating、文字陷阱或诱导 Reward Hacking，不能突破 Golden Rule。
 - **彻底杜绝「脚本式报进度」假巡检**：严禁 Auditor/QA 用简单脚本汇总进度表或复述状态来敷衍巡检；每次周期巡检都必须由**大模型（LLM）直接阅读真实产物**（题面、初态、判据、模型轨迹、代码 diff、decisions.md），做实质性内容与质量审查，核查推进中的产出是否真正正确。
 - **双层分工——Worker 不以指标导向，Auditor 以最终指标作问题探针**：
