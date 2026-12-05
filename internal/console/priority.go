@@ -21,11 +21,11 @@ COALESCE(MAX(CASE WHEN events.kind IN ('TurnFailed','TurnSucceeded','TurnInterru
 FROM turns LEFT JOIN events ON events.turn_id=turns.turn_id AND events.room_id=turns.room_id
 LEFT JOIN alerts ON alerts.turn_id=turns.turn_id GROUP BY turns.turn_id
 ), ranked AS (
-SELECT room_id,role_id,outcome,MAX(activity_at) OVER (PARTITION BY room_id,role_id) AS last_activity_at,
+SELECT room_id,role_id,outcome,outcome_at,MAX(activity_at) OVER (PARTITION BY room_id,role_id) AS last_activity_at,
 ROW_NUMBER() OVER (PARTITION BY room_id,role_id ORDER BY (outcome!='') DESC,outcome_at DESC,outcome_order DESC,turn_order DESC) AS ranking
 FROM history
 )
-SELECT room_id,role_id,last_activity_at,outcome FROM ranked WHERE ranking=1`
+SELECT room_id,role_id,last_activity_at,outcome,outcome_at FROM ranked WHERE ranking=1`
 
 func (role Role) Running() bool {
 	for _, turn := range role.Turns {
@@ -57,10 +57,54 @@ func (role Role) State() string {
 	if role.Running() {
 		return "Running"
 	}
-	if role.Enabled && role.LastOutcome == "Failed" {
+	if role.Enabled && role.LastOutcome == "Failed" && !role.ErrorSuperseded &&
+		(role.ErrorClearedAt == 0 || role.LastOutcomeAt > role.ErrorClearedAt) {
 		return "Error"
 	}
 	return "Idle"
+}
+
+func applyWorkerErrorRecovery(room *Room) {
+	var coordSucceededAt int64
+	for _, role := range room.Roles {
+		if role.ID == "coordinator" && role.LastOutcome == "Succeeded" {
+			coordSucceededAt = role.LastOutcomeAt
+			break
+		}
+	}
+	if coordSucceededAt == 0 {
+		return
+	}
+	for i := range room.Roles {
+		role := &room.Roles[i]
+		if role.ID == "coordinator" || !role.Enabled || role.Running() || role.LastOutcome != "Failed" || role.LastOutcomeAt == 0 {
+			continue
+		}
+		if role.ErrorClearedAt > 0 && role.LastOutcomeAt <= role.ErrorClearedAt {
+			continue
+		}
+		if coordSucceededAt <= role.LastOutcomeAt {
+			continue
+		}
+		for _, sibling := range room.Roles {
+			if sibling.ID == role.ID || sibling.ID == "coordinator" || !sibling.Enabled {
+				continue
+			}
+			if sibling.LastOutcome == "Succeeded" && sibling.LastOutcomeAt > role.LastOutcomeAt {
+				role.ErrorSuperseded = true
+				break
+			}
+			for _, turn := range sibling.Turns {
+				if turn.Phase == "Running" && turn.CreatedAt > role.LastOutcomeAt {
+					role.ErrorSuperseded = true
+					break
+				}
+			}
+			if role.ErrorSuperseded {
+				break
+			}
+		}
+	}
 }
 
 func (room Room) HasActiveWork() bool {
@@ -203,6 +247,7 @@ func PrioritizeRooms(rooms []Room) []Room {
 	for index := range ordered {
 		room := &ordered[index]
 		room.Roles = append([]Role{}, room.Roles...)
+		applyWorkerErrorRecovery(room)
 		for roleIndex := range room.Roles {
 			room.Roles[roleIndex].DisplayState = room.Roles[roleIndex].State()
 		}

@@ -239,6 +239,20 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 		return command.MessageID, hub.Reconciler.Ingest(ctx, model.InboxEvent{
 			MessageID: command.MessageID, RoomID: command.Room.RoomID, SenderOpenID: hub.Config.OwnerOpenID,
 			Source: "cli", TargetRole: command.Agent.RoleID, Body: text, CallerTurnID: command.TurnID})
+	case "role clear-error":
+		if command.Room.RoomID == "" || command.Agent.RoleID == "" {
+			return nil, errors.New("room and role are required")
+		}
+		err := hub.Store.Write(ctx, func(transaction *store.Tx) error {
+			if _, err := transaction.Agent(command.Room.RoomID, command.Agent.RoleID); err != nil {
+				return err
+			}
+			return transaction.SetMeta(
+				fmt.Sprintf("error_cleared_at:%s:%s", command.Room.RoomID, command.Agent.RoleID),
+				fmt.Sprintf("%d", time.Now().UnixMilli()),
+			)
+		})
+		return "ok", err
 	case "role attach", "role detach", "role move":
 		err := hub.Store.Write(ctx, func(transaction *store.Tx) error {
 			agent := command.Agent
@@ -262,6 +276,12 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 				}
 				if found {
 					agent = existing
+					if err := transaction.SetMeta(
+						fmt.Sprintf("error_cleared_at:%s:%s", agent.RoomID, agent.RoleID),
+						fmt.Sprintf("%d", time.Now().UnixMilli()),
+					); err != nil {
+						return err
+					}
 				} else {
 					agent = DefaultAgent(agent)
 				}

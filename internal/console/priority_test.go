@@ -353,3 +353,47 @@ func TestCollapsedRoomHeaderSummarizesPriorityIncludingConcierge(t *testing.T) {
 		})
 	}
 }
+
+func TestStaleWorkerErrorSupersededByReplacementAndClearError(t *testing.T) {
+	// 1. Coordinator alone succeeding after a worker failure must NOT clear error (no replacement progress).
+	unhandled := Room{
+		ID: "room-unhandled", Kind: "task", Status: "active",
+		Roles: []Role{
+			{ID: "worker-coder", Enabled: true, LastOutcome: "Failed", LastOutcomeAt: 1000},
+			{ID: "coordinator", Enabled: true, LastOutcome: "Succeeded", LastOutcomeAt: 2000},
+		},
+	}
+	got := PrioritizeRooms([]Room{unhandled})[0]
+	if got.DisplayState != "error" {
+		t.Fatalf("expected unhandled worker error to persist, got %s", got.DisplayState)
+	}
+
+	// 2. Coordinator handles failure AND spawns a replacement worker that is Running -> stale error superseded!
+	recovering := Room{
+		ID: "room-recovering", Kind: "task", Status: "active",
+		Roles: []Role{
+			{ID: "worker-coder", Enabled: true, LastOutcome: "Failed", LastOutcomeAt: 1000},
+			{ID: "coordinator", Enabled: true, LastOutcome: "Succeeded", LastOutcomeAt: 2000},
+			{ID: "worker-coder-fix", Enabled: true, Turns: []Turn{{ID: "t2", Phase: "Running", CreatedAt: 3000}}},
+		},
+	}
+	got = PrioritizeRooms([]Room{recovering})[0]
+	if got.DisplayState != "active" {
+		t.Fatalf("expected recovering room with replacement worker to be active, got %s", got.DisplayState)
+	}
+	for _, r := range got.Roles {
+		if r.ID == "worker-coder" && r.DisplayState != "Idle" {
+			t.Fatalf("expected superseded worker-coder to be Idle, got %s", r.DisplayState)
+		}
+	}
+
+	// 3. Explicit ErrorClearedAt clears stale error, while a newer failure after ErrorClearedAt raises error again.
+	cleared := Role{ID: "worker-coder", Enabled: true, LastOutcome: "Failed", LastOutcomeAt: 1000, ErrorClearedAt: 1500}
+	if cleared.State() != "Idle" {
+		t.Fatalf("expected cleared error to be Idle, got %s", cleared.State())
+	}
+	failedAgain := Role{ID: "worker-coder", Enabled: true, LastOutcome: "Failed", LastOutcomeAt: 2000, ErrorClearedAt: 1500}
+	if failedAgain.State() != "Error" {
+		t.Fatalf("expected failure after ErrorClearedAt to be Error, got %s", failedAgain.State())
+	}
+}

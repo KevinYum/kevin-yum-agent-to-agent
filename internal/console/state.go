@@ -7,6 +7,8 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
@@ -104,20 +106,23 @@ type Room struct {
 }
 
 type Role struct {
-	LastOutcome    string `json:"last_outcome"`
-	DisplayState   string `json:"display_state"`
-	LastActivityAt int64  `json:"last_activity_at"`
-	ID             string `json:"role_id"`
-	Node           string `json:"node"`
-	Runner         string `json:"runner"`
-	Model          string `json:"model"`
-	Provider       string `json:"provider"`
-	SessionPrefix  string `json:"session_prefix"`
-	Enabled        bool   `json:"enabled"`
-	ActiveTimers   int    `json:"active_timers,omitempty"`
-	TimerInterval  int64  `json:"timer_interval,omitempty"`
-	Turns          []Turn `json:"turns"`
-	roleType       string
+	LastOutcome     string `json:"last_outcome"`
+	LastOutcomeAt   int64  `json:"last_outcome_at,omitempty"`
+	ErrorClearedAt  int64  `json:"error_cleared_at,omitempty"`
+	ErrorSuperseded bool   `json:"error_superseded,omitempty"`
+	DisplayState    string `json:"display_state"`
+	LastActivityAt  int64  `json:"last_activity_at"`
+	ID              string `json:"role_id"`
+	Node            string `json:"node"`
+	Runner          string `json:"runner"`
+	Model           string `json:"model"`
+	Provider        string `json:"provider"`
+	SessionPrefix   string `json:"session_prefix"`
+	Enabled         bool   `json:"enabled"`
+	ActiveTimers    int    `json:"active_timers,omitempty"`
+	TimerInterval   int64  `json:"timer_interval,omitempty"`
+	Turns           []Turn `json:"turns"`
+	roleType        string
 }
 
 type Turn struct {
@@ -254,15 +259,41 @@ FROM agents ORDER BY room_id,role_id`, func(rows *sql.Rows) error {
 	}
 	err = readRows(ctx, transaction, roleActivityQuery, func(rows *sql.Rows) error {
 		var roomID, roleID, outcome string
-		var activity int64
-		if err := rows.Scan(&roomID, &roleID, &activity, &outcome); err != nil {
+		var activity, outcomeAt int64
+		if err := rows.Scan(&roomID, &roleID, &activity, &outcome, &outcomeAt); err != nil {
 			return err
 		}
 		if roomIndex, ok := roomIndices[roomID]; ok {
 			room := &state.Rooms[roomIndex]
 			room.LastActivityAt = max(room.LastActivityAt, activity)
 			if roleIndex, ok := roleIndices[[2]string{roomID, roleID}]; ok {
-				room.Roles[roleIndex].LastActivityAt, room.Roles[roleIndex].LastOutcome = activity, outcome
+				room.Roles[roleIndex].LastActivityAt = activity
+				room.Roles[roleIndex].LastOutcome = outcome
+				room.Roles[roleIndex].LastOutcomeAt = outcomeAt
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return state, err
+	}
+	err = readRows(ctx, transaction, `SELECT key, value FROM meta WHERE key LIKE 'error_cleared_at:%'`, func(rows *sql.Rows) error {
+		var key, value string
+		if err := rows.Scan(&key, &value); err != nil {
+			return err
+		}
+		rest := strings.TrimPrefix(key, "error_cleared_at:")
+		roomID, roleID, ok := strings.Cut(rest, ":")
+		if !ok {
+			return nil
+		}
+		clearedAt, convErr := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+		if convErr != nil {
+			return nil
+		}
+		if roomIndex, exists := roomIndices[roomID]; exists {
+			if roleIndex, exists := roleIndices[[2]string{roomID, roleID}]; exists {
+				state.Rooms[roomIndex].Roles[roleIndex].ErrorClearedAt = clearedAt
 			}
 		}
 		return nil
