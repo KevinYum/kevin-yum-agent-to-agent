@@ -270,16 +270,12 @@ func TestConciergeResurfacePolicyGuardrails(t *testing.T) {
 			replies      int
 			want         bool
 		}{
-			{name: "restart-one-reply", replyAgo: 6 * time.Second, replies: 1},
-			{name: "restart-three-replies", replyAgo: 6 * time.Second, replies: 3},
-			{name: "restart-four-replies", replyAgo: 6 * time.Second, replies: 4, want: true},
-			{name: "no-new-reply", resurfaceAgo: 11 * time.Minute, replyAgo: 12 * time.Minute},
-			{name: "one-reply", resurfaceAgo: time.Minute, replyAgo: 6 * time.Second, replies: 1},
-			{name: "three-replies", resurfaceAgo: time.Minute, replyAgo: 6 * time.Second, replies: 3},
-			{name: "four-replies", resurfaceAgo: time.Minute, replyAgo: 6 * time.Second, replies: 4, want: true},
-			{name: "old-two-minute-cooldown", resurfaceAgo: 2*time.Minute + 10*time.Second, replyAgo: 6 * time.Second, replies: 1},
-			{name: "before-ten-minutes", resurfaceAgo: 10*time.Minute - time.Nanosecond, replyAgo: 6 * time.Second, replies: 1},
-			{name: "ten-minutes", resurfaceAgo: 10 * time.Minute, replyAgo: 6 * time.Second, replies: 1, want: true},
+			{name: "restart-one-reply", replyAgo: 6 * time.Second, replies: 1, want: true},
+			{name: "no-new-reply", resurfaceAgo: 3 * time.Minute, replyAgo: 4 * time.Minute},
+			{name: "one-reply-inside-cooldown", resurfaceAgo: time.Minute, replyAgo: 6 * time.Second, replies: 1},
+			{name: "two-replies-inside-cooldown", resurfaceAgo: time.Minute, replyAgo: 6 * time.Second, replies: 2, want: true},
+			{name: "before-two-minutes", resurfaceAgo: 2*time.Minute - time.Nanosecond, replyAgo: 6 * time.Second, replies: 1},
+			{name: "two-minutes", resurfaceAgo: 2 * time.Minute, replyAgo: 6 * time.Second, replies: 1, want: true},
 		} {
 			t.Run(room.Kind+"/"+scenario.name, func(t *testing.T) {
 				view := &consoleView{LastReplyAt: now.Add(-scenario.replyAgo), RepliesSinceResurface: scenario.replies}

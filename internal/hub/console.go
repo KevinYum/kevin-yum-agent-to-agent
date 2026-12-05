@@ -73,8 +73,8 @@ func (contract *refreshContract) request(state console.Snapshot, now time.Time) 
 
 const (
 	conciergeResurfaceQuiet    = 5 * time.Second
-	conciergeResurfaceCooldown = 10 * time.Minute
-	conciergeResurfaceReplies  = 4
+	conciergeResurfaceCooldown = 2 * time.Minute
+	conciergeResurfaceReplies  = 2
 )
 
 func conciergeCoordinatorBusy(room console.Room) bool {
@@ -99,7 +99,10 @@ func shouldResurfaceBottom(room console.Room, view *consoleView, now time.Time) 
 	if now.Sub(view.LastReplyAt) < conciergeResurfaceQuiet {
 		return false
 	}
-	return (!view.LastResurfaceAt.IsZero() && now.Sub(view.LastResurfaceAt) >= conciergeResurfaceCooldown) ||
+	if view.LastResurfaceAt.IsZero() {
+		return true
+	}
+	return now.Sub(view.LastResurfaceAt) >= conciergeResurfaceCooldown ||
 		view.RepliesSinceResurface >= conciergeResurfaceReplies
 }
 
