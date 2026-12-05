@@ -90,6 +90,40 @@ func (hub *Hub) admin(writer http.ResponseWriter, request *http.Request) {
 	_ = json.NewEncoder(writer).Encode(result)
 }
 
+func (hub *Hub) relayNotice(ctx context.Context, destRoomID string, fromRoom model.Room, msgID, text string) {
+	source := strings.TrimSpace(fromRoom.Slug)
+	for _, prefix := range []string{"[SOLVED]", "[A2A]"} {
+		if strings.HasPrefix(source, prefix) {
+			source = strings.TrimSpace(strings.TrimPrefix(source, prefix))
+		}
+	}
+	if source == "" {
+		source = fromRoom.RoomID
+	}
+	preview := strings.TrimSpace(text)
+	runes := []rune(preview)
+	if len(runes) > 600 {
+		preview = string(runes[:600]) + "…"
+	}
+	body := fmt.Sprintf("**来源**：%s（`%s`）\n\n%s", source, fromRoom.RoomID, preview)
+	payload, _ := json.Marshal(body)
+	meta, _ := json.Marshal(map[string]any{
+		"card_kind": "relay",
+		"title":     workflow.Truncate("来自 "+source, 24),
+	})
+	_ = hub.Store.Write(ctx, func(transaction *store.Tx) error {
+		return transaction.PutOutbox(model.OutboxItem{
+			OutboxID:   uuid.NewString(),
+			RoomID:     destRoomID,
+			Kind:       "status_card",
+			FeishuUUID: uuid.NewSHA1(uuid.NameSpaceOID, []byte(msgID+":relay")).String(),
+			Payload:    payload,
+			Meta:       meta,
+			State:      "pending",
+		})
+	})
+}
+
 func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 	switch command.Operation {
 	case "fleet status":
@@ -238,9 +272,20 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 		if _, err := hub.Store.Agent(ctx, room.RoomID, role); err != nil {
 			return nil, err
 		}
-		return command.MessageID, hub.Reconciler.Ingest(ctx, model.InboxEvent{
+		if err := hub.Reconciler.Ingest(ctx, model.InboxEvent{
 			MessageID: command.MessageID, RoomID: command.Room.RoomID, SenderOpenID: hub.Config.OwnerOpenID,
-			Source: "cli", TargetRole: command.Agent.RoleID, Body: text, CallerTurnID: command.TurnID})
+			Source: "cli", TargetRole: command.Agent.RoleID, Body: text, CallerTurnID: command.TurnID}); err != nil {
+			return nil, err
+		}
+		if command.Operation == "say" && command.TurnID != "" && !strings.HasPrefix(strings.TrimSpace(text), "/") {
+			if turns, turnErr := hub.Store.Turns(ctx, "WHERE turn_id=?", command.TurnID); turnErr == nil && len(turns) > 0 &&
+				turns[0].RoomID != "" && turns[0].RoomID != room.RoomID {
+				if fromRoom, roomErr := hub.Store.Room(ctx, turns[0].RoomID); roomErr == nil {
+					hub.relayNotice(ctx, room.RoomID, fromRoom, command.MessageID, text)
+				}
+			}
+		}
+		return command.MessageID, nil
 	case "role clear-error":
 		if command.Room.RoomID == "" || command.Agent.RoleID == "" {
 			return nil, errors.New("room and role are required")
@@ -593,6 +638,7 @@ func (hub *Hub) restartCommand(ctx context.Context, command Command) (any, error
 				Source: "cli", TargetRole: "coordinator", Body: body}); err != nil {
 				return nil, err
 			}
+			hub.relayNotice(ctx, concierge.RoomID, callerRoom, msgID, body)
 			return map[string]any{
 				"status":            "forwarded_to_concierge",
 				"concierge_room_id": concierge.RoomID,

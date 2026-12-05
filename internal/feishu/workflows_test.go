@@ -121,6 +121,7 @@ func TestSemanticCardsAndPreview(t *testing.T) {
 		{"task-default", "reply", "task", `"body"`, "", "💬 任务回复", "blue", false},
 		{"patrol", "reply", "task", `"body"`, `{"card_kind":"patrol","title":"worker-qa"}`, "⏱️ 定时巡检 · worker-qa", "turquoise", false},
 		{"worker-report", "reply", "task", `"body"`, `{"card_kind":"worker_report","title":"worker-exec-4"}`, "📦 Worker 上报 · worker-exec-4", "blue", false},
+		{"relay", "status_card", "concierge", `"body"`, `{"card_kind":"relay","title":"来自 研发任务"}`, "📨 跨群消息 · 来自 研发任务", "wathet", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			card := ReplyCardWithContext(json.RawMessage(test.text), test.kind, CardContext{RoomKind: test.room, Owner: "owner", Meta: json.RawMessage(test.metadata)})

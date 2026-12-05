@@ -87,12 +87,15 @@ func applyWorkerErrorRecovery(room *Room) {
 			continue
 		}
 		for _, sibling := range room.Roles {
-			if sibling.ID == role.ID || sibling.ID == "coordinator" || !sibling.Enabled {
+			if sibling.ID == role.ID || sibling.ID == "coordinator" {
 				continue
 			}
 			if sibling.LastOutcome == "Succeeded" && sibling.LastOutcomeAt > role.LastOutcomeAt {
 				role.ErrorSuperseded = true
 				break
+			}
+			if !sibling.Enabled {
+				continue
 			}
 			for _, turn := range sibling.Turns {
 				if turn.Phase == "Running" && turn.CreatedAt > role.LastOutcomeAt {

@@ -127,6 +127,8 @@ func ReplyCardWithContext(payload json.RawMessage, kind string, context CardCont
 		}
 	case kind == "status_card" && (systemTag == "waiting_node" || strings.HasSuffix(text, " is NotReady")):
 		title, color = "⚠️ 节点状态告警", "orange"
+	case cardKind == "relay":
+		title, color = "📨 跨群消息", "wathet"
 	case kind == "status_card" || cardKind == "system":
 		title, color = "⚙️ 系统回执", "grey"
 	case state == "NEED_INPUT" || cardKind == "gate":
