@@ -188,7 +188,7 @@ func TestConsoleBucketSwitchPersistsIntoAutomaticUpdates(t *testing.T) {
 	defer func() { cancel(); <-snapshots; <-cards }()
 	select {
 	case patch := <-patches:
-		if !strings.Contains(patch.content, "updated-daily-model") || !strings.Contains(patch.content, "切回 10m") {
+		if !strings.Contains(patch.content, "updated-daily-model") || !strings.Contains(patch.content, "模型 · 最近 24h（小时桶）") {
 			t.Fatal("automatic refresh forgot selection", patch)
 		}
 	case <-time.After(3 * time.Second):

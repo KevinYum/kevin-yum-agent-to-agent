@@ -182,7 +182,30 @@ func TestCardModelBucketAndLoadingActions(t *testing.T) {
 				t.Fatal("wrong models selected", string(raw))
 			}
 			elements := card["body"].(map[string]any)["elements"].([]any)
+			// Model sub-tabs live inside the Models panel (elements[2]), not the bottom global action bar.
+			modelPanel := elements[2].(map[string]any)["elements"].([]any)
+			tabs := modelPanel[0].(map[string]any)["columns"].([]any)
+			if len(tabs) != 2 {
+				t.Fatal("expected 2 model sub-tab buttons", tabs)
+			}
+			for _, col := range tabs {
+				btn := col.(map[string]any)["elements"].([]any)[0].(map[string]any)
+				val := btn["behaviors"].([]any)[0].(map[string]any)["value"].(map[string]string)
+				if btn["disabled"] != loading {
+					t.Fatalf("tab %s disabled=%v want %v", val["bucket"], btn["disabled"], loading)
+				}
+				wantType := "default"
+				if val["bucket"] == bucket {
+					wantType = "primary_filled"
+				}
+				if btn["type"] != wantType {
+					t.Fatalf("tab %s type=%v want %s", val["bucket"], btn["type"], wantType)
+				}
+			}
 			actions := elements[len(elements)-1].(map[string]any)["columns"].([]any)[0].(map[string]any)["elements"].([]any)
+			if len(actions) != 1 {
+				t.Fatal("bottom bar should only contain global refresh action when no consoleURL", actions)
+			}
 			for _, action := range actions {
 				if action.(map[string]any)["disabled"] != loading {
 					t.Fatal("action enabled during refresh", action)

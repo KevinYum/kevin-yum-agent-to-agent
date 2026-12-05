@@ -56,10 +56,8 @@ func RenderCard(state Snapshot, roomID, consoleURL string) map[string]any {
 
 func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshing bool) map[string]any {
 	models, health, modelTitle := state.Models10m, state.Health, "模型 · 最近 10 分钟"
-	nextBucket, bucketText := "24h", "📊 切到 24h"
 	if bucket == "24h" {
 		models, health, modelTitle = state.Models24h, state.Health24h, "模型 · 最近 24h（小时桶）"
-		nextBucket, bucketText = "10m", "📊 切回 10m"
 	} else {
 		bucket = "10m"
 	}
@@ -163,7 +161,27 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 		modelLines = append(modelLines, "0 turns (暂无样本)")
 	}
 	modelLines = append(modelLines, "普通模型：errors/turns；model_hub：出现 errors 或额度/限流/排队/重连/HTTP/timeout 信号的去重轮次/turns。仅统计已结算轮次，Running 诊断尚未入库；主动中断不计，仅等待时长不计错误。")
-	elements = append(elements, panel(modelTitle, true, []any{cardText(strings.Join(modelLines, "\n\n"))}))
+	tabButton := func(label, target string) map[string]any {
+		active := bucket == target
+		style := "default"
+		if active {
+			style = "primary_filled"
+		}
+		return map[string]any{
+			"tag": "button", "type": style, "size": "small", "width": "fill",
+			"text": plain(label), "disabled": refreshing,
+			"behaviors": []any{map[string]any{"type": "callback",
+				"value": map[string]string{"action": "console_bucket", "room_id": roomID, "bucket": target}}},
+		}
+	}
+	modelTabs := map[string]any{
+		"tag": "column_set", "flex_mode": "bisect", "horizontal_spacing": "8px",
+		"columns": []any{
+			map[string]any{"tag": "column", "width": "weighted", "weight": 1, "elements": []any{tabButton("10m（近10分钟）", "10m")}},
+			map[string]any{"tag": "column", "width": "weighted", "weight": 1, "elements": []any{tabButton("24h（近24小时）", "24h")}},
+		},
+	}
+	elements = append(elements, panel(modelTitle, true, []any{modelTabs, cardText(strings.Join(modelLines, "\n\n"))}))
 	eventLines := []string{}
 	names := make(map[string]string)
 	for _, room := range state.Rooms {
@@ -201,9 +219,6 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 	actions = append(actions, map[string]any{"tag": "button", "type": "default", "text": plain(refreshText),
 		"disabled":  refreshing,
 		"behaviors": []any{map[string]any{"type": "callback", "value": map[string]string{"action": "console_refresh", "room_id": roomID}}}})
-	actions = append(actions, map[string]any{"tag": "button", "type": "default", "text": plain(bucketText),
-		"disabled":  refreshing,
-		"behaviors": []any{map[string]any{"type": "callback", "value": map[string]string{"action": "console_bucket", "room_id": roomID, "bucket": nextBucket}}}})
 	elements = append(elements, map[string]any{"tag": "column_set", "flex_mode": "none", "columns": []any{
 		map[string]any{"tag": "column", "width": "weighted", "weight": 1, "elements": actions}}})
 	return map[string]any{"schema": "2.0", "config": map[string]any{"update_multi": true, "width_mode": "default"},
