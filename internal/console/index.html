@@ -102,10 +102,10 @@ document.querySelectorAll('[data-view]').forEach(button => button.addEventListen
 function agentPanel(agent) {
   const panel = element('article', 'panel' + (agent.enabled ? '' : ' disabled'));
   const header = element('div', 'spread');
-  header.append(element('h3', 'mono', agent.role_id), pill(agent.enabled ? 'Enabled' : 'Disabled', agent.enabled ? 'good' : ''));
+  header.append(element('h3', 'mono', agent.role_id), pill(agent.display_state + (agent.enabled ? '' : ' · Disabled'), agent.display_state === 'Error' ? 'bad' : agent.display_state === 'Running' ? 'good' : ''));
   const fields = element('div', 'fields');
   fields.append(field('NODE', agent.node), field('RUNNER / PROVIDER', agent.runner + ' / ' + (agent.provider || '默认')),
-    field('MODEL', agent.model), field('SESSION PREFIX', agent.session_prefix));
+    field('MODEL', agent.model), field('SESSION PREFIX', agent.session_prefix), field('LAST ACTIVITY', agent.last_activity_at ? date(agent.last_activity_at) : 'N/A'));
   panel.append(header, element('p', 'meta', (agent.task_name || agent.task_slug) + ' / ' + agent.room_id), fields);
   for (const turn of agent.turns) {
     const row = element('div', 'turn');
@@ -116,8 +116,14 @@ function agentPanel(agent) {
       element('span', '', turn.reason || '执行中'), element('span', 'turn-id mono', turn.turn_id), elapsed);
     panel.append(row);
   }
-  if (!agent.turns.length) panel.append(element('p', 'meta', '空闲 · 等待派发'));
+  if (!agent.turns.length) panel.append(element('p', 'meta', agent.display_state === 'Error' ? '未恢复错误 · 等待处理' : 'Idle · 等待派发'));
   return panel;
+}
+function roomLabel(state) {
+  return {error:'P0 🚨 error', need_input:'P1 🙋 need_input', active:'P2 🟢 active', done:'P3 ✅ done', paused:'P3 ⏸️ paused', closed:'closed'}[state] || state;
+}
+function roomTone(state) {
+  return state === 'error' ? 'bad' : state === 'need_input' ? 'warn' : state === 'active' ? 'good' : '';
 }
 function render(state) {
   snapshot = state;
@@ -136,10 +142,10 @@ function render(state) {
   list('tasks', state.tasks, task => {
     const panel = element('article', 'panel');
     const header = element('div', 'spread');
-    header.append(element('h3', '', task.name || task.slug), pill(task.status, task.status === 'active' ? 'good' : task.status === 'paused' ? 'warn' : ''));
+    header.append(element('h3', '', task.name || task.slug), pill(roomLabel(task.display_state), roomTone(task.display_state)));
     const fields = element('div', 'fields');
     fields.append(field('COORDINATOR MODEL', task.coordinator_model), field('WORKERS', task.worker_count),
-      field('ACTIVE TURNS', task.active_turns), field('LAST EVENT', task.last_event_at ? date(task.last_event_at * 1000) : 'N/A'));
+      field('ACTIVE TURNS', task.active_turns), field('LAST ACTIVITY', task.last_activity_at ? date(task.last_activity_at) : 'N/A'));
     panel.append(header, element('p', 'meta mono', task.kind + (task.persistent ? ' · persistent' : '') + ' / ' + task.room_id), fields);
     return panel;
   });
@@ -148,7 +154,7 @@ function render(state) {
     const panel = element('article', 'panel');
     const header = element('div', 'spread');
     const running = room.roles.flatMap(role => role.turns).filter(turn => turn.phase === 'Running').length;
-    header.append(element('h3', '', room.name || room.slug), pill(room.status + ' · ' + running + ' running'));
+    header.append(element('h3', '', room.name || room.slug), pill(roomLabel(room.display_state) + ' · ' + running + ' running', roomTone(room.display_state)));
     panel.append(header);
     for (const role of room.roles) panel.append(agentPanel({...role, room_id: room.room_id, task_name: room.name, task_slug: room.slug}));
     return panel;

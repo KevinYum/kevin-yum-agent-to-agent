@@ -432,6 +432,9 @@ func (reconciler *Reconciler) control(transaction *store.Tx, event model.InboxEv
 			}
 		} else if command == "/pause" {
 			room.Status = "paused"
+			if err := transaction.SetMeta("room_state:"+room.RoomID, "PAUSED"); err != nil {
+				return err
+			}
 		} else {
 			room.Status = "closed"
 		}

@@ -26,21 +26,6 @@ func panel(title string, expanded bool, elements []any) map[string]any {
 		"padding": "8px", "border": map[string]string{"color": "grey", "corner_radius": "4px"}}
 }
 
-func (role Role) State() string {
-	for _, turn := range role.Turns {
-		if turn.Phase == "Running" {
-			return "Running"
-		}
-	}
-	if len(role.Turns) > 0 {
-		return "Queued"
-	}
-	if !role.Enabled {
-		return "Disabled"
-	}
-	return "Idle"
-}
-
 func ModelMetrics(health ModelHealth) string {
 	rate := "N/A"
 	if health.ErrorRate != nil {
@@ -82,7 +67,7 @@ func RenderCard(state Snapshot, roomID, consoleURL string) map[string]any {
 		running += node.ActiveTurns
 	}
 	summary := fmt.Sprintf("**%s** · %s\n**%d running** · turns %d · errors %d\nHub PID %d · WS %t",
-		escaped(selected.Name), selected.Status, running, state.Health.Turns, state.Health.Errors, state.Hub.PID, state.Hub.WSConnected)
+		escaped(selected.Name), selected.Label(), running, state.Health.Turns, state.Health.Errors, state.Hub.PID, state.Hub.WSConnected)
 	if !state.Hub.StartedAt.IsZero() {
 		summary += " · started " + state.Hub.StartedAt.In(time.FixedZone("CST", 8*3600)).Format("01-02 15:04")
 	}
@@ -92,12 +77,29 @@ func RenderCard(state Snapshot, roomID, consoleURL string) map[string]any {
 			summary += " · since " + node.StateChangedAt.In(time.FixedZone("CST", 8*3600)).Format("01-02 15:04")
 		}
 	}
+	limit := state.DisplayLimit
+	if limit <= 0 {
+		limit = DefaultDisplayLimit
+	}
+	rooms, hidden := VisibleRooms(state.Rooms, limit)
+	if selected.Kind == "concierge" {
+		counts := [4]int{}
+		for _, room := range state.Rooms {
+			if priority := room.Priority(); priority < len(counts) {
+				counts[priority]++
+			}
+		}
+		summary += fmt.Sprintf("\nP0 🚨 error %d · P1 🙋 need_input %d · P2 🟢 active %d · P3 ✅ done / ⏸️ paused %d\ndisplay_limit %d · 活跃项全部展示",
+			counts[0], counts[1], counts[2], counts[3], limit)
+	} else {
+		rooms, hidden = PrioritizeRooms([]Room{selected}), 0
+	}
 	elements := []any{map[string]any{"tag": "column_set", "flex_mode": "none", "columns": []any{
 		map[string]any{"tag": "column", "width": "weighted", "weight": 1,
 			"background_style": "blue-50", "padding": "8px", "elements": []any{cardText(summary)}}}}}
 	roomPanels := []any{}
-	for _, room := range state.Rooms {
-		if (selected.Kind != "concierge" && room.ID != roomID) || room.Status == "closed" {
+	for _, room := range rooms {
+		if room.Status == "closed" {
 			continue
 		}
 		count := 0
@@ -112,14 +114,30 @@ func RenderCard(state Snapshot, roomID, consoleURL string) map[string]any {
 			if provider == "" {
 				provider = "default"
 			}
+			status := role.State()
+			if status == "Error" && role.Running() {
+				status += " · Running"
+			}
+			if !role.Enabled {
+				status += " · Disabled"
+			}
+			for _, turn := range role.Turns {
+				if turn.Phase == "Queued" {
+					status += " · Queued"
+					break
+				}
+			}
 			lines = append(lines, fmt.Sprintf("**%s** · %s\n%s · %s/%s · %s",
-				escaped(role.ID), role.State(), escaped(role.Node), escaped(role.Runner), escaped(provider), escaped(role.Model)))
+				escaped(role.ID), status, escaped(role.Node), escaped(role.Runner), escaped(provider), escaped(role.Model)))
 		}
 		if len(lines) == 0 {
 			lines = append(lines, "暂无挂载角色")
 		}
-		roomPanels = append(roomPanels, panel(fmt.Sprintf("%s · %s · %d running", room.Name, room.Status, count),
-			room.Status == "active", []any{cardText(strings.Join(lines, "\n\n"))}))
+		roomPanels = append(roomPanels, panel(fmt.Sprintf("%s · %s · %d running", room.Name, room.Label(), count),
+			room.Priority() < 3, []any{cardText(strings.Join(lines, "\n\n"))}))
+	}
+	if hidden > 0 {
+		roomPanels = append(roomPanels, cardText(fmt.Sprintf("另有 %d 个已完工/暂停任务，见 Web 控制台", hidden)))
 	}
 	elements = append(elements, panel("房间与协作者", true, roomPanels))
 	modelLines := []string{}

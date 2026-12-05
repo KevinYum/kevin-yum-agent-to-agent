@@ -1,10 +1,12 @@
 package hub
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/console"
@@ -16,14 +18,18 @@ type refreshContract struct {
 }
 
 func discreteFingerprint(state console.Snapshot) [32]byte {
-	fields := []any{state.Hub.PID, state.Hub.WSConnected, state.FailureRevision, state.ErrorRevision}
+	fields := []any{state.Hub.PID, state.Hub.WSConnected, state.FailureRevision, state.ErrorRevision, state.DisplayLimit}
 	for _, node := range state.Nodes {
 		fields = append(fields, []any{node.Name, node.State})
 	}
-	for _, room := range state.Rooms {
-		fields = append(fields, []any{room.ID, room.Name, room.Status})
-		for _, role := range room.Roles {
-			fields = append(fields, []any{room.ID, role.ID, role.Node, role.Runner, role.Provider, role.Model, role.Enabled, role.State()})
+	rooms := slices.Clone(state.Rooms)
+	slices.SortFunc(rooms, func(left, right console.Room) int { return cmp.Compare(left.ID, right.ID) })
+	for _, room := range rooms {
+		fields = append(fields, []any{room.ID, room.Name, room.Status, room.RoomState, room.State()})
+		roles := slices.Clone(room.Roles)
+		slices.SortFunc(roles, func(left, right console.Role) int { return cmp.Compare(left.ID, right.ID) })
+		for _, role := range roles {
+			fields = append(fields, []any{room.ID, role.ID, role.Node, role.Runner, role.Provider, role.Model, role.Enabled, role.State(), role.Running()})
 		}
 	}
 	for _, health := range state.Models {
@@ -48,7 +54,7 @@ func (hub *Hub) snapshots(ctx context.Context) error {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	view := console.New(console.Config{ReadDB: hub.Store.ReadDB, States: hub.Broker.States,
-		Connected: hub.Feishu.Connected, Started: hub.Started})
+		Connected: hub.Feishu.Connected, Started: hub.Started, DisplayLimit: hub.Config.DisplayLimit})
 	var contract refreshContract
 	hub.wakeSnapshots()
 	for {

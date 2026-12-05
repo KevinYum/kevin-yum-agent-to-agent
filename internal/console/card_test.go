@@ -38,7 +38,7 @@ VALUES(?,'mac','claude',?,1,0,0,0,0,0,0,0,0,0)`, time.Now().Unix()/3600*3600, na
 		t.Fatal(err)
 	}
 	if state.Rooms[0].Name != "真实任务群名" || state.Tasks[0].Name != "真实任务群名" || state.Workers[0].TaskName != "真实任务群名" ||
-		state.Rooms[2].Name != "room-paused" {
+		state.Rooms[1].Name != "room-paused" {
 		t.Fatal("cached name or slug fallback missing", state.Rooms)
 	}
 	foundDefault, foundEmpty := 0, 0
@@ -93,14 +93,14 @@ func TestCardGroupsRolesByRealRoomNameAndOmitsVolatileFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	state.Rooms[0].Name = "总控 <test> *name*"
-	state.Rooms[2].Name = "真实任务群"
-	state.Rooms[2].Roles = []Role{{ID: "worker-other", Node: "boe-cn", Model: "default", Runner: "agy", Enabled: true}}
+	state.Rooms[1].Name = "真实任务群"
+	state.Rooms[1].Roles = []Role{{ID: "worker-other", Node: "boe-cn", Model: "default", Runner: "agy", Enabled: true}}
 	card := RenderCard(state, "active", "http://console.test")
 	first, err := json.Marshal(card)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, required := range []string{"collapsible_panel", "总控", "真实任务群 · paused · 0 running",
+	for _, required := range []string{"collapsible_panel", "总控", "真实任务群 · P3 ⏸️ paused · 0 running",
 		"worker-other", "coordinator", "error_rate", "open_url", "console_refresh"} {
 		if !strings.Contains(string(first), required) {
 			t.Fatal("missing card field", required)

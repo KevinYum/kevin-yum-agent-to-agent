@@ -22,6 +22,10 @@ func TestRefreshClassOneDiscreteTransitionsAndExceptions(t *testing.T) {
 	changes := map[string]func(*console.Snapshot){
 		"node":        func(state *console.Snapshot) { state.Nodes[0].State = model.NotReady },
 		"room":        func(state *console.Snapshot) { state.Rooms[0].Status = "paused" },
+		"need-input":  func(state *console.Snapshot) { state.Rooms[0].RoomState = "NEED_INPUT" },
+		"done":        func(state *console.Snapshot) { state.Rooms[0].RoomState = "DONE_PAUSED" },
+		"role-error":  func(state *console.Snapshot) { state.Rooms[0].Roles[0].LastOutcome = "Failed" },
+		"limit":       func(state *console.Snapshot) { state.DisplayLimit = 4 },
 		"name":        func(state *console.Snapshot) { state.Rooms[0].Name = "新群名" },
 		"running":     func(state *console.Snapshot) { state.Rooms[0].Roles[0].Turns = []console.Turn{{Phase: "Running"}} },
 		"failed":      func(state *console.Snapshot) { state.FailureRevision++ },
@@ -53,6 +57,37 @@ func TestRefreshClassOneDiscreteTransitionsAndExceptions(t *testing.T) {
 				t.Fatal("reverse transition missing")
 			}
 		})
+	}
+}
+
+func TestRefreshActivitySortingDoesNotTriggerClassOne(t *testing.T) {
+	state := refreshState()
+	state.Rooms = append(state.Rooms, console.Room{ID: "other", Status: "active"})
+	state.Rooms[0].Roles = append(state.Rooms[0].Roles, console.Role{ID: "worker-new", Enabled: true})
+	now := time.Now()
+	var contract refreshContract
+	contract.request(state, now)
+	state.Rooms[1].LastActivityAt = now.UnixMilli()
+	state.Rooms[0].Roles[1].LastActivityAt = now.UnixMilli()
+	state.Rooms = console.PrioritizeRooms(state.Rooms)
+	if state.Rooms[0].ID != "other" || state.Rooms[1].Roles[0].ID != "worker-new" {
+		t.Fatal("fixture did not reorder")
+	}
+	if contract.request(state, now.Add(time.Second)) {
+		t.Fatal("activity-only sorting triggered Class 1")
+	}
+	state.Rooms[1].Roles[0].LastOutcome = "Failed"
+	state.Rooms = console.PrioritizeRooms(state.Rooms)
+	if !contract.request(state, now.Add(2*time.Second)) {
+		t.Fatal("unresolved error did not trigger")
+	}
+	state.Rooms[0].Roles[0].Turns = []console.Turn{{Phase: "Running"}}
+	if !contract.request(state, now.Add(3*time.Second)) {
+		t.Fatal("Error masked Running transition")
+	}
+	state.Rooms[0].Roles[0].LastOutcome = "Succeeded"
+	if !contract.request(state, now.Add(4*time.Second)) {
+		t.Fatal("recovery did not trigger")
 	}
 }
 

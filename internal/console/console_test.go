@@ -274,8 +274,8 @@ func TestFirstClassViewsAndProviderHealth(t *testing.T) {
 		task.CoordinatorModel != "test-model" || task.WorkerCount != 1 || task.ActiveTurns != 1 || task.LastEventAt == 0 {
 		t.Fatal(task)
 	}
-	if state.Tasks[2].LastEventAt != now.Add(-time.Hour).Unix() {
-		t.Fatal("last event was limited to the timeline", state.Tasks[2])
+	if state.Tasks[1].LastEventAt != now.Add(-time.Hour).Unix() {
+		t.Fatal("last event was limited to the timeline", state.Tasks[1])
 	}
 	if state.Coordinators[0].TaskSlug != "room-active" || len(state.Coordinators[0].Turns) != 2 ||
 		state.Workers[0].RoomID != "active" || state.Workers[1].RoomID != "paused" || state.Workers[1].Enabled {

@@ -28,11 +28,12 @@ const loginHTML = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta
 <h1>A2A 控制台</h1><p>只读访问 · 请输入控制台口令</p><form action="/enter" method="get"><label for="code">访问口令</label><input id="code" type="password" name="code" autocomplete="current-password" required><button type="submit">打开实时控制台</button></form></html>`
 
 type Config struct {
-	ReadDB    *sql.DB
-	States    func() map[string]model.NodeStatus
-	Connected func() bool
-	Started   time.Time
-	Secret    string
+	DisplayLimit int
+	ReadDB       *sql.DB
+	States       func() map[string]model.NodeStatus
+	Connected    func() bool
+	Started      time.Time
+	Secret       string
 }
 
 type Console struct {
@@ -43,6 +44,9 @@ type Console struct {
 }
 
 func New(config Config) *Console {
+	if config.DisplayLimit <= 0 {
+		config.DisplayLimit = DefaultDisplayLimit
+	}
 	mac := hmac.New(sha256.New, []byte(config.Secret))
 	mac.Write([]byte("a2a-console-cookie-v1"))
 	return &Console{config: config, cookie: hex.EncodeToString(mac.Sum(nil)),

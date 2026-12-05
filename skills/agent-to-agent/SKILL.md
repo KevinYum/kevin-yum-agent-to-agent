@@ -29,6 +29,7 @@ description: Coordinate multi-role engineering tasks and persistent Devbox conci
    - **基础异常保护**：单轮墙钟超时（Coordinator 默认 15m、Worker 默认 30m，超时 `StopGroup` 清理整组）、失败附带 stderr 摘要、损坏/过期会话（`session/conversation/thread not found`）自动置 `ClearSession=true` 下轮自愈、`BudgetExceeded` 防无限互踢、剥离 `NEXT_TARGET` 后防空卡兜底。
    - **模型健康监测（仅观测不自动切模型）**：按 `(runner, provider, model)` 记录 24h `turns / errors / http / timeout / max_wait(s)`，统一以 `error_rate` 展示；普通模型为 errors/turns，`model_hub` 为出现 errors 或 quota/insufficient/限流/排队/重连/HTTP/timeout 的去重非中断轮次/turns。旧 model_hub 样本缺失新版采集口径时标 N/A 与覆盖量，不伪装 0%；无样本配置显式显示 `0 turns (暂无样本)`，默认模型显示 `default`。
    - **控制台卡片**：群名优先读取真实飞书名缓存；Worker 与 coordinator 按任务群分组。离散态/新异常/错误率跨档触发 5s Debounce / 15s MaxWait，正常统计和事件滚动每 5m 合刷，无业务变化零 PATCH。保留内网 Web 跳转与禁用的手动刷新预留入口。
+   - **展示优先级与配额**：房间 P0 error > P1 need_input > P2 active > P3 done/paused，同级最近活动优先；角色 Error > Running > Idle 后按最近活动排序。NEED_INPUT 属于高优活跃，DONE_PAUSED 才是完成待验收；未恢复失败/ROLE_ERROR 仅在同角色之后成功才清除。Hub 根配置 `display_limit` 默认 8，所有 P0/P1/P2 永不截断，仅用余量展示 P3，省略数指向全量 Web。人工 `/pause` 清除旧等待 meta；只有活动重排不触发高频卡片更新。
    - **待拍板与完结提醒**：`NEED_INPUT` / `DONE_PAUSED` / `ROLE_ERROR` 自动原生 `@owner`；非 persistent 群 `DONE_PAUSED` 前置 `[SOLVED]`，恢复 active 时自动移除。
 4. **群内快捷命令（零大模型秒回）**
    - 直接发文字 / 🎤 语音 → `coordinator`

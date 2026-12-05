@@ -70,6 +70,30 @@ func setup(t *testing.T, budget int) *harness {
 	return &harness{reconciler: reconciler, database: database, transport: transport, server: server, ctx: ctx}
 }
 
+func TestManualPauseClearsStaleNeedInputAndDoneState(t *testing.T) {
+	for _, previous := range []string{"NEED_INPUT", "DONE_PAUSED"} {
+		t.Run(previous, func(t *testing.T) {
+			test := setup(t, 0)
+			if err := test.database.Write(test.ctx, func(transaction *store.Tx) error {
+				if err := transaction.SetMeta("room_state:room", previous); err != nil {
+					return err
+				}
+				var jobs []job
+				return test.reconciler.control(transaction, model.InboxEvent{RoomID: "room", MessageID: "manual-pause", Body: "/pause"}, &jobs)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var status, state string
+			if err := test.database.ReadDB.QueryRow("SELECT status,(SELECT value FROM meta WHERE key='room_state:room') FROM rooms WHERE room_id='room'").Scan(&status, &state); err != nil {
+				t.Fatal(err)
+			}
+			if status != "paused" || state != "PAUSED" {
+				t.Fatal("manual pause retained automatic wait state", status, state)
+			}
+		})
+	}
+}
+
 func await(t *testing.T, check func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)

@@ -32,6 +32,7 @@ type Config struct {
 	ConsoleListen  string `json:"console_listen"`
 	ConsoleURL     string `json:"console_url"`
 	ConsoleSecret  string `json:"console_secret"`
+	DisplayLimit   int    `json:"display_limit"`
 	CertFile       string `json:"cert_file"`
 	KeyFile        string `json:"key_file"`
 	AppID          string `json:"app_id"`
@@ -264,7 +265,7 @@ func (hub *Hub) Run(ctx context.Context) error {
 	}
 	if hub.Config.ConsoleListen != "" {
 		view := console.New(console.Config{ReadDB: hub.Store.ReadDB, States: hub.Broker.States,
-			Connected: hub.Feishu.Connected, Started: hub.Started, Secret: hub.Config.ConsoleSecret})
+			Connected: hub.Feishu.Connected, Started: hub.Started, Secret: hub.Config.ConsoleSecret, DisplayLimit: hub.Config.DisplayLimit})
 		group.Go(func() error {
 			if err := view.Run(ctx, hub.Config.ConsoleListen); err != nil {
 				slog.Warn("Console HTTP server stopped", "error", err)

@@ -11,6 +11,7 @@ import (
 )
 
 type Snapshot struct {
+	DisplayLimit    int           `json:"display_limit"`
 	At              time.Time     `json:"at"`
 	Hub             HubState      `json:"hub"`
 	Nodes           []Node        `json:"nodes"`
@@ -26,6 +27,9 @@ type Snapshot struct {
 }
 
 type Task struct {
+	RoomState        string `json:"room_state"`
+	DisplayState     string `json:"display_state"`
+	LastActivityAt   int64  `json:"last_activity_at"`
 	RoomID           string `json:"room_id"`
 	Slug             string `json:"slug"`
 	Name             string `json:"name"`
@@ -71,25 +75,31 @@ type Node struct {
 }
 
 type Room struct {
-	ID         string `json:"room_id"`
-	Slug       string `json:"slug"`
-	Name       string `json:"name"`
-	Kind       string `json:"kind"`
-	Status     string `json:"status"`
-	Persistent bool   `json:"persistent"`
-	Roles      []Role `json:"roles"`
+	RoomState      string `json:"room_state"`
+	DisplayState   string `json:"display_state"`
+	LastActivityAt int64  `json:"last_activity_at"`
+	ID             string `json:"room_id"`
+	Slug           string `json:"slug"`
+	Name           string `json:"name"`
+	Kind           string `json:"kind"`
+	Status         string `json:"status"`
+	Persistent     bool   `json:"persistent"`
+	Roles          []Role `json:"roles"`
 }
 
 type Role struct {
-	ID            string `json:"role_id"`
-	Node          string `json:"node"`
-	Runner        string `json:"runner"`
-	Model         string `json:"model"`
-	Provider      string `json:"provider"`
-	SessionPrefix string `json:"session_prefix"`
-	Enabled       bool   `json:"enabled"`
-	Turns         []Turn `json:"turns"`
-	roleType      string
+	LastOutcome    string `json:"last_outcome"`
+	DisplayState   string `json:"display_state"`
+	LastActivityAt int64  `json:"last_activity_at"`
+	ID             string `json:"role_id"`
+	Node           string `json:"node"`
+	Runner         string `json:"runner"`
+	Model          string `json:"model"`
+	Provider       string `json:"provider"`
+	SessionPrefix  string `json:"session_prefix"`
+	Enabled        bool   `json:"enabled"`
+	Turns          []Turn `json:"turns"`
+	roleType       string
 }
 
 type Turn struct {
@@ -177,7 +187,8 @@ func (console *Console) snapshot(ctx context.Context) (Snapshot, error) {
 	defer cancel()
 	now := time.Now()
 	state := Snapshot{
-		At: now,
+		DisplayLimit: console.config.DisplayLimit,
+		At:           now,
 		Hub: HubState{PID: os.Getpid(), StartedAt: console.config.Started,
 			Uptime: max(0, now.Sub(console.config.Started).Seconds()), WSConnected: console.config.Connected()},
 		Nodes: []Node{}, Rooms: []Room{}, Events: []Event{},
@@ -191,10 +202,11 @@ func (console *Console) snapshot(ctx context.Context) (Snapshot, error) {
 	defer transaction.Rollback()
 	roomIndices := make(map[string]int)
 	err = readRows(ctx, transaction, `SELECT room_id,slug,kind,status,persistent,
-COALESCE(NULLIF(trim((SELECT value FROM meta WHERE key='chat_name:'||room_id)),''),slug)
+COALESCE(NULLIF(trim((SELECT value FROM meta WHERE key='chat_name:'||room_id)),''),slug),
+COALESCE((SELECT value FROM meta WHERE key='room_state:'||room_id),''),last_seen_create_time
 FROM rooms ORDER BY room_id`, func(rows *sql.Rows) error {
 		room := Room{Roles: []Role{}}
-		if err := rows.Scan(&room.ID, &room.Slug, &room.Kind, &room.Status, &room.Persistent, &room.Name); err != nil {
+		if err := rows.Scan(&room.ID, &room.Slug, &room.Kind, &room.Status, &room.Persistent, &room.Name, &room.RoomState, &room.LastActivityAt); err != nil {
 			return err
 		}
 		roomIndices[room.ID] = len(state.Rooms)
@@ -217,6 +229,44 @@ FROM agents ORDER BY room_id,role_id`, func(rows *sql.Rows) error {
 			room := &state.Rooms[index]
 			roleIndices[[2]string{roomID, role.ID}] = len(room.Roles)
 			room.Roles = append(room.Roles, role)
+		}
+		return nil
+	})
+	if err != nil {
+		return state, err
+	}
+	err = readRows(ctx, transaction, roleActivityQuery, func(rows *sql.Rows) error {
+		var roomID, roleID, outcome string
+		var activity int64
+		if err := rows.Scan(&roomID, &roleID, &activity, &outcome); err != nil {
+			return err
+		}
+		if roomIndex, ok := roomIndices[roomID]; ok {
+			room := &state.Rooms[roomIndex]
+			room.LastActivityAt = max(room.LastActivityAt, activity)
+			if roleIndex, ok := roleIndices[[2]string{roomID, roleID}]; ok {
+				room.Roles[roleIndex].LastActivityAt, room.Roles[roleIndex].LastOutcome = activity, outcome
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return state, err
+	}
+	err = readRows(ctx, transaction, `SELECT room_id,COALESCE(NULLIF(target_role,''),'coordinator'),MAX(created_at)
+FROM inbox_events GROUP BY room_id,COALESCE(NULLIF(target_role,''),'coordinator')`, func(rows *sql.Rows) error {
+		var roomID, roleID string
+		var activity int64
+		if err := rows.Scan(&roomID, &roleID, &activity); err != nil {
+			return err
+		}
+		if roomIndex, ok := roomIndices[roomID]; ok {
+			room := &state.Rooms[roomIndex]
+			room.LastActivityAt = max(room.LastActivityAt, activity)
+			if roleIndex, ok := roleIndices[[2]string{roomID, roleID}]; ok {
+				role := &room.Roles[roleIndex]
+				role.LastActivityAt = max(role.LastActivityAt, activity)
+			}
 		}
 		return nil
 	})
@@ -322,13 +372,18 @@ FROM model_health WHERE hour>=? AND hour<=? GROUP BY runner,provider,model_name 
 			return err
 		}
 		lastEvents[roomID] = at
+		if roomIndex, ok := roomIndices[roomID]; ok {
+			state.Rooms[roomIndex].LastActivityAt = max(state.Rooms[roomIndex].LastActivityAt, at*1000)
+		}
 		return nil
 	})
 	if err != nil {
 		return state, err
 	}
+	state.Rooms = PrioritizeRooms(state.Rooms)
 	for _, room := range state.Rooms {
 		task := Task{RoomID: room.ID, Slug: room.Slug, Name: room.Name, Kind: room.Kind, Status: room.Status,
+			RoomState: room.RoomState, DisplayState: room.DisplayState, LastActivityAt: room.LastActivityAt,
 			Persistent: room.Persistent, LastEventAt: lastEvents[room.ID]}
 		for _, role := range room.Roles {
 			view := AgentView{RoomID: room.ID, TaskSlug: room.Slug, TaskName: room.Name, Role: role}
