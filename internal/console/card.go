@@ -22,8 +22,18 @@ func escaped(content string) string {
 
 func panel(title string, expanded bool, elements []any) map[string]any {
 	return map[string]any{"tag": "collapsible_panel", "expanded": expanded,
-		"header": map[string]any{"title": plain(title)}, "elements": elements,
-		"padding": "8px", "border": map[string]string{"color": "grey", "corner_radius": "4px"}}
+		"header": map[string]any{
+			"title": plain(title),
+			"icon": map[string]string{
+				"tag":   "standard_icon",
+				"token": "down-small-ccm_outlined",
+				"size":  "16px 16px",
+			},
+			"icon_position":       "right",
+			"icon_expanded_angle": -180,
+		},
+		"elements": elements,
+		"padding":  "8px", "border": map[string]string{"color": "grey", "corner_radius": "4px"}}
 }
 
 func modelLabel(health ModelHealth) string {
@@ -165,7 +175,7 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 	elements := []any{map[string]any{"tag": "column_set", "flex_mode": "none", "columns": []any{
 		map[string]any{"tag": "column", "width": "weighted", "weight": 1,
 			"background_style": "blue-50", "padding": "8px", "elements": []any{cardText(summary)}}}}}
-	roomPanels := []any{}
+	roomLines := []string{}
 	for _, room := range rooms {
 		if room.Status == "closed" {
 			continue
@@ -176,35 +186,42 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 			if status == "Idle" && !role.Queued() {
 				continue
 			}
-			if role.Running() && role.LastOutcome == "Failed" {
-				status = "Running（上轮失败重试中）"
+			tag := ""
+			if status == "Error" {
+				tag = "Error · "
+			} else if role.Running() && role.LastOutcome == "Failed" {
+				tag = "重试中 · "
 			} else if status == "Idle" && role.Queued() {
-				status = "Queued"
+				tag = "Queued · "
 			} else if role.Running() && role.Queued() {
-				status += " · Queued"
+				tag = "Running/Queued · "
 			}
-			activeLines = append(activeLines, fmt.Sprintf("**%s** · %s · %s",
-				escaped(role.ID), status, escaped(role.Model)))
+			activeLines = append(activeLines, fmt.Sprintf("<font color='grey'>　└ %s · %s%s</font>",
+				escaped(role.ID), tag, escaped(role.Model)))
 		}
-		header := fmt.Sprintf("%s %s", room.Icon(), room.Name)
-		if rc := room.RoleCounts(); rc != "" {
-			header += " · " + rc
+		rc := room.RoleCounts()
+		var line string
+		if room.Priority() >= 3 {
+			line = fmt.Sprintf("<font color='grey'>%s %s</font>", room.Icon(), escaped(room.Name))
+		} else {
+			line = fmt.Sprintf("%s **%s**", room.Icon(), escaped(room.Name))
+		}
+		if rc != "" {
+			line += " · " + rc
 		}
 		if len(activeLines) > 0 {
-			roomPanels = append(roomPanels, panel(header, false, []any{cardText(strings.Join(activeLines, "\n"))}))
-		} else {
-			line := fmt.Sprintf("%s **%s**", room.Icon(), escaped(room.Name))
-			if rc := room.RoleCounts(); rc != "" {
-				line += " · " + rc
-			}
-			roomPanels = append(roomPanels, cardText(line))
+			line += "\n" + strings.Join(activeLines, "\n")
 		}
+		roomLines = append(roomLines, line)
 	}
-	if len(roomPanels) == 0 {
+	roomPanels := []any{}
+	if len(roomLines) == 0 {
 		roomPanels = append(roomPanels, cardText("暂无活跃任务"))
+	} else {
+		roomPanels = append(roomPanels, cardText(strings.Join(roomLines, "\n")))
 	}
 	if hidden > 0 {
-		roomPanels = append(roomPanels, cardText(fmt.Sprintf("另有 %d 个已完工/暂停任务，见 Web 控制台", hidden)))
+		roomPanels = append(roomPanels, cardText(fmt.Sprintf("<font color='grey'>另有 %d 个已完工/暂停任务，见 Web 控制台</font>", hidden)))
 	}
 	roomSummary := []string{}
 	for priority, icon := range []string{"🚨", "🙋", "🟢"} {

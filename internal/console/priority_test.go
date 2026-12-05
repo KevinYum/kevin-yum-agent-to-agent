@@ -270,7 +270,7 @@ func TestCardLimitFooterAndWebRetainsFullSnapshot(t *testing.T) {
 		t.Fatal("missing elastic footer", string(card))
 	}
 	local, _ := json.Marshal(RenderCard(state, "paused", "http://console.test"))
-	if !strings.Contains(string(local), "⏸️ **room-paused**") || strings.Contains(string(local), "另有") {
+	if !strings.Contains(string(local), "⏸️ room-paused") || strings.Contains(string(local), "另有") {
 		t.Fatal("local room hidden by global quota", string(local))
 	}
 	view.config.DisplayLimit = 0
@@ -298,27 +298,22 @@ func TestCardRendersEveryActiveRoomBeyondDefaultQuota(t *testing.T) {
 	state.Rooms = append(state.Rooms, Room{ID: "done", Name: "已完成任务", Kind: "task", Status: "paused", RoomState: "DONE_PAUSED"})
 	card := RenderCard(state, "concierge", "http://console.test")
 	groups := card["body"].(map[string]any)["elements"].([]any)[1].(map[string]any)["elements"].([]any)
-	// 12 task rooms (concierge itself omitted since it has no active worker) + 1 omitted footer = 13.
-	if len(groups) != 13 {
-		t.Fatal("active/idle groups truncated", len(groups))
+	// Flat uniform markdown list (12 task rooms, zero nested collapsible boxes) + 1 omitted footer = 2 elements.
+	if len(groups) != 2 {
+		t.Fatal("expected flat room list + footer", len(groups))
 	}
-	errGroup := groups[0].(map[string]any)
-	if errGroup["tag"] != "collapsible_panel" || errGroup["expanded"] != false ||
-		!strings.HasPrefix(errGroup["header"].(map[string]any)["title"].(map[string]string)["content"], "🚨 真实群名-00 · 1 error") {
-		t.Fatal("error room panel wrong", errGroup)
+	body := groups[0].(map[string]any)["content"].(string)
+	for _, want := range []string{"🚨 **真实群名-00** · 1 error", "worker-error", "🙋 **真实群名-01**", "🟢 **真实群名-02** · 1 running", "worker-run"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in flat room list:\n%s", want, body)
+		}
 	}
-	// Need-input rooms (both explicit NEED_INPUT and idle-waiting task rooms) precede active running room.
-	if groups[1].(map[string]any)["tag"] != "markdown" || !strings.Contains(groups[1].(map[string]any)["content"].(string), "🙋 **真实群名-") {
-		t.Fatal("need_input compact line wrong", groups[1])
+	if strings.Index(body, "真实群名-00") > strings.Index(body, "真实群名-01") ||
+		strings.Index(body, "真实群名-01") > strings.Index(body, "真实群名-02") {
+		t.Fatalf("priority order violated:\n%s", body)
 	}
-	// Active running room (index 2 in fixture) comes after all need_input rooms (1 error + 10 need_input = index 11).
-	runGroup := groups[11].(map[string]any)
-	if runGroup["tag"] != "collapsible_panel" || runGroup["expanded"] != false ||
-		!strings.HasPrefix(runGroup["header"].(map[string]any)["title"].(map[string]string)["content"], "🟢 真实群名-02 · 1 running") {
-		t.Fatal("active running panel wrong", runGroup)
-	}
-	if groups[12].(map[string]any)["content"] != "另有 1 个已完工/暂停任务，见 Web 控制台" {
-		t.Fatal("wrong omission count")
+	if !strings.Contains(groups[1].(map[string]any)["content"].(string), "另有 1 个已完工/暂停任务，见 Web 控制台") {
+		t.Fatal("wrong omission count", groups[1])
 	}
 }
 

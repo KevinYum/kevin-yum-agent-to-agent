@@ -110,7 +110,7 @@ func TestCardGroupsRolesByRealRoomNameAndOmitsVolatileFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, required := range []string{"collapsible_panel", "🟢 真实任务群 · 1 running",
+	for _, required := range []string{"collapsible_panel", "down-small-ccm_outlined", "🟢 **真实任务群** · 1 running",
 		"worker-active", "open_url", "console_refresh"} {
 		if !strings.Contains(string(first), required) {
 			t.Fatal("missing card field", required)
@@ -123,8 +123,8 @@ func TestCardGroupsRolesByRealRoomNameAndOmitsVolatileFields(t *testing.T) {
 	}
 	elements := card["body"].(map[string]any)["elements"].([]any)
 	groups := elements[1].(map[string]any)["elements"].([]any)
-	if len(groups) != 1 || !strings.Contains(groups[0].(map[string]any)["elements"].([]any)[0].(map[string]any)["content"].(string), "worker-active") {
-		t.Fatal("expected only task room with active worker, omitting idle concierge and idle roles", groups)
+	if len(groups) != 1 || groups[0].(map[string]any)["tag"] != "markdown" || !strings.Contains(groups[0].(map[string]any)["content"].(string), "worker-active") {
+		t.Fatal("expected flat uniform room list without nested box, omitting idle concierge and idle roles", groups)
 	}
 	state.At = state.At.Add(time.Hour)
 	state.Hub.Uptime += 3600
@@ -174,7 +174,7 @@ func TestRetryRunningPrecedesHistoricalFailureAndMixedCounts(t *testing.T) {
 				t.Fatal("priority prefix leaked", text)
 			}
 		}
-		if test.running > 0 && !strings.Contains(text, "Running（上轮失败重试中）") {
+		if test.running > 0 && !strings.Contains(text, "重试中") {
 			t.Fatal("retry annotation missing")
 		}
 	}
