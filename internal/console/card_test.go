@@ -261,8 +261,8 @@ func TestCardRefreshKeepsEveryPanelCollapsed(t *testing.T) {
 					}
 				}
 				check(card)
-				if panels < 4 {
-					t.Fatal("fixture must cover top-level panels and room subpanels", panels)
+				if panels != 3 {
+					t.Fatal("expected exactly 3 top-level collapsible panels without nested room boxes", panels)
 				}
 				elements := card["body"].(map[string]any)["elements"].([]any)
 				modelTitle := elements[2].(map[string]any)["header"].(map[string]any)["title"].(map[string]string)["content"]
