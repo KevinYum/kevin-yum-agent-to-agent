@@ -16,6 +16,15 @@ import (
 
 const Help = "/help /status /workflow /approve [step] /solved /retry <step> [reason] /skip <step> /cancel <role> [reason] /new /pause /resume /stop /close /worker <message> /worker-<name> <message>"
 
+func WorkerMessage(text string) (role, body string) {
+	text = strings.TrimSpace(text)
+	fields := strings.Fields(text)
+	if len(fields) == 0 || (fields[0] != "/worker" && !strings.HasPrefix(fields[0], "/worker-")) {
+		return "", text
+	}
+	return strings.TrimPrefix(fields[0], "/"), strings.TrimSpace(strings.TrimPrefix(text, fields[0]))
+}
+
 func (reconciler *Reconciler) controls(transaction *store.Tx, jobs *[]job) error {
 	inputs, err := transaction.PendingInbox()
 	if err != nil {
@@ -107,24 +116,28 @@ func (reconciler *Reconciler) controls(transaction *store.Tx, jobs *[]job) error
 				return err
 			}
 		default:
-			fields := strings.Fields(body)
-			if len(fields) == 0 || (fields[0] != "/worker" && !strings.HasPrefix(fields[0], "/worker-")) {
+			role, text := WorkerMessage(body)
+			if role == "" {
 				continue
 			}
-			role := strings.TrimPrefix(fields[0], "/")
 			agent, err := transaction.Agent(event.RoomID, role)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
-			text := strings.TrimSpace(strings.TrimPrefix(body, fields[0]))
 			if err != nil || !agent.Enabled || text == "" {
 				if err := notice(transaction, event.RoomID, event.MessageID, "status_card", "command", "Worker unavailable or message missing"); err != nil {
 					return err
 				}
-				if err := transaction.InputState([]string{event.MessageID}, "committed", ""); err != nil {
-					return err
+			} else {
+				err := reconciler.dispatch(transaction, model.Turn{TurnID: event.MessageID, RoomID: event.RoomID, RoleID: role,
+					CauseID: event.MessageID, ParentTurnID: event.CallerTurnID, Trigger: "dispatch", Prompt: text})
+				if err != nil {
+					if err := notice(transaction, event.RoomID, event.MessageID, "status_card", "command", err.Error()); err != nil {
+						return err
+					}
 				}
-			} else if _, err := transaction.Exec("UPDATE inbox_events SET target_role=?,body=? WHERE message_id=?", role, text, event.MessageID); err != nil {
+			}
+			if err := transaction.InputState([]string{event.MessageID}, "committed", ""); err != nil {
 				return err
 			}
 		}

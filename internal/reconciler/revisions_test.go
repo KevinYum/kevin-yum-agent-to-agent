@@ -3,6 +3,7 @@ package reconciler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -78,11 +79,12 @@ func TestRevisionHoldsCommitAndRunningSettlement(t *testing.T) {
 	if h.workflow().State.Nodes["edit"].Status != model.NodeRunning {
 		t.Fatal("committed frontier did not resume")
 	}
-	for _, key := range []string{"workflow_rev:room:default", "workflow_rev_history:room:default"} {
-		data, err := h.database.Meta(context.Background(), key)
-		if err != nil || !strings.Contains(data, "updated task") {
-			t.Fatal("missing durable audit", data, err)
-		}
+	data, err := h.database.Meta(context.Background(), "workflow_rev_history:room:default")
+	if err != nil || !strings.Contains(data, "updated task") {
+		t.Fatal("missing durable audit", data, err)
+	}
+	if data, err := h.database.Meta(context.Background(), "workflow_rev:room:default"); err != nil || data != "" {
+		t.Fatal("applied proposal still present", data, err)
 	}
 	var events int
 	if err := h.database.ReadDB.QueryRow("SELECT COUNT(*) FROM events WHERE kind='WorkflowRevised'").Scan(&events); err != nil || events != 1 {
@@ -151,6 +153,9 @@ func TestRevisionDiscardAndCompletionDeferral(t *testing.T) {
 			if err := h.revise(model.WorkflowSpec{}, -1, "", true); err != nil {
 				t.Fatal(err)
 			}
+			if data, err := h.database.Meta(context.Background(), "workflow_rev:room:default"); err != nil || data != "" {
+				t.Fatal("discarded proposal still present", data, err)
+			}
 			h.tick()
 			spec = h.workflow().Spec
 			spec.Title = "new stage description"
@@ -185,6 +190,147 @@ func TestRevisionDiscardAndCompletionDeferral(t *testing.T) {
 				t.Fatal("done revision accepted", err)
 			}
 		})
+	}
+}
+
+// Revision approval must use the same final-gate acceptance path as ordinary approval.
+func TestRevisionFinalGateAcceptance(t *testing.T) {
+	for _, checkpoint := range []bool{false, true} {
+		t.Run(fmt.Sprint("checkpoint=", checkpoint), func(t *testing.T) {
+			h := newWorkflowHarness(t, model.WorkflowSpec{Checkpoint: checkpoint,
+				Nodes: []model.WorkflowNode{{ID: "gate", Role: "coordinator", HumanGate: true}}})
+			if err := h.command("activate", ""); err != nil {
+				t.Fatal(err)
+			}
+			h.tick()
+			h.finish("gate", model.Succeeded, "Exact", "", "ready for acceptance")
+			spec := h.workflow().Spec
+			spec.Title = "revised title"
+			if err := h.revise(spec, 0, "gate", false); err != nil {
+				t.Fatal(err)
+			}
+			before := len(h.outbox("reply"))
+			if err := h.command("approve", "gate"); err != nil {
+				t.Fatal(err)
+			}
+			wf := h.workflow()
+			if wf.Status != model.WorkflowDone || wf.State.Revision != 1 || wf.State.PendingRevision != nil {
+				t.Fatal(wf)
+			}
+			h.write(func(tx *store.Tx) error {
+				state, err := tx.SolveState("room")
+				roomState, metaErr := tx.Meta("room_state:room")
+				if err != nil || metaErr != nil || state.Solved == checkpoint || (roomState == "SOLVED") == checkpoint {
+					t.Fatal(state, roomState, err, metaErr)
+				}
+				return nil
+			})
+			extra := len(h.outbox("reply")) - before
+			if (!checkpoint && extra != 0) || (checkpoint && (extra != 1 || wf.State.CheckpointTurnID == "")) {
+				t.Fatal("incorrect completion path", checkpoint, extra, wf.State.CheckpointTurnID)
+			}
+		})
+	}
+}
+
+// An old final-gate receipt must not accept a graph that acquired new work.
+func TestRevisionInvalidatesOldCompletion(t *testing.T) {
+	h := newWorkflowHarness(t, model.WorkflowSpec{Nodes: []model.WorkflowNode{{ID: "gate", Role: "coordinator", HumanGate: true}}})
+	if err := h.command("activate", ""); err != nil {
+		t.Fatal(err)
+	}
+	h.tick()
+	h.finish("gate", model.Succeeded, "Exact", "", "old completion")
+	var oldOutbox string
+	h.write(func(tx *store.Tx) error {
+		state, err := tx.SolveState("room")
+		if err != nil || state.OutboxID == "" {
+			t.Fatal(state, err)
+		}
+		oldOutbox = state.OutboxID
+		_, err = tx.BindSolveMessage("room", oldOutbox, "old-green")
+		return err
+	})
+	spec := h.workflow().Spec
+	spec.Nodes = append(spec.Nodes, model.WorkflowNode{ID: "new", Role: "worker-coder"})
+	if err := h.revise(spec, 0, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.command("approve", ""); err != nil {
+		t.Fatal(err)
+	}
+	h.write(func(tx *store.Tx) error {
+		state, err := tx.SolveState("room")
+		if err != nil || state.OutboxID != "" || state.MessageID != "" || state.Solved {
+			t.Fatal("obsolete solve state survived revision", state, err)
+		}
+		bound, err := tx.BindSolveMessage("room", oldOutbox, "late-old-green")
+		if err != nil || bound {
+			t.Fatal("late delivery rebound obsolete receipt", bound, err)
+		}
+		return nil
+	})
+	h.tick()
+	h.finish("new", model.Succeeded, "Exact", "", "new work done")
+	for _, message := range []string{"old-green", "late-old-green"} {
+		if err := h.control.AcceptSolved(context.Background(), "room", message, "reaction"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if h.workflow().State.Nodes["gate"].Status != model.NodeWaitingGate {
+		t.Fatal("old reaction accepted the revised graph")
+	}
+	if state, _ := h.database.Meta(context.Background(), "room_state:room"); state == "SOLVED" {
+		t.Fatal("old receipt solved the room")
+	}
+}
+
+// A step supplied to revision approval must not be silently ignored.
+func TestRevisionApprovalRejectsMismatchedStep(t *testing.T) {
+	for _, gate := range []string{"", "gate"} {
+		t.Run("approve-gate="+gate, func(t *testing.T) {
+			h := newWorkflowHarness(t, model.WorkflowSpec{Nodes: []model.WorkflowNode{{ID: "gate", Role: "coordinator", HumanGate: true}}})
+			h.write(func(tx *store.Tx) error { return setWorkflowTestStatus(tx, "waiting_gate") })
+			spec := h.workflow().Spec
+			spec.Title = "updated"
+			if err := h.revise(spec, 0, gate, false); err != nil {
+				t.Fatal(err)
+			}
+			before, _ := json.Marshal(h.workflow())
+			if err := h.command("approve", "wrong"); err == nil || !strings.Contains(err.Error(), "approve_gate") {
+				t.Fatal("ignored wrong step", err)
+			}
+			after, _ := json.Marshal(h.workflow())
+			if string(before) != string(after) {
+				t.Fatal("rejected approval changed workflow")
+			}
+		})
+	}
+}
+
+// Revision audit must be bounded while keeping the most recent proposals.
+func TestRevisionHistoryKeepsLatestTwenty(t *testing.T) {
+	h := newWorkflowHarness(t, model.WorkflowSpec{Nodes: []model.WorkflowNode{{ID: "step", Role: "worker-coder"}}})
+	if err := h.command("activate", ""); err != nil {
+		t.Fatal(err)
+	}
+	for revision := range 22 {
+		spec := h.workflow().Spec
+		spec.Nodes[0].Prompt = fmt.Sprintf("revision %d", revision+1)
+		if err := h.revise(spec, revision, "", false); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.command("approve", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := h.database.Meta(context.Background(), "workflow_rev_history:room:default")
+	var history []model.PendingRevision
+	if err != nil || json.Unmarshal([]byte(raw), &history) != nil || len(history) != 20 {
+		t.Fatal("incorrect history length", len(history), err)
+	}
+	if history[0].BaseRevision != 2 || history[19].BaseRevision != 21 {
+		t.Fatal("history lost newest entries", history)
 	}
 }
 

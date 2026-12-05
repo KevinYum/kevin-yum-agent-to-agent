@@ -2,11 +2,13 @@ package reconciler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/broker"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
 )
@@ -119,17 +121,197 @@ func TestGuideHashRefreshAndCodexRoles(t *testing.T) {
 						wantGuide := index != 1
 						if strings.Contains(prompt, codexGuardrail) != (runner == "codex" && wantGuide) ||
 							strings.Contains(prompt, coordinatorGuide) != (role == "coordinator" && wantGuide) ||
-							len(prompt) > workflowPromptBudget {
+							!strings.HasSuffix(prompt, turn.Prompt) {
 							t.Fatal("unexpected guide refresh", runner, role, index, len(prompt))
 						}
 						hash, err := tx.Meta(key)
+						if err != nil || (index == 0 && hash != "") || (index == 2 && hash != "old-guide") {
+							t.Fatal("hash persisted before delivery", hash, err)
+						}
+						if err := h.control.result(tx, "mac", model.Result{TurnID: id, Phase: model.Succeeded, InputEvidence: "Exact"}); err != nil {
+							return err
+						}
+						hash, err = tx.Meta(key)
 						if err != nil || len(hash) != 16 || hash == "old-guide" {
 							t.Fatal(hash, err)
 						}
-						turn.Phase = model.Succeeded
-						return tx.PutTurn(turn)
+						return nil
 					})
 				}
+			})
+		}
+	}
+}
+
+// Header budgeting must never remove the newest input from a merged human turn.
+func TestLongHumanPromptPreservesTailWithBoundedWorkflowState(t *testing.T) {
+	spec := model.WorkflowSpec{}
+	for index := range 128 {
+		spec.Nodes = append(spec.Nodes, model.WorkflowNode{ID: fmt.Sprintf("gate-%03d-%s", index, strings.Repeat("x", 23)),
+			Role: "coordinator", HumanGate: true})
+	}
+	h := newWorkflowHarness(t, spec)
+	first, tail := strings.Repeat("正文", 20000), "最后一条用户指令必须完整保留。"
+	h.write(func(tx *store.Tx) error {
+		if err := setWorkflowTestStatus(tx, "waiting_gate"); err != nil {
+			return err
+		}
+		if _, err := tx.InsertInbox(model.InboxEvent{MessageID: "first", RoomID: "room", TargetRole: "coordinator",
+			Source: "human", State: "pending", Body: first, CreatedAt: 1}); err != nil {
+			return err
+		}
+		var jobs []job
+		return h.control.mergeInputs(tx, &jobs)
+	})
+	h.write(func(tx *store.Tx) error {
+		_, err := tx.InsertInbox(model.InboxEvent{MessageID: "tail", RoomID: "room", TargetRole: "coordinator",
+			Source: "human", State: "pending", Body: tail, CreatedAt: 2})
+		return err
+	})
+	h.tick()
+	h.write(func(tx *store.Tx) error {
+		header, err := workflowStatePrompt(tx, "room")
+		if err != nil || len(header) > 2048 || !strings.Contains(header, "workflow revise") ||
+			!strings.Contains(header, "gates=[") || !strings.Contains(header, "] adhoc_running=[") {
+			t.Error("unbounded or incomplete workflow header", len(header), err)
+		}
+		turns, err := tx.Turns("WHERE trigger='human'")
+		if err != nil || len(turns) != 1 || len(turns[0].InputIDs) != 2 {
+			t.Fatal(turns, err)
+		}
+		prompt := turns[0].Request.Prompt
+		if !strings.HasSuffix(prompt, first+"\n\n"+tail) || strings.Count(prompt, "[WORKFLOW_STATE]") != 1 {
+			t.Fatal("user input truncated or state duplicated", len(prompt))
+		}
+		return nil
+	})
+}
+
+func TestWorkflowNodePromptBudgetIncludesGuides(t *testing.T) {
+	for _, role := range []string{"coordinator", "worker-coder"} {
+		t.Run(role, func(t *testing.T) {
+			h := newWorkflowHarness(t, model.WorkflowSpec{Nodes: []model.WorkflowNode{{ID: "step", Role: role, Prompt: "task"}}})
+			h.write(func(tx *store.Tx) error {
+				wf, _ := tx.Workflow("room")
+				wf.State.Activated = true
+				wf.State.Nodes["step"].RetryFeedback = strings.Repeat("feedback ", 10000)
+				return tx.PutWorkflow(wf)
+			})
+			h.tick()
+			h.write(func(tx *store.Tx) error {
+				wf, _ := tx.Workflow("room")
+				turn, err := tx.Turn(wf.State.Nodes["step"].ActiveTurnID)
+				if err != nil || turn.Request == nil || len(turn.Request.Prompt) > workflowPromptBudget ||
+					!strings.Contains(turn.Request.Prompt, codexGuardrail) || !strings.Contains(turn.Request.Prompt, "[RETRY_FEEDBACK]") {
+					t.Fatal("workflow prompt exceeded its own budget or lost context", turn, err)
+				}
+				return nil
+			})
+		})
+	}
+}
+
+// Delivery attempts must not consume a refresh before the node accepts or succeeds.
+func TestGuideRefreshSurvivesDeliveryRetry(t *testing.T) {
+	for _, failure := range []string{"not-ready", "io-error", "deferred", "failed"} {
+		for _, receipt := range []string{"accepted", "succeeded"} {
+			t.Run(failure+"/"+receipt, func(t *testing.T) {
+				h := newWorkflowHarness(t, model.WorkflowSpec{Nodes: []model.WorkflowNode{{ID: "step", Role: "coordinator"}}})
+				const key = "guide_hash:room:coordinator"
+				h.write(func(tx *store.Tx) error {
+					agent, _ := tx.Agent("room", "coordinator")
+					agent.SessionID = "resumed"
+					if err := tx.PutAgent(agent); err != nil {
+						return err
+					}
+					if err := tx.SetMeta(key, "old-guide"); err != nil {
+						return err
+					}
+					return tx.PutTurn(model.Turn{TurnID: "delivery", RoomID: "room", RoleID: "coordinator",
+						Phase: model.Queued, Trigger: "timer", Prompt: "inspect"})
+				})
+				h.tick()
+				h.write(func(tx *store.Tx) error {
+					hash, err := tx.Meta(key)
+					if err != nil || hash != "old-guide" {
+						t.Fatal("dispatch consumed refresh", hash, err)
+					}
+					turn, _ := tx.Turn("delivery")
+					if !strings.Contains(turn.Request.Prompt, codexGuardrail) {
+						t.Fatal("missing refreshed guide")
+					}
+					var jobs []job
+					switch failure {
+					case "deferred":
+						return h.control.apply(tx, request{kind: "node", node: "mac",
+							envelope: model.Wrap(model.Accepted, turn.TurnID, 0, map[string]bool{"deferred": true})}, &jobs)
+					case "failed":
+						return h.control.result(tx, "mac", model.Result{TurnID: turn.TurnID, Phase: model.Failed, InputEvidence: "Exact"})
+					default:
+						err := errors.New("connection reset")
+						if failure == "not-ready" {
+							err = broker.ErrNotReady
+						}
+						return h.control.apply(tx, request{kind: "io_error", failure: err,
+							job: job{kind: model.StartTurn, start: *turn.Request}}, &jobs)
+					}
+				})
+				id := "delivery"
+				h.write(func(tx *store.Tx) error {
+					hash, err := tx.Meta(key)
+					if err != nil || hash != "old-guide" {
+						t.Fatal("failed or deferred delivery consumed refresh", hash, err)
+					}
+					if failure == "io-error" {
+						var jobs []job
+						err := h.control.apply(tx, request{kind: "node", node: "mac",
+							envelope: model.Wrap(model.Hello, "", 0, model.NodeHello{})}, &jobs)
+						if err != nil || len(jobs) != 1 || !strings.Contains(jobs[0].start.Prompt, codexGuardrail) {
+							t.Fatal("reconnect lost refresh", jobs, err)
+						}
+					}
+					if failure == "failed" {
+						id = "retry"
+						return tx.PutTurn(model.Turn{TurnID: id, RoomID: "room", RoleID: "coordinator",
+							Phase: model.Queued, Trigger: "timer", Prompt: "retry"})
+					}
+					return nil
+				})
+				h.tick()
+				h.write(func(tx *store.Tx) error {
+					turn, err := tx.Turn(id)
+					if err != nil || turn.Request == nil || !strings.Contains(turn.Request.Prompt, codexGuardrail) {
+						t.Fatal("retry lost guide", turn, err)
+					}
+					if receipt == "accepted" {
+						var jobs []job
+						if err := h.control.apply(tx, request{kind: "node", node: "mac",
+							envelope: model.Wrap(model.Accepted, id, 0, map[string]bool{"deferred": false})}, &jobs); err != nil {
+							return err
+						}
+						hash, err := tx.Meta(key)
+						if err != nil || len(hash) != 16 || hash == "old-guide" {
+							t.Fatal("acceptance did not persist refresh", hash, err)
+						}
+					}
+					if err := h.control.result(tx, "mac", model.Result{TurnID: id, Phase: model.Succeeded, InputEvidence: "Exact"}); err != nil {
+						return err
+					}
+					hash, err := tx.Meta(key)
+					if err != nil || len(hash) != 16 || hash == "old-guide" {
+						t.Fatal("success did not persist refresh", hash, err)
+					}
+					return tx.PutTurn(model.Turn{TurnID: "later", RoomID: "room", RoleID: "coordinator",
+						Phase: model.Queued, Trigger: "timer", Prompt: "later"})
+				})
+				h.tick()
+				h.write(func(tx *store.Tx) error {
+					turn, err := tx.Turn("later")
+					if err != nil || strings.Contains(turn.Request.Prompt, codexGuardrail) || strings.Contains(turn.Request.Prompt, coordinatorGuide) {
+						t.Fatal("accepted guide repeated", turn, err)
+					}
+					return nil
+				})
 			})
 		}
 	}

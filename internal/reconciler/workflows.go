@@ -87,6 +87,9 @@ func WorkflowStageControl(transaction *store.Tx, roomID, workflowID, action, ste
 		return "", errors.New("archived workflows are read-only")
 	}
 	if action == "approve" && wf.State.PendingRevision != nil {
+		if step != "" && step != wf.State.PendingRevision.ApproveGate {
+			return "", errors.New("step does not match the pending revision's approve_gate")
+		}
 		return approveRevision(transaction, wf)
 	}
 	previousStatus := workflow.DeriveStatus(wf.Spec, wf.State)

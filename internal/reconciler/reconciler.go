@@ -473,6 +473,11 @@ func (reconciler *Reconciler) apply(transaction *store.Tx, input request, jobs *
 					turn.Phase, turn.Reason = model.Queued, "waiting_upgrade"
 					return transaction.PutTurn(turn)
 				}
+				if turn.Request.GuideHash != "" {
+					if err := transaction.SetMeta("guide_hash:"+turn.RoomID+":"+turn.RoleID, turn.Request.GuideHash); err != nil {
+						return err
+					}
+				}
 				turn.Reason = ""
 				return transaction.PutTurn(turn)
 			}
@@ -737,6 +742,11 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 	changed, err := transaction.Settle(result)
 	if err != nil || !changed {
 		return err
+	}
+	if result.Phase == model.Succeeded && turn.Request.GuideHash != "" {
+		if err := transaction.SetMeta("guide_hash:"+turn.RoomID+":"+turn.RoleID, turn.Request.GuideHash); err != nil {
+			return err
+		}
 	}
 	if unknown && len(turn.InputIDs) > 0 {
 		if _, err := transaction.Exec("UPDATE turns SET reason='Unknown' WHERE turn_id=?", turn.TurnID); err != nil {
@@ -1040,11 +1050,8 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 					if guide != "" {
 						turn.Request.Prompt = guide + "\n\n" + turn.Request.Prompt
 					}
-					if err := transaction.SetMeta(key, guideHash); err != nil {
-						return err
-					}
+					turn.Request.GuideHash = guideHash
 				}
-				turn.Request.Prompt = workflow.TruncateBytes(turn.Request.Prompt, workflowPromptBudget)
 				*jobs = append(*jobs, job{kind: model.StartTurn, start: *turn.Request})
 				if err := addEvent(transaction, turn.RoomID, turn.TurnID, "TurnStarted", agent.Node); err != nil {
 					return err
@@ -1102,9 +1109,15 @@ func workflowStatePrompt(transaction *store.Tx, roomID string) (string, error) {
 		hint = "草稿等待 /approve 激活；禁止自由派发可写 Worker。"
 	}
 	done, total := workflow.Progress(wf)
-	return fmt.Sprintf("[WORKFLOW_STATE]\nwf=%s seq=%d rev=%d status=%s archived=%t pending_rev=%t done=%d/%d gates=[%s] adhoc_running=[%s]\n%s\n\n",
+	header := fmt.Sprintf("[WORKFLOW_STATE]\nwf=%s seq=%d rev=%d status=%s archived=%t pending_rev=%t done=%d/%d",
 		wf.WorkflowID, wf.Seq, wf.State.Revision, wf.Status, wf.Archived, wf.State.PendingRevision != nil,
-		done, total, strings.Join(gates, ","), workflow.Truncate(strings.Join(workflow.AdhocRoles(roomID, turns), ","), 1000), hint), nil
+		done, total)
+	const lists = " gates=[%s] adhoc_running=[%s]\n"
+	suffix := hint + "\n\n"
+	budget := workflowStatePromptBudget - len(header) - len(fmt.Sprintf(lists, "", "")) - len(suffix)
+	gateList := workflow.TruncateBytes(strings.Join(gates, ","), budget/2)
+	adhocList := workflow.TruncateBytes(strings.Join(workflow.AdhocRoles(roomID, turns), ","), budget-len(gateList))
+	return header + fmt.Sprintf(lists, gateList, adhocList) + suffix, nil
 }
 
 func (reconciler *Reconciler) mergeInputs(transaction *store.Tx, jobs *[]job) error {
@@ -1118,6 +1131,7 @@ func (reconciler *Reconciler) mergeInputs(transaction *store.Tx, jobs *[]job) er
 	}
 	occupied := make(map[string]bool)
 	groups := make(map[string][]model.InboxEvent)
+	origins := make(map[string]string)
 	var order []string
 	for _, turn := range turns {
 		for _, id := range turn.InputIDs {
@@ -1125,10 +1139,15 @@ func (reconciler *Reconciler) mergeInputs(transaction *store.Tx, jobs *[]job) er
 		}
 	}
 	for _, event := range pending {
+		origin := event.Source
+		if origin == "voice" {
+			origin = "human"
+		}
+		origins[event.MessageID] = origin
 		if occupied[event.MessageID] {
 			continue
 		}
-		key := event.RoomID + "\x00" + event.TargetRole
+		key := event.RoomID + "\x00" + event.TargetRole + "\x00" + origin
 		if _, exists := groups[key]; !exists {
 			order = append(order, key)
 		}
@@ -1158,7 +1177,8 @@ func (reconciler *Reconciler) mergeInputs(transaction *store.Tx, jobs *[]job) er
 					return err
 				}
 			}
-			if turn.Phase == model.Queued && turn.Trigger == "human" {
+			if turn.Phase == model.Queued && turn.Trigger == "human" && len(turn.InputIDs) > 0 &&
+				!slices.ContainsFunc(turn.InputIDs, func(id string) bool { return origins[id] != origins[first.MessageID] }) {
 				copy := turn
 				queued = &copy
 			}

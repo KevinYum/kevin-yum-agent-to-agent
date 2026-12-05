@@ -49,6 +49,21 @@ func TestHumanApprovalRequiresFeishuInputProvenance(t *testing.T) {
 			}
 		})
 	}
+	for _, inputs := range [][]string{nil, {"human", "cli"}, {"cli", "voice"}, {"human", "missing"}, {"human", "voice"}} {
+		t.Run(fmt.Sprint(inputs), func(t *testing.T) {
+			if err := hub.Store.Write(ctx, func(tx *store.Tx) error {
+				return tx.PutTurn(model.Turn{TurnID: "mixed", RoomID: "room", RoleID: "coordinator",
+					Trigger: "human", Phase: model.Succeeded, InputIDs: inputs})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			err := hub.Store.Write(ctx, func(tx *store.Tx) error { return requireHumanApprovalOrigin(tx, "mixed") })
+			want := len(inputs) == 2 && inputs[0] == "human" && inputs[1] == "voice"
+			if (err == nil) != want {
+				t.Fatal("approval did not check every input", inputs, err)
+			}
+		})
+	}
 	if err := hub.Store.Write(ctx, func(tx *store.Tx) error { return requireHumanApprovalOrigin(tx, "") }); err != nil {
 		t.Fatal("terminal operator rejected", err)
 	}
@@ -284,6 +299,9 @@ func TestWorkflowRoomDispatchFenceAdminPaths(t *testing.T) {
 			if _, err := hub.Execute(ctx, Command{Operation: "role attach", Room: room, Agent: model.Agent{RoleID: "worker-test"}}); err != nil {
 				t.Fatal(err)
 			}
+			if _, err := hub.Execute(ctx, Command{Operation: "role attach", Room: room, Agent: model.Agent{RoleID: "worker"}}); err != nil {
+				t.Fatal(err)
+			}
 			if err := hub.Store.Write(ctx, func(tx *store.Tx) error {
 				wf, _ := tx.Workflow("room")
 				wf.State.Activated = status != "draft"
@@ -301,10 +319,15 @@ func TestWorkflowRoomDispatchFenceAdminPaths(t *testing.T) {
 			done := make(chan error, 1)
 			go func() { done <- hub.Reconciler.Run(ctx) }()
 			defer func() { cancel(); <-done }()
-			for _, op := range []string{"dispatch", "say"} {
-				cmd := Command{Operation: op, Room: room, Agent: model.Agent{RoleID: "worker-test"}, Text: "work"}
+			for _, cmd := range []Command{
+				{Operation: "dispatch", Room: room, Agent: model.Agent{RoleID: "worker-test"}, Text: "work"},
+				{Operation: "say", Room: room, Agent: model.Agent{RoleID: "worker-test"}, Text: "work"},
+				{Operation: "say", Room: room, Text: "/worker-test work"},
+				{Operation: "say", Room: room, Text: "/worker-test /approve"},
+				{Operation: "say", Room: room, Text: "/worker work"},
+			} {
 				if _, err := hub.Execute(ctx, cmd); err == nil || !strings.Contains(err.Error(), "workflow dispatch blocked") {
-					t.Fatal("writable worker escaped via", op, err)
+					t.Fatal("writable worker escaped via", cmd, err)
 				}
 			}
 			if status == "draft" {
@@ -322,10 +345,31 @@ func TestWorkflowRoomDispatchFenceAdminPaths(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			for _, op := range []string{"dispatch", "say"} {
-				if _, err := hub.Execute(ctx, Command{Operation: op, Room: room, Agent: model.Agent{RoleID: "worker-test"}, Text: "review"}); err != nil {
-					t.Fatal("readonly rejected", status, op, err)
+			for _, cmd := range []Command{
+				{Operation: "dispatch", Room: room, Agent: model.Agent{RoleID: "worker-test"}, Text: "review"},
+				{Operation: "say", Room: room, Agent: model.Agent{RoleID: "worker-test"}, Text: "review"},
+				{Operation: "say", Room: room, Text: "/worker-test /approve"},
+			} {
+				if _, err := hub.Execute(ctx, cmd); err != nil {
+					t.Fatal("readonly rejected", status, cmd, err)
 				}
+			}
+			if err := hub.Reconciler.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			wf, _ := hub.Store.Workflow(ctx, "room")
+			if status == "draft" && wf.State.Activated {
+				t.Fatal("worker-targeted approval activated draft")
+			}
+			if err := hub.Store.Write(ctx, func(tx *store.Tx) error {
+				return tx.PutTurn(model.Turn{TurnID: "node-parent", RoomID: "room", RoleID: "coordinator",
+					WorkflowID: "default", WorkflowNodeID: "execute", Trigger: "dispatch", Phase: model.Succeeded})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := hub.Execute(ctx, Command{Operation: "say", Room: room, TurnID: "node-parent", Text: "/worker-test review"}); err == nil ||
+				!strings.Contains(err.Error(), "workflow node turns cannot dispatch") {
+				t.Fatal("alias bypassed node dispatch ban", err)
 			}
 		})
 	}

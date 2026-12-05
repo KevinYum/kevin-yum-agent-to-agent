@@ -21,7 +21,7 @@ func ReviseWorkflow(transaction *store.Tx, wf model.Workflow, spec model.Workflo
 			return nil
 		}
 		wf.State.PendingRevision = nil
-		return finishRevision(transaction, wf)
+		return finishRevision(transaction, wf, false)
 	}
 	if expectRev >= 0 && wf.State.Revision != expectRev {
 		return fmt.Errorf("stale revision: expected %d, current %d", expectRev, wf.State.Revision)
@@ -79,6 +79,9 @@ func approveRevision(transaction *store.Tx, wf model.Workflow) (string, error) {
 	if _, err := workflow.ValidateRevision(wf, &pending.Spec, pending.ApproveGate); err != nil {
 		return "", fmt.Errorf("revision no longer applies: %w", err)
 	}
+	if err := transaction.InvalidateSolved(wf.RoomID); err != nil {
+		return "", err
+	}
 	nodes := make(map[string]*model.WorkflowNodeState, len(pending.Spec.Nodes))
 	for _, node := range pending.Spec.Nodes {
 		nodes[node.ID] = wf.State.Nodes[node.ID]
@@ -105,6 +108,9 @@ func approveRevision(transaction *store.Tx, wf model.Workflow) (string, error) {
 		}
 	}
 	history = append(history, *pending)
+	if len(history) > 20 {
+		history = history[len(history)-20:]
+	}
 	data, _ := json.Marshal(history)
 	if err := transaction.SetMeta(key, string(data)); err != nil {
 		return "", err
@@ -114,19 +120,29 @@ func approveRevision(transaction *store.Tx, wf model.Workflow) (string, error) {
 	}); err != nil {
 		return "", err
 	}
-	if err := finishRevision(transaction, wf); err != nil {
+	if err := finishRevision(transaction, wf, pending.ApproveGate != ""); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("Workflow %s revised to v%d", wf.WorkflowID, wf.State.Revision), nil
 }
 
-func finishRevision(transaction *store.Tx, wf model.Workflow) error {
-	if workflow.DeriveStatus(wf.Spec, wf.State) == model.WorkflowDone {
+func finishRevision(transaction *store.Tx, wf model.Workflow, approvedGate bool) error {
+	if _, err := transaction.Exec("DELETE FROM meta WHERE key=?", "workflow_rev:"+wf.RoomID+":"+wf.WorkflowID); err != nil {
+		return err
+	}
+	done := workflow.DeriveStatus(wf.Spec, wf.State) == model.WorkflowDone
+	if done && (!approvedGate || wf.Spec.Checkpoint) {
 		if err := completeWorkflow(transaction, &wf, model.Turn{RoomID: wf.RoomID, TurnID: uuid.NewString()}); err != nil {
 			return err
 		}
 	}
-	return transaction.PutWorkflow(wf)
+	if err := transaction.PutWorkflow(wf); err != nil {
+		return err
+	}
+	if done && approvedGate && !wf.Spec.Checkpoint {
+		return acceptSolved(transaction, wf.RoomID, "", "approve")
+	}
+	return nil
 }
 
 func workflowPreview(transaction *store.Tx, wf model.Workflow, title, body string) error {

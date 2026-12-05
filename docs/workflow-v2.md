@@ -26,7 +26,7 @@ a2a ctl workflow skip --room demo --step implement
 
 群内 `/workflow` 查看，`/approve [step]` 激活草稿或批准等待节点，`/retry <step> [原因]` 重跑节点及非跳过的下游，`/skip <step>` 跳过。多门等待时必须指定 step。`activate --approve design` 可在同一事务内确认 DAG 并批准初始根门。门只修改节点状态，不暂停房间，其他就绪分支继续执行。`/pause` 是手动暂停，`/resume` 恢复；关闭房间与总控房间拒绝工作流命令。
 
-`activate`、`approve` 及 `say "/approve …"` 只接受终端操作者（空 caller TurnID）或 `trigger=human` 且非工作流、输入中至少有一条真实飞书群主文字/语音（`source=human|voice`）的调用轮次。跨群 `ctl say` 的 `source=cli` 不算人类授权；工作流、回调、定时器和未知 TurnID 不能自批。`--step` 是 DAG 节点，`--node` 仍表示执行主机。
+`activate`、`approve` 及 `say "/approve …"` 只接受终端操作者（空 caller TurnID）或 `trigger=human` 且非工作流、输入非空且每条都是真实飞书群主文字/语音（`source=human|voice`）的调用轮次。跨群 `ctl say` 的 `source=cli` 不算人类授权，也不与真实人类输入合并到同一轮；工作流、回调、定时器和未知 TurnID 不能自批。`--step` 是 DAG 节点，`--node` 仍表示执行主机。
 
 ## 运行中修订
 
@@ -45,19 +45,19 @@ a2a ctl workflow revise --room demo --discard
 
 - Done、Running、Failed、Skipped 或有 ActiveTurnID 的节点必须保留原定义；waiting_gate 的定义与结果也保留。只调整 Pending 节点，可新增、改写、换依赖或删除。整图仍须满足 128 节点、无环、有效引用与严格上游 retry_to 规则。
 - 提案只暂停被改动、删除及其下游中当前 Pending 的节点；无关分支继续。紫色预览卡含候选 DAG 和增改删摘要；置顶仍展示已确认的图，进度卡注明待确认修订。
-- `/approve` 优先处理待确认修订，并重新检查最新执行状态。候选图、节点状态、版本号和可选 `--approve-gate` 在同一事务生效；指定门必须仍处于 waiting_gate。已经开始或结束的节点若被提案改动，拒绝确认并保留原图。
+- `/approve` 优先处理待确认修订，并重新检查最新执行状态；如指定 `--step`，必须与提案的 `--approve-gate` 相同。候选图、节点状态、版本号和可选 `--approve-gate` 在同一事务生效；指定门必须仍处于 waiting_gate。已经开始或结束的节点若被提案改动，拒绝确认并保留原图。修订生效先作废旧验收回执；同时放行非 checkpoint 阶段的最终门时直接完成验收，不重复发绿卡。
 - 未变节点的状态与 ActiveTurnID 原样保留，版本增加不影响原运行任务交回结果。确认后两张置顶卡直接替换为新图，不叠加旧版本。提案待确认期间不完成阶段、不验收、不进入下一阶段；取消提案即释放暂停。
-- Revision/PendingRevision 保存在 `state_json`，提案与历史分别记录到 `workflow_rev:<room>:<wf>`、`workflow_rev_history:<room>:<wf>`，确认追加 `WorkflowRevised` 事件。保持 Schema 8，无新迁移。
+- Revision/PendingRevision 保存在 `state_json`，提案与历史分别记录到 `workflow_rev:<room>:<wf>`、`workflow_rev_history:<room>:<wf>`；确认或取消后清除提案记录，历史只保留最近 20 条，确认追加 `WorkflowRevised` 事件。保持 Schema 8，无新迁移。
 
 创建未激活草稿（含 `next` 不带 `--activate`）时发一张紫色图预览，`workflow_draft_notice:<room>:<wf>:<rev>` 去重。草稿停留至少 10 分钟，或可写派单被草稿挡住时，至多补发一次“草稿待确认 · 回复 /approve 激活”提醒。
 
 ## 自由派单与每轮提示
 
-只要房间存在工作流，`ctl dispatch`、`ctl say --role worker-*` 与 `NEXT_TARGET` 都不能自由派发可写 Worker，草稿、执行中、等待确认、完成、归档均如此。草稿等待 `/approve`，执行中变更走 `workflow revise`，完成或归档后新任务走 `workflow next`。`--readonly` Worker 仍可执行图外调研/评审，包括草稿、完成和归档阶段；工作流节点轮次本身禁止任何自由派单，连只读也不例外。周期 timer 与 Hub 的 `[LONG_RUNNING_TURN]` 巡检不受影响。`NEXT_TARGET` 被拒会发操作回执，但原轮次的回复和完成记录照常保存。
+只要房间存在工作流，`ctl dispatch`、`ctl say --role worker-*` 与 `NEXT_TARGET` 都不能自由派发可写 Worker，草稿、执行中、等待确认、完成、归档均如此。CLI 和飞书中的 `/worker`、`/worker-<name>` 别名同样受限；给 Worker 的正文不会再次解析为 Hub 控制命令。草稿等待 `/approve`，执行中变更走 `workflow revise`，完成或归档后新任务走 `workflow next`。`--readonly` Worker 仍可执行图外调研/评审，包括草稿、完成和归档阶段；工作流节点轮次本身禁止任何自由派单，连只读也不例外。周期 timer 与 Hub 的 `[LONG_RUNNING_TURN]` 巡检不受影响。`NEXT_TARGET` 被拒会发操作回执，但原轮次的回复和完成记录照常保存。
 
-每个 Coordinator 轮次实际启动时都附带 `[WORKFLOW_STATE]`，包括人类消息、Worker 回报、定时巡检和工作流节点，也包括 Done/Archived 阶段。摘要包含阶段、序号、修订号、状态、归档/待确认标记、完成数、待批门与图外活跃角色，以及一句下一步提示；完整模型输入不超过 64 KiB。图外排队/运行的临时 Worker 在进度卡标为“图外运行中”，不隐藏存量工作。
+每个 Coordinator 轮次实际启动时都附带 `[WORKFLOW_STATE]`，包括人类消息、Worker 回报、定时巡检和工作流节点，也包括 Done/Archived 阶段。摘要包含阶段、序号、修订号、状态、归档/待确认标记、完成数、待批门与图外活跃角色，以及一句下一步提示；摘要块最多 2 KiB。64 KiB 预算仅用于工作流节点的 prompt 组装，普通用户消息和图外 Worker 输入不会从尾部截断。图外排队/运行的临时 Worker 在进度卡标为“图外运行中”，不隐藏存量工作。
 
-角色有效指南按短 SHA-256 写入 `guide_hash:<room>:<role>`。空会话或指南变化时在下一轮补发一次，既有长会话无需 `/new`；会话不变且哈希相同时不重复。
+角色有效指南按短 SHA-256 写入 `guide_hash:<room>:<role>`，仅在 Node 确认接受执行（非 Deferred）或返回成功结果后记录。空会话或指南变化时在下一轮补发一次；未送达、连接错误或升级延期不会消耗刷新机会。既有长会话无需 `/new`，会话不变且哈希相同时不重复。
 
 ### Codex 双重硬闸门
 

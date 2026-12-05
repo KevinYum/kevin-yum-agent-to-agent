@@ -250,7 +250,13 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 		if command.Operation != "say" {
 			text = "/" + strings.TrimPrefix(command.Operation, "room ")
 		}
-		if command.Operation == "say" && (strings.HasPrefix(strings.TrimSpace(text), "/approve") || strings.HasPrefix(strings.TrimSpace(text), "/solved")) {
+		if command.Operation == "say" {
+			if role, body := reconciler.WorkerMessage(text); role != "" {
+				command.Agent.RoleID, text = role, body
+			}
+		}
+		if command.Operation == "say" && (command.Agent.RoleID == "" || command.Agent.RoleID == "coordinator") &&
+			(strings.HasPrefix(strings.TrimSpace(text), "/approve") || strings.HasPrefix(strings.TrimSpace(text), "/solved")) {
 			if err := hub.Store.Write(ctx, func(transaction *store.Tx) error {
 				return requireHumanApprovalOrigin(transaction, command.TurnID)
 			}); err != nil {
@@ -414,7 +420,7 @@ func requireHumanApprovalOrigin(transaction *store.Tx, callerTurnID string) erro
 		return nil
 	}
 	turn, err := transaction.Turn(callerTurnID)
-	if err != nil || turn.Trigger != "human" || turn.WorkflowNodeID != "" {
+	if err != nil || turn.Trigger != "human" || turn.WorkflowNodeID != "" || len(turn.InputIDs) == 0 {
 		return errors.New("workflow approval requires an ad-hoc human turn or terminal operator")
 	}
 	for _, id := range turn.InputIDs {
@@ -423,11 +429,11 @@ func requireHumanApprovalOrigin(transaction *store.Tx, callerTurnID string) erro
 WHERE message_id=? AND room_id=? AND source IN ('human','voice'))`, id, turn.RoomID).Scan(&real); err != nil {
 			return err
 		}
-		if real {
-			return nil
+		if !real {
+			return errors.New("workflow approval requires only real Feishu human/voice inputs; CLI relays cannot approve")
 		}
 	}
-	return errors.New("workflow approval requires a real Feishu human turn or terminal operator; CLI relays cannot approve")
+	return nil
 }
 
 func (hub *Hub) workflowCommand(ctx context.Context, command Command) (any, error) {
