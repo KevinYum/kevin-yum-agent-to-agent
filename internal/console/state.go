@@ -117,6 +117,8 @@ type Role struct {
 	Runner          string `json:"runner"`
 	Model           string `json:"model"`
 	Provider        string `json:"provider"`
+	ActiveProvider  string `json:"active_provider,omitempty"`
+	ActiveModel     string `json:"active_model,omitempty"`
 	SessionPrefix   string `json:"session_prefix"`
 	Enabled         bool   `json:"enabled"`
 	ActiveTimers    int    `json:"active_timers,omitempty"`
@@ -324,17 +326,35 @@ FROM inbox_events GROUP BY room_id,COALESCE(NULLIF(target_role,''),'coordinator'
 	activeTurns := make(map[string]int)
 	err = readRows(ctx, transaction, `SELECT turns.room_id,role_id,turns.turn_id,phase,reason,turns.created_at,
 COALESCE((SELECT MIN(created_at)*1000 FROM events WHERE turn_id=turns.turn_id AND kind='TurnStarted'),0),
-COALESCE(json_extract(request_json,'$.agent.node'),'')
+COALESCE(json_extract(request_json,'$.agent.node'),''),
+COALESCE(json_extract(request_json,'$.agent.provider'),''),
+COALESCE(json_extract(request_json,'$.agent.model'),''),
+COALESCE((SELECT provider FROM model_request_metrics_1m WHERE turn_id=turns.turn_id AND provider!='' ORDER BY updated_at DESC, minute DESC LIMIT 1),''),
+COALESCE((SELECT model FROM model_request_metrics_1m WHERE turn_id=turns.turn_id AND provider!='' ORDER BY updated_at DESC, minute DESC LIMIT 1),'')
 FROM turns WHERE phase IN ('Queued','Running') ORDER BY turns.created_at,turns.turn_id`, func(rows *sql.Rows) error {
-		var roomID, roleID, node string
+		var roomID, roleID, node, reqProvider, reqModel, liveProvider, liveModel string
 		var turn Turn
-		if err := rows.Scan(&roomID, &roleID, &turn.ID, &turn.Phase, &turn.Reason, &turn.CreatedAt, &turn.StartedAt, &node); err != nil {
+		if err := rows.Scan(&roomID, &roleID, &turn.ID, &turn.Phase, &turn.Reason, &turn.CreatedAt, &turn.StartedAt,
+			&node, &reqProvider, &reqModel, &liveProvider, &liveModel); err != nil {
 			return err
 		}
 		if roomIndex, ok := roomIndices[roomID]; ok {
 			if roleIndex, ok := roleIndices[[2]string{roomID, roleID}]; ok {
 				role := &state.Rooms[roomIndex].Roles[roleIndex]
 				role.Turns = append(role.Turns, turn)
+				if turn.Phase == "Running" {
+					if liveProvider != "" {
+						role.ActiveProvider = liveProvider
+						if liveModel != "" {
+							role.ActiveModel = liveModel
+						}
+					} else if reqProvider != "" && reqProvider != "auto" {
+						role.ActiveProvider = reqProvider
+						if reqModel != "" {
+							role.ActiveModel = reqModel
+						}
+					}
+				}
 				if node == "" {
 					node = role.Node
 				}

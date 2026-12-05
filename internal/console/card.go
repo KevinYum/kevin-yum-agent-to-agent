@@ -52,7 +52,7 @@ func FormatModelLabel(runner, provider, modelName string) string {
 	family := ""
 	switch {
 	case p == "auto":
-		family = "GPT"
+		family = "ModelHub/Ferry"
 	case p == "ferry" || strings.HasPrefix(lowerRaw, "ferry-"):
 		family = "Ferry-GPT"
 	case p == "model_hub":
@@ -249,14 +249,20 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 				continue
 			}
 			var tags []string
+			queuedCount := 0
+			for _, turn := range role.Turns {
+				if turn.Phase == "Queued" {
+					queuedCount++
+				}
+			}
 			if status == "Error" {
 				tags = append(tags, "Error")
 			} else if role.Running() && role.LastOutcome == "Failed" {
 				tags = append(tags, "重试中")
-			} else if status == "Idle" && role.Queued() {
-				tags = append(tags, "Queued")
-			} else if role.Running() && role.Queued() {
-				tags = append(tags, "Running/Queued")
+			} else if status == "Idle" && queuedCount > 0 {
+				tags = append(tags, fmt.Sprintf("排队 +%d", queuedCount))
+			} else if role.Running() && queuedCount > 0 {
+				tags = append(tags, fmt.Sprintf("运行中 · 排队 +%d", queuedCount))
 			}
 			if role.Scheduled() {
 				if iv := formatTimerInterval(role.TimerInterval); iv != "" {
@@ -269,8 +275,15 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 			if len(tags) > 0 {
 				tag = strings.Join(tags, " · ") + " · "
 			}
+			provider, modelName := role.Provider, role.Model
+			if role.ActiveProvider != "" {
+				provider = role.ActiveProvider
+				if role.ActiveModel != "" {
+					modelName = role.ActiveModel
+				}
+			}
 			activeLines = append(activeLines, fmt.Sprintf("<font color='grey'>　└ %s · %s%s</font>",
-				escaped(role.ID), tag, escaped(FormatModelLabel(role.Runner, role.Provider, role.Model))))
+				escaped(role.ID), tag, escaped(FormatModelLabel(role.Runner, provider, modelName))))
 		}
 		rc := room.RoleCounts()
 		var line string
