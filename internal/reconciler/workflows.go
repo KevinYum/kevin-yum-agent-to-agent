@@ -190,6 +190,9 @@ AND (reason='Unknown' OR json_extract(result_json,'$.input_evidence')='Unknown')
 	if err := saveWorkflow(transaction, wf); err != nil {
 		return "", err
 	}
+	if (action == "skip" || action == "approve") && workflow.DeriveStatus(wf.Spec, wf.State) != model.WorkflowDone {
+		return "Workflow " + action + " " + step, ensureFinalGateCompletionReceipt(transaction, wf, model.Turn{RoomID: roomID, TurnID: uuid.NewString()})
+	}
 	if approvedGate && !wf.Spec.Checkpoint && workflow.DeriveStatus(wf.Spec, wf.State) == model.WorkflowDone {
 		if err := acceptSolved(transaction, roomID, "", "approve"); err != nil {
 			return "", err

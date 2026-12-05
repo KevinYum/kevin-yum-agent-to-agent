@@ -409,6 +409,110 @@ func TestRevisionRenewsFinalGateReceipt(t *testing.T) {
 	}
 }
 
+// Skipping or approving a revised branch must renew the original final gate's receipt.
+func TestRevisionControlRenewsFinalGateReceipt(t *testing.T) {
+	for _, action := range []string{"skip", "approve"} {
+		t.Run(action, func(t *testing.T) {
+			h := newWorkflowHarness(t, model.WorkflowSpec{Nodes: []model.WorkflowNode{
+				{ID: "gate", Role: "coordinator", HumanGate: true},
+			}})
+			if err := h.command("activate", ""); err != nil {
+				t.Fatal(err)
+			}
+			h.tick()
+			h.finish("gate", model.Succeeded, "Exact", "", "Ready for acceptance")
+			var oldOutbox string
+			h.write(func(tx *store.Tx) error {
+				solve, err := tx.SolveState("room")
+				if err != nil || solve.OutboxID == "" {
+					t.Fatal(solve, err)
+				}
+				oldOutbox = solve.OutboxID
+				_, err = tx.BindSolveMessage("room", oldOutbox, "old-green")
+				return err
+			})
+			spec := h.workflow().Spec
+			spec.Nodes = append(spec.Nodes, model.WorkflowNode{ID: "branch", Role: "worker-coder", HumanGate: action == "approve"})
+			if err := h.revise(spec, 0, "", false); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.command("approve", ""); err != nil {
+				t.Fatal(err)
+			}
+			if action == "approve" {
+				h.tick()
+				h.finish("branch", model.Succeeded, "Exact", "", "Branch ready")
+			}
+			h.write(func(tx *store.Tx) error {
+				solve, err := tx.SolveState("room")
+				if err != nil || solve.OutboxID != "" {
+					t.Fatal("premature completion receipt", solve, err)
+				}
+				return nil
+			})
+			if err := h.command(action, "branch"); err != nil {
+				t.Fatal(err)
+			}
+			h.tick()
+			var fresh store.SolveState
+			h.write(func(tx *store.Tx) error {
+				var err error
+				fresh, err = tx.SolveState("room")
+				if err != nil || fresh.OutboxID == "" || fresh.OutboxID == oldOutbox || fresh.Solved {
+					t.Fatal("control did not renew completion receipt", fresh, err)
+				}
+				if err := acceptSolved(tx, "room", "old-green", "reaction"); err != nil {
+					return err
+				}
+				wf, _ := tx.Workflow("room")
+				if wf.State.Nodes["gate"].Status != model.NodeWaitingGate {
+					t.Fatal("control or old receipt approved the final gate")
+				}
+				if state, _ := tx.Meta("room_state:room"); state != "DONE_PAUSED" {
+					t.Fatal("room not ready for acceptance", state)
+				}
+				_, err = tx.BindSolveMessage("room", fresh.OutboxID, "new-green")
+				return err
+			})
+			completions := 0
+			for _, card := range h.outbox("reply") {
+				if strings.Contains(string(card.Meta), `"solve_on_ack":true`) {
+					completions++
+				} else if card.OutboxID == fresh.OutboxID {
+					t.Fatal("fresh receipt is not actionable", card)
+				}
+			}
+			if completions != 2 {
+				t.Fatal("expected one old and one fresh completion receipt", completions)
+			}
+			if action == "skip" {
+				if err := h.control.AcceptSolved(context.Background(), "room", "new-green", "reaction"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				h.write(func(tx *store.Tx) error {
+					if _, err := tx.InsertInbox(model.InboxEvent{MessageID: "solved", RoomID: "room", Source: "human",
+						Body: "/solved", CreatedAt: fresh.DoneAt + 1}); err != nil {
+						return err
+					}
+					var jobs []job
+					return h.control.controls(tx, &jobs)
+				})
+			}
+			h.write(func(tx *store.Tx) error {
+				wf, _ := tx.Workflow("room")
+				solve, err := tx.SolveState("room")
+				state, _ := tx.Meta("room_state:room")
+				if err != nil || !solve.Solved || state != "SOLVED" || wf.Status != model.WorkflowDone ||
+					wf.State.Nodes["gate"].Status != model.NodeDone {
+					t.Fatal("fresh receipt did not complete acceptance", wf, solve, state, err)
+				}
+				return nil
+			})
+		})
+	}
+}
+
 // A step supplied to revision approval must not be silently ignored.
 func TestRevisionApprovalRejectsMismatchedStep(t *testing.T) {
 	for _, gate := range []string{"", "gate"} {
