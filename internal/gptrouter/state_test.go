@@ -191,3 +191,34 @@ func TestLateFailureCannotStrandHalfOpenProbe(t *testing.T) {
 		t.Fatal(status)
 	}
 }
+
+func TestOneWayStickyFerryWithinTurnAndFreshTurnUsesModelHub(t *testing.T) {
+	control, _ := testController(t)
+	first := control.admitTurn("turn-1")
+	if !first.primary {
+		t.Fatal("initial turn should admit primary", first)
+	}
+	control.finish(first, false, MetricTags{StatusCode: 429})
+	fallback := control.failover("turn-1")
+	control.finish(fallback, true, MetricTags{})
+
+	// Subsequent requests in the same turn stay one-way on Ferry even though ModelHub has capacity.
+	second := control.admitTurn("turn-1")
+	if second.primary || second.reason != "sticky_ferry" {
+		t.Fatalf("expected one-way sticky_ferry for turn-1, got %+v", second)
+	}
+	control.finish(second, true, MetricTags{})
+
+	// A brand-new turn picks up ModelHub cleanly.
+	fresh := control.admitTurn("turn-2")
+	if !fresh.primary || fresh.reason != "primary" {
+		t.Fatalf("expected fresh turn-2 to use primary, got %+v", fresh)
+	}
+	control.finish(fresh, true, MetricTags{})
+
+	// Releasing turn-1 cleans up its sticky latch.
+	control.releaseTurn("turn-1")
+	if _, exists := control.stickyFerry["turn-1"]; exists {
+		t.Fatal("sticky latch not cleaned up after releaseTurn")
+	}
+}

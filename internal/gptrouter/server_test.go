@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -49,8 +50,12 @@ func routerFixture(t *testing.T, primary, fallback http.HandlerFunc, configure f
 }
 
 func callRouter(t *testing.T, router *Server, ctx context.Context) *http.Response {
+	return callRouterTurn(t, router, ctx, "turn-one")
+}
+
+func callRouterTurn(t *testing.T, router *Server, ctx context.Context, turnID string) *http.Response {
 	t.Helper()
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, router.BaseURL("turn-one")+"/responses",
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, router.BaseURL(turnID)+"/responses",
 		strings.NewReader(`{"model":"ignored","store":false,"previous_response_id":null,"input":[{"content":"preserve cache"}],"number":9007199254740993}`))
 	if err != nil {
 		t.Fatal(err)
@@ -376,25 +381,30 @@ func TestBreakerProbeAndRampOverHTTP(t *testing.T) {
 	}, success, func(config *Config) {
 		config.Now = func() time.Time { return time.Unix(clock.Load(), 0) }
 	})
-	for range 2 {
-		drain(t, callRouter(t, router, context.Background()))
+	for i := range 2 {
+		drain(t, callRouterTurn(t, router, context.Background(), fmt.Sprintf("trip-%d", i)))
 		nextMetric(t, metrics)
 		nextMetric(t, metrics)
 	}
-	drain(t, callRouter(t, router, context.Background()))
+	drain(t, callRouterTurn(t, router, context.Background(), "open-turn"))
 	if value := nextMetric(t, metrics); value.tags.Reason != "breaker_open" || value.provider != "ferry" {
 		t.Fatal(value)
 	}
 	clock.Add(120)
 	failing.Store(false)
 	probing.Store(true)
+	// Previously latched turn stays one-way on Ferry even after cooldown expires.
+	drain(t, callRouterTurn(t, router, context.Background(), "open-turn"))
+	if value := nextMetric(t, metrics); value.tags.Reason != "sticky_ferry" || value.provider != "ferry" {
+		t.Fatal(value)
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		drain(t, callRouter(t, router, context.Background()))
+		drain(t, callRouterTurn(t, router, context.Background(), "probe-turn"))
 	}()
 	<-probeEntered
-	drain(t, callRouter(t, router, context.Background()))
+	drain(t, callRouterTurn(t, router, context.Background(), "overflow-turn"))
 	if value := nextMetric(t, metrics); value.tags.Reason != "overflow" || value.provider != "ferry" {
 		t.Fatal(value)
 	}
@@ -409,8 +419,8 @@ func TestBreakerProbeAndRampOverHTTP(t *testing.T) {
 	}
 	for limit := 2; limit <= 5; limit++ {
 		clock.Add(15)
-		for range 3 {
-			drain(t, callRouter(t, router, context.Background()))
+		for j := range 3 {
+			drain(t, callRouterTurn(t, router, context.Background(), fmt.Sprintf("ramp-%d-%d", limit, j)))
 			nextMetric(t, metrics)
 		}
 		if status := router.Status(); status.EffectiveLimit != limit {

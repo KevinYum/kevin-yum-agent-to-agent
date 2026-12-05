@@ -334,6 +334,11 @@ func (node *Node) Start(ctx context.Context, start model.Start) error {
 		err := node.saveResult(result)
 		delete(node.running, start.TurnID)
 		node.mu.Unlock()
+		if start.RouterBaseURL != "" {
+			if router := node.gptRouter(); router != nil {
+				router.ReleaseTurn(start.TurnID)
+			}
+		}
 		if err != nil {
 			node.fail(err)
 		}

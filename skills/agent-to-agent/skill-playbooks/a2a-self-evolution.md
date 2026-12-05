@@ -30,9 +30,9 @@
 
 1. **本地权威 CI 全绿**：合入 `main` 前必须通过 `bash scripts/ci.sh`（覆盖 Python 门禁 + `gofmt` + `go vet ./cmd/... ./internal/...` + `go test -race ./cmd/... ./internal/...` + `linux/amd64` & `darwin/arm64` 无 CGO 交叉编译）；遵循 `AGENTS.md`，**严禁添加 `.github/workflows/`**。
 2. **数据库零破坏**：严禁修改已发布迁移文件（`005.sql` / `006.sql` / `007.sql`）。新增表/迁移必须先对生产库只读副本在 `/tmp` 完成迁移演练与 `integrity_check=ok` 核验后删副本；优先将轻量控制面状态放现有 `meta` 表以保证二进制可安全回滚。
-3. **跨平台统一发布与零打断上线**：
-   - 仅改 Hub（如卡片/控制台）且不需动节点探针时，只做 Hub 平滑切新（`pending_restart`），**严禁重启正在跑容器任务的 Node**；
-   - 涉及节点能力/探针/双端升级时，走统一跨平台发布与编排升级链（`scripts/release.sh` → `scripts/deploy.sh` / `a2a ctl fleet upgrade`），严格按「先 Hub 平滑切新 → 再各节点排空自升 → 收敛核验」执行，默认绝不强杀在途 Turn。
+3. **跨平台统一发布与全量存量无损收敛（防版本混跑）**：
+   - 每次 A2A 功能/协议/路由升级发布后，**必须推进全集群（Hub + `boe-cn` + `mac`）与存量活跃群配置收敛到同一套最新机制**，禁止长期新旧双轨混跑导致问题难以归因；
+   - 升级统一走 `scripts/release.sh` → `scripts/deploy.sh` / `a2a ctl fleet upgrade`（先 Hub 平滑切新 → 再各 Guardian 托管 Node 无损排空自升 → `a2a ctl fleet status` 收敛校验），默认绝不强杀在途 Turn；仅改 Hub 展示且无 Node 变更时可只平滑切 Hub。
 4. **安全卫生**：严禁提交密钥、Token、Webhook URL、`tasks/` 运行态文件或临时 `uv.lock`；个人仓改动验证通过后立即推送 `origin/main`，不留未推本地提交。
 
 ---

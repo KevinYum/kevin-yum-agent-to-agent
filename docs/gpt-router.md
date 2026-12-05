@@ -30,6 +30,8 @@ Go `Config` 同样可以直接指定上游、参数、`Now` 时钟和 `OnMetric`
 5. ModelHub 的传输错误、429、5xx、前缀错误/排队/公平份额/限流或首字节超时，先释放主站槽位、更新状态并报告主站失败，再立即在 Ferry 重放一次。**只要 Headers 或任何字节已交给调用者，就绝不 failover**；之后发生错误仅统计，截断流中止下游连接，不能伪装正常 EOF。
 6. 这是无输出重复的传输边界，不是对任意上游业务操作的 exactly-once 承诺：超时无法证明上游未进行推理或计费。跨源切换依赖已验证的 Codex 无状态 Responses 调用（`store=false`、`previous_response_id=null`），不应把它当作任意有副作用 API 的重试网关。
 
+- **单向切流（防抖动与保 KV Cache）**：同一条正在执行的 Turn 内，一旦因溢出、熔断或预吐流 failover 切到 `Ferry`，该 `turn_id` 的后续 ReAct 请求将单向粘滞在 `Ferry`（`reason=sticky_ferry`），直到本 Turn 结束释放，**绝不在同一 Turn 盘中来回切回 ModelHub 引起抖动**；后续**新发起的 Turn** 在 ModelHub 有空余配额且未熔断时，会重新优先分配 `ModelHub`。
+
 ## AIMD 与熔断
 
 | 状态 / 事件 | 行为 |

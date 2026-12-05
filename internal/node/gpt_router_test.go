@@ -99,8 +99,8 @@ PY
 			t.Fatal("estimated provider in exact metrics", snapshot)
 		}
 	}
-	if primaryOK != 2 || primaryErr != 1 || ferryOK != 1 {
-		t.Fatal(snapshots)
+	if primaryOK != 0 || primaryErr != 1 || ferryOK != 3 {
+		t.Fatal("expected one-way sticky ferry after turn failover", snapshots)
 	}
 	database, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "metrics.db"))
 	if err != nil {
@@ -118,7 +118,7 @@ PY
 		t.Fatal("exact metrics lost or duplicated in SQLite", storedOK, storedErr, err)
 	}
 	status, enabled := executor.RouterStatus()
-	if !enabled || status.TotalPrimary != 3 || status.TotalFailover != 1 {
+	if !enabled || status.TotalPrimary != 1 || status.TotalFailover != 1 {
 		t.Fatal(status, enabled)
 	}
 	secret := executor.router.Token()

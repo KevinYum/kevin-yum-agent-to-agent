@@ -78,6 +78,10 @@ func (server *Server) Status() RouterStatus {
 	return server.control.snapshot()
 }
 
+func (server *Server) ReleaseTurn(turnID string) {
+	server.control.releaseTurn(turnID)
+}
+
 func (server *Server) Close() error {
 	var err error
 	server.closeOnce.Do(func() {
@@ -131,10 +135,10 @@ func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 	if request.Context().Err() != nil {
 		return
 	}
-	ticket := server.control.admit()
+	ticket := server.control.admitTurn(turnID)
 	retry := server.attempt(writer, request, turnID, parts[3], payload, ticket)
 	if retry && request.Context().Err() == nil {
-		server.attempt(writer, request, turnID, parts[3], payload, server.control.failover())
+		server.attempt(writer, request, turnID, parts[3], payload, server.control.failover(turnID))
 	}
 }
 

@@ -54,12 +54,13 @@ type controller struct {
 	queueEvents      []time.Time
 	httpEvents       []time.Time
 	timeoutEvents    []time.Time
+	stickyFerry      map[string]time.Time
 }
 
 func newController(config Config) *controller {
 	return &controller{config: config, status: RouterStatus{
 		State: "closed", MaxInFlight: config.MaxInFlight, EffectiveLimit: config.MaxInFlight,
-	}}
+	}, stickyFerry: make(map[string]time.Time)}
 }
 
 func (control *controller) snapshot() RouterStatus {
@@ -69,11 +70,43 @@ func (control *controller) snapshot() RouterStatus {
 }
 
 func (control *controller) admit() admission {
+	return control.admitTurn("")
+}
+
+func (control *controller) pruneSticky(now time.Time) {
+	if len(control.stickyFerry) == 0 {
+		return
+	}
+	for id, at := range control.stickyFerry {
+		if now.Sub(at) > 6*time.Hour {
+			delete(control.stickyFerry, id)
+		}
+	}
+}
+
+func (control *controller) releaseTurn(turnID string) {
+	if turnID == "" {
+		return
+	}
+	control.mu.Lock()
+	delete(control.stickyFerry, turnID)
+	control.mu.Unlock()
+}
+
+func (control *controller) admitTurn(turnID string) admission {
 	control.mu.Lock()
 	defer control.mu.Unlock()
 	now := control.config.Now()
+	control.pruneSticky(now)
 	status := &control.status
 	result := admission{reason: "overflow", generation: control.generation}
+	if turnID != "" {
+		if _, latched := control.stickyFerry[turnID]; latched {
+			status.InFlightFerry++
+			result.reason = "sticky_ferry"
+			return result
+		}
+	}
 	if status.State == "open" {
 		if now.Before(status.CooldownUntil) {
 			result.reason = "breaker_open"
@@ -93,15 +126,22 @@ func (control *controller) admit() admission {
 		if result.reason == "overflow" {
 			status.TotalOverflow++
 		}
+		if turnID != "" {
+			control.stickyFerry[turnID] = now
+		}
 	}
 	return result
 }
 
-func (control *controller) failover() admission {
+func (control *controller) failover(turnID ...string) admission {
 	control.mu.Lock()
 	defer control.mu.Unlock()
+	now := control.config.Now()
 	control.status.InFlightFerry++
 	control.status.TotalFailover++
+	if len(turnID) > 0 && turnID[0] != "" {
+		control.stickyFerry[turnID[0]] = now
+	}
 	return admission{reason: "failover"}
 }
 
