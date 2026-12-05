@@ -46,7 +46,7 @@ func run() error {
 	case "ctl":
 		err = runCtl(ctx, os.Args[2:])
 	case "--help", "-h":
-		fmt.Println("a2a hub --config PATH\na2a node --hub-url URL --node-id mac|boe-cn --token TOKEN --state-dir PATH [--cert-sha256 SHA256]\na2a ctl [--socket PATH] hub|room|role|say|dispatch|timer|artifact|migrate-v1|feishu-probe")
+		fmt.Println("a2a hub --config PATH\na2a node --hub-url URL --node-id mac|boe-cn --token TOKEN --state-dir PATH [--cert-sha256 SHA256]\na2a ctl [--socket PATH] hub|room|role|workflow|say|dispatch|timer|artifact|migrate-v1|feishu-probe")
 	default:
 		err = errors.New("unknown subcommand")
 	}
@@ -151,7 +151,7 @@ func runCtl(ctx context.Context, args []string) error {
 	operation := args[0]
 	args = args[1:]
 	switch operation {
-	case "hub", "room", "role", "timer", "artifact":
+	case "hub", "room", "role", "timer", "artifact", "workflow":
 		if len(args) == 0 {
 			return errors.New("missing action")
 		}
@@ -162,6 +162,10 @@ func runCtl(ctx context.Context, args []string) error {
 	}
 	command := hub.Command{Operation: operation}
 	flags := flag.NewFlagSet(operation, flag.ContinueOnError)
+	flags.StringVar(&command.Template, "template", "", "dev-ship, batch-case, quick-fix or none")
+	flags.StringVar(&command.Step, "step", "", "Workflow step ID")
+	flags.StringVar(&command.Approve, "approve", "", "Atomically approve an initial root gate on activation")
+	spec := flags.String("spec", "", "Workflow spec JSON")
 	flags.StringVar(&command.Room.RoomID, "room", os.Getenv("A2A_ROOM_ID"), "Room ID")
 	flags.StringVar(&command.Room.RoomID, "room-id", os.Getenv("A2A_ROOM_ID"), "Alias for --room")
 	flags.StringVar(&command.Room.Slug, "slug", "", "Room slug")
@@ -192,6 +196,22 @@ func runCtl(ctx context.Context, args []string) error {
 	}
 	if command.Path == "" && len(flags.Args()) == 1 {
 		command.Path = flags.Args()[0]
+	}
+	if operation == "workflow set" {
+		if *spec != "" {
+			command.Spec = json.RawMessage(*spec)
+		}
+		if command.Path != "" {
+			if *spec != "" || command.Template != "" {
+				return errors.New("choose one of --file, --spec or --template")
+			}
+			data, err := os.ReadFile(command.Path)
+			if err != nil {
+				return err
+			}
+			command.Spec = data
+			command.Path = ""
+		}
 	}
 	if operation == "timer set" {
 		parsed, err := time.Parse(time.RFC3339, *due)

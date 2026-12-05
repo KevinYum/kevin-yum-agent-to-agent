@@ -9,17 +9,19 @@ import (
 	"log/slog"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/workflow"
 	"github.com/google/uuid"
 	"golang.org/x/time/rate"
 )
 
 type cardUpdate struct {
-	title, body                 string
+	title, body, color          string
 	buttons                     []Button
 	first, last, retry, checked time.Time
 	dirty                       bool
@@ -49,17 +51,18 @@ func NewCards(database *store.Store, bot *Bot) *Cards {
 		Debounce: 3 * time.Second, MaxWait: 10 * time.Second, pending: make(map[string]cardUpdate), wake: make(chan struct{}, 1)}
 }
 
-func (cards *Cards) Request(roomID, title, body string, now time.Time, buttons ...Button) {
+func (cards *Cards) Request(roomID, title, body, color string, now time.Time, buttons ...Button) {
 	cards.mu.Lock()
 	defer cards.mu.Unlock()
 	update := cards.pending[roomID]
-	if update.title == title && update.body == body && slices.Equal(update.buttons, buttons) && now.Sub(update.checked) < time.Hour {
+	if update.title == title && update.body == body && update.color == color && slices.Equal(update.buttons, buttons) && now.Sub(update.checked) < time.Hour {
 		return
 	}
 	if !update.dirty {
 		update.first = now
 	}
 	update.title, update.body, update.last, update.checked, update.dirty = title, body, now, now, true
+	update.color = color
 	update.buttons = slices.Clone(buttons)
 	cards.pending[roomID] = update
 	select {
@@ -99,14 +102,14 @@ func (cards *Cards) Run(ctx context.Context) {
 		}
 		cards.mu.Unlock()
 		for id, update := range batch {
-			err := cards.Update(ctx, id, update.title, update.body, time.Now(), update.buttons...)
+			err := cards.Update(ctx, id, update.title, update.body, update.color, time.Now(), update.buttons...)
 			cards.mu.Lock()
 			current := cards.pending[id]
 			if err != nil {
 				current.attempts++
 				current.retry = time.Now().Add(RetryDelay(err, current.attempts))
 				slog.Warn("Pinned card update failed", "room", id, "error", err)
-			} else if current.body == update.body && current.title == update.title && slices.Equal(current.buttons, update.buttons) {
+			} else if current.body == update.body && current.title == update.title && current.color == update.color && slices.Equal(current.buttons, update.buttons) {
 				current.dirty, current.attempts, current.retry = false, 0, time.Time{}
 			}
 			cards.pending[id] = current
@@ -134,7 +137,7 @@ func (cards *Cards) call(ctx context.Context, method, path string, body any) err
 	return err
 }
 
-func (cards *Cards) Update(ctx context.Context, roomID, title, body string, now time.Time, buttons ...Button) error {
+func (cards *Cards) Update(ctx context.Context, roomID, title, body, color string, now time.Time, buttons ...Button) error {
 	var receipt cardReceipt
 	room, err := cards.Store.Room(ctx, roomID)
 	if err != nil {
@@ -149,14 +152,10 @@ func (cards *Cards) Update(ctx context.Context, roomID, title, body string, now 
 			return err
 		}
 	}
-	fingerprint := title + "\x00" + body
-	if len(buttons) > 0 {
-		data, _ := json.Marshal(buttons)
-		fingerprint += "\x00" + string(data)
-	}
-	digest := sha256.Sum256([]byte(fingerprint))
+	fingerprint, _ := json.Marshal(pinnedCard(title, body, color, buttons...))
+	digest := sha256.Sum256(fingerprint)
 	hash := hex.EncodeToString(digest[:])
-	card := Card(title, body+"\n\n快照于 "+FormatBeijingTime(now), "blue", buttons...)
+	card := pinnedCard(title, body+"\n\n快照于 "+FormatBeijingTime(now), color, buttons...)
 	expired := now.Sub(time.Unix(room.PinnedCardCreatedAt, 0)) > 13*24*time.Hour
 	rotate := room.PinnedCardID == "" || expired || receipt.Candidate != ""
 	if !rotate && receipt.Hash != hash {
@@ -241,7 +240,43 @@ func (cards *Cards) Update(ctx context.Context, roomID, title, body string, now 
 		}
 	}
 	if receipt.Hash != hash {
-		return cards.Update(ctx, roomID, title, body, now, buttons...)
+		return cards.Update(ctx, roomID, title, body, color, now, buttons...)
 	}
 	return nil
+}
+
+func pinnedCard(title, body, color string, buttons ...Button) map[string]any {
+	summary := CardSummary(title, body)
+	if strings.HasPrefix(body, "任务看板 · ") {
+		summary = workflow.Truncate(summaryText(strings.SplitN(body, "\n", 2)[0]), 60)
+	}
+	makeCard := func(text string, actions ...Button) map[string]any {
+		card := Card(title, text, color, actions...)
+		card["config"].(map[string]any)["summary"] = map[string]string{"content": summary}
+		return card
+	}
+	card := makeCard(body, buttons...)
+	serialized, _ := json.Marshal(card)
+	if len(serialized) <= 24*1024 {
+		return card
+	}
+	title = workflow.Truncate(title, 120)
+	color = workflow.Truncate(color, 20)
+	lines := []string{summary, "紧凑看板 · 完整状态请用 /workflow 或控制台查看"}
+	for _, line := range strings.Split(body, "\n") {
+		if strings.Contains(line, "**状态**") || strings.Contains(line, "已完成") ||
+			strings.Contains(line, "🔄") || strings.Contains(line, "🙋") ||
+			strings.Contains(line, "❌") || strings.Contains(line, "手动暂停") || strings.Contains(line, "排队中") {
+			lines = append(lines, workflow.Truncate(line, 180))
+		}
+	}
+	compact := workflow.Truncate(strings.Join(lines, "\n"), 6000)
+	for {
+		card = makeCard(compact)
+		serialized, _ = json.Marshal(card)
+		if len(serialized) <= 24*1024 {
+			return card
+		}
+		compact = workflow.Truncate(compact, len([]rune(compact))/2)
+	}
 }

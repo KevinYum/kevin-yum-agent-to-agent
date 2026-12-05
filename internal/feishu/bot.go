@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/workflow"
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
@@ -173,7 +176,26 @@ func Card(title, text, color string, buttons ...Button) map[string]any {
 	}
 	return map[string]any{
 		"schema": "2.0",
+		"config": map[string]any{"update_multi": true, "summary": map[string]string{"content": CardSummary(title, text)}},
 		"header": map[string]any{"title": map[string]string{"tag": "plain_text", "content": title}, "template": color},
 		"body":   map[string]any{"elements": elements},
 	}
+}
+
+var mentions = regexp.MustCompile(`(?s)<at\b[^>]*>.*?</at>`)
+var markdownLinks = regexp.MustCompile(`!?\[([^\]]*)\]\([^)]*\)`)
+var markdownSyntax = strings.NewReplacer("**", "", "*", "", "`", "", "#", "", "_", "", "~~", "", ">", "")
+
+func summaryText(value string) string {
+	value = mentions.ReplaceAllString(value, "")
+	value = markdownLinks.ReplaceAllString(value, "$1")
+	return strings.Join(strings.Fields(markdownSyntax.Replace(value)), " ")
+}
+
+func CardSummary(title, text string) string {
+	summary := summaryText(title) + "：" + summaryText(text)
+	if len([]rune(summary)) > 60 {
+		return workflow.Truncate(summary, 59) + "…"
+	}
+	return summary
 }

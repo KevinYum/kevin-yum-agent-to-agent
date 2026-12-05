@@ -71,21 +71,22 @@ func (phase Phase) Terminal() bool {
 }
 
 type Turn struct {
-	TurnID       string   `json:"turn_id"`
-	RoomID       string   `json:"room_id"`
-	RoleID       string   `json:"role_id"`
-	Phase        Phase    `json:"phase"`
-	Reason       string   `json:"reason"`
-	CauseID      string   `json:"cause_id"`
-	ParentTurnID string   `json:"parent_turn_id"`
-	SessionEpoch int64    `json:"session_epoch"`
-	Trigger      string   `json:"trigger"`
-	Preemptible  bool     `json:"preemptible"`
-	InputIDs     []string `json:"input_ids"`
-	Prompt       string   `json:"prompt"`
-	CreatedAt    int64    `json:"created_at"`
-	Request      *Start   `json:"-"`
-	Result       *Result  `json:"result,omitempty"`
+	WorkflowNodeID string   `json:"workflow_node_id"`
+	TurnID         string   `json:"turn_id"`
+	RoomID         string   `json:"room_id"`
+	RoleID         string   `json:"role_id"`
+	Phase          Phase    `json:"phase"`
+	Reason         string   `json:"reason"`
+	CauseID        string   `json:"cause_id"`
+	ParentTurnID   string   `json:"parent_turn_id"`
+	SessionEpoch   int64    `json:"session_epoch"`
+	Trigger        string   `json:"trigger"`
+	Preemptible    bool     `json:"preemptible"`
+	InputIDs       []string `json:"input_ids"`
+	Prompt         string   `json:"prompt"`
+	CreatedAt      int64    `json:"created_at"`
+	Request        *Start   `json:"-"`
+	Result         *Result  `json:"result,omitempty"`
 }
 
 type InboxEvent struct {
@@ -101,6 +102,7 @@ type InboxEvent struct {
 }
 
 type OutboxItem struct {
+	Meta        json.RawMessage `json:"meta_json,omitempty"`
 	OutboxID    string          `json:"outbox_id"`
 	RoomID      string          `json:"room_id"`
 	TurnID      string          `json:"turn_id"`

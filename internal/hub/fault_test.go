@@ -560,7 +560,7 @@ fi
 				for len(sent) > 0 {
 					card := <-sent
 					summary = summary || strings.Contains(card, "汇总")
-					alert = alert || (strings.Contains(card, "ROLE_ERROR · worker-1 (Failed)") && strings.Contains(card, reason))
+					alert = alert || (strings.Contains(card, "🚨 异常告警 · worker-1 (Failed)") && strings.Contains(card, reason))
 				}
 				if !summary || alert != (outcome == "failure") {
 					t.Fatal("missing summary or role alert", summary, alert)

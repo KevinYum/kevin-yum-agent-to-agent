@@ -1,5 +1,7 @@
 # RFC: A2A v2 架构设计（个人双机 Go 控制面 + 极简调谐状态机）
 
+> 后续扩展：RFC-002 v2.1 增加任务 DAG（Schema 5）、节点级确认/重试及语义卡片，执行规则与兼容回退见 [工作流说明](workflow-v2.md)。本文 v0.3 保留为基础架构设计。
+
 > **状态**：Draft **v0.3**（已吸收 **Astra 6 Ferry** & **Claude Opus** 双独立架构评审 + `BOE-CN` 实机探针验真；成熟后转正进入 `docs/architecture.md`）  
 > **定位**：纯粹个人使用的双机（`BOE-CN` Devbox + `Mac` 笔记本）多 Agent 协同控制面与执行系统  
 > **实现基准**：**Go** 静态二进制（`linux/amd64` + `darwin/arm64` 交叉编译）+ 明确声明的少量外部工具  

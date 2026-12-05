@@ -129,7 +129,7 @@ func TestIdleFeishuReadsDoNotAcquireWriteLock(t *testing.T) {
 	if err := control.Tick(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if err := cards.Update(context.Background(), "room", "title", "body", now); err != nil {
+	if err := cards.Update(context.Background(), "room", "title", "body", "blue", now); err != nil {
 		t.Fatal(err)
 	}
 	lock, err := adapter.Store.WriteDB.Begin()
@@ -144,7 +144,7 @@ func TestIdleFeishuReadsDoNotAcquireWriteLock(t *testing.T) {
 			t.Fatal("idle reader acquired writer", err)
 		}
 	}
-	if err := cards.Update(ctx, "room", "title", "body", now.Add(time.Hour)); err != nil {
+	if err := cards.Update(ctx, "room", "title", "body", "blue", now.Add(time.Hour)); err != nil {
 		t.Fatal("unchanged card acquired writer", err)
 	}
 }
@@ -347,7 +347,7 @@ func TestCard429DoesNotBlockSettlementOrReactionCleanup(t *testing.T) {
 	cards := NewCards(adapter.Store, adapter.Bot)
 	cards.Limiter = rate.NewLimiter(rate.Inf, 1)
 	for range 4 {
-		err := cards.Update(ctx, "room", "state", "body", time.Now())
+		err := cards.Update(ctx, "room", "state", "body", "blue", time.Now())
 		if err == nil || RetryDelay(err, 0) < 30*time.Second {
 			t.Fatal("429 retry was not honored", err)
 		}
@@ -409,7 +409,7 @@ func TestCardsSingleWriterHashDebounceAndRotation(t *testing.T) {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			cards.Request("room", "status", "same", now)
+			cards.Request("room", "status", "same", "blue", now)
 		}()
 	}
 	workers.Wait()
@@ -431,33 +431,33 @@ func TestCardsSingleWriterHashDebounceAndRotation(t *testing.T) {
 	if peak.Load() != 1 || sends.Load() != 1 || pins.Load() != 1 {
 		t.Fatal("single writer violated", peak.Load(), sends.Load(), pins.Load())
 	}
-	if err := cards.Update(context.Background(), "room", "status", "same", now.Add(time.Hour)); err != nil {
+	if err := cards.Update(context.Background(), "room", "status", "same", "blue", now.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if patches.Load() != 0 {
 		t.Fatal("unchanged content patched")
 	}
-	if err := cards.Update(context.Background(), "room", "status", "same", now.Add(14*24*time.Hour)); err != nil {
+	if err := cards.Update(context.Background(), "room", "status", "same", "blue", now.Add(14*24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if sends.Load() != 2 || pins.Load() != 2 || unpins.Load() != 1 {
 		t.Fatal("old card did not rotate")
 	}
 	uneditable.Store(true)
-	if err := cards.Update(context.Background(), "room", "status", "changed", now.Add(14*24*time.Hour)); err != nil {
+	if err := cards.Update(context.Background(), "room", "status", "changed", "blue", now.Add(14*24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if sends.Load() != 3 || unpins.Load() != 2 {
 		t.Fatal("uneditable card did not rotate")
 	}
 	for index := range 11 {
-		cards.Request("debounce", "title", fmt.Sprint(index), now.Add(time.Duration(index)*time.Second))
+		cards.Request("debounce", "title", fmt.Sprint(index), "blue", now.Add(time.Duration(index)*time.Second))
 	}
 	cards.Debounce = 3 * time.Second
 	if !cards.due(cards.pending["debounce"], now.Add(10*time.Second)) {
 		t.Fatal("continuous changes starved maximum wait")
 	}
-	cards.Request("quiet", "title", "body", now)
+	cards.Request("quiet", "title", "body", "blue", now)
 	if cards.due(cards.pending["quiet"], now.Add(2*time.Second)) || !cards.due(cards.pending["quiet"], now.Add(3*time.Second)) {
 		t.Fatal("debounce is not three seconds")
 	}
@@ -524,7 +524,7 @@ func TestConsoleButtonChangesInvalidatePinnedCard(t *testing.T) {
 	first := Button{Text: "🖥️ 打开实时控制台", URL: "http://console:18790"}
 	second := Button{Text: first.Text, URL: "http://console:18791"}
 	for _, buttons := range [][]Button{{first}, {first}, {second}, nil, nil} {
-		if err := cards.Update(context.Background(), "room", "title", "unchanged", now, buttons...); err != nil {
+		if err := cards.Update(context.Background(), "room", "title", "unchanged", "blue", now, buttons...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -532,16 +532,16 @@ func TestConsoleButtonChangesInvalidatePinnedCard(t *testing.T) {
 		t.Fatal("button changes not hashed independently", patches.Load())
 	}
 	buttons := []Button{first}
-	cards.Request("room", "title", "unchanged", now, buttons...)
+	cards.Request("room", "title", "unchanged", "blue", now, buttons...)
 	buttons[0] = second
 	if cards.pending["room"].buttons[0] != first {
 		t.Fatal("caller mutated pending buttons")
 	}
-	cards.Request("room", "title", "unchanged", now.Add(time.Second), second)
+	cards.Request("room", "title", "unchanged", "blue", now.Add(time.Second), second)
 	if cards.pending["room"].buttons[0] != second {
 		t.Fatal("button-only request was ignored")
 	}
-	cards.Request("room", "title", "unchanged", now.Add(2*time.Second))
+	cards.Request("room", "title", "unchanged", "blue", now.Add(2*time.Second))
 	if len(cards.pending["room"].buttons) != 0 {
 		t.Fatal("removed button remained pending")
 	}
@@ -643,7 +643,7 @@ func TestRoleErrorCardIncludesActionableFailure(t *testing.T) {
 		header := card["header"].(map[string]any)
 		title := header["title"].(map[string]string)["content"]
 		body := card["body"].(map[string]any)["elements"].([]any)[0].(map[string]string)["content"]
-		if header["template"] != "red" || title != "ROLE_ERROR · "+role+" (Failed)" ||
+		if header["template"] != "red" || title != "🚨 异常告警 · "+role+" (Failed)" ||
 			!strings.Contains(body, "角色: "+role+"\n阶段: Failed") ||
 			!strings.Contains(body, "原因: turn_timeout") || !strings.Contains(body, "failed-turn") ||
 			!strings.Contains(body, "<at id=ou_owner></at>") ||

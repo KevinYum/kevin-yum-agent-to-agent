@@ -12,7 +12,7 @@ description: Coordinate multi-role engineering tasks and persistent Devbox conci
 ## 一、核心架构与角色模型（统一 `1 Coordinator + 0..N Workers`）
 
 1. **Go v2 控制面与执行面解耦（SQLite WAL + 直连 WSS）**
-   - **`a2a hub`**（BOE-CN 唯一控制面）：原生 `oapi-sdk-go/v3` 飞书长连接、SQLite WAL 状态机（单一写连接）、WSS Node Broker（证书 SHA-256 pinning + 每节点 Bearer Token）、Outbox/Pinned Card 调度，以及内置零依赖**只读实时 Web 控制台**（`Tasks / Coordinators / Workers / Models` 四大一等视图 + Nodes 在线灯 + 2s SSE 推流 + 最近事件流）。总控群置顶卡「🌐 A2A 全局控制台」原生附带「🖥️ 打开实时控制台」按钮。**所有 `a2a hub` 重启/切流统一由总控群（`concierge`）统筹执行**：子任务群调用 `a2a ctl hub restart --text "<原因>"` 时，Hub 自动拦截直重启并转发 `[HUB_RESTART_REQUEST]` 给总控群，由总控盘点所有活跃任务后统一平滑重启。
+   - **`a2a hub`**（BOE-CN 唯一控制面）：原生 `oapi-sdk-go/v3` 飞书长连接、SQLite WAL 状态机（单一写连接）、WSS Node Broker（证书 SHA-256 pinning + 每节点 Bearer Token）、Outbox/Pinned Card 调度，以及内置零依赖**只读实时 Web 控制台**（`Tasks / Coordinators / Workers / Models` 四大一等视图 + Nodes 在线灯 + 2s SSE 推流 + 最近事件流）。总控群置顶卡「🌐 全局控制台」原生附带「🖥️ 打开实时控制台」按钮。**所有 `a2a hub` 重启/切流统一由总控群（`concierge`）统筹执行**：子任务群调用 `a2a ctl hub restart --text "<原因>"` 时，Hub 自动拦截直重启并转发 `[HUB_RESTART_REQUEST]` 给总控群，由总控盘点所有活跃任务后统一平滑重启。
    - **`a2a node`**（BOE-CN 与 Mac 各一个无状态执行守护）：本地 `run_journal`、进程组隔离与超时硬清理；Hub 重启/升级绝不中断正在运行的 Worker/Coordinator Turn。
    - **`a2a-guardian`**（纯 Go stdlib 守护进程）：监控 Hub 存活与进程恢复，异常超限时经飞书自定义机器人 Webhook 发红卡告警。
    - **`local` / Agent App 直驱不丢失**：不需要通过飞书总控群时，当前 Agent App 可直接调用 `a2a ctl`（对在线或 `offline: true` Hub 执行 `room create` / `role attach` / `dispatch` / `say`），或继续使用仓内保留的 Python v1 `--mode local` 文件总线脚本。
@@ -49,6 +49,8 @@ description: Coordinate multi-role engineering tasks and persistent Devbox conci
 ## 三、标准操作命令
 
 ### 1. Go v2 生产命令（`a2a` 位于 `~/.local/bin/a2a`）
+
+工作流感知版本（Schema 5）默认给 task 创建 `dev-ship` 草稿；纯自由派单使用 `--template none`，concierge 默认无 DAG。`a2a ctl workflow show|set|activate|approve|retry|skip --room <id>` 使用 `--step` 指定步骤（不是主机 `--node`）；`set` 仅草稿可用。人类 `/approve` 才激活或批准门，工作流轮次严禁自批（含借 `say "/approve"` 绕过）；门不暂停其他分支。设计阶段须挂载模板所需的 `worker-coder`；Worker 默认静默，DAG 驱动下游，不使用 `NEXT_TARGET`。回复可附 `CARD_TITLE:`，Coordinator 工作流验收可用 `NODE_RETRY: <上游step> <原因>`。生产仍需独立部署验收，不得因本文更新自行切流。
 
 ```bash
 # 查看 Hub / 节点 / 房间状态（Coordinator 子进程内已自动注入 A2A_ADMIN_SOCKET 与 A2A_ROOM_ID）

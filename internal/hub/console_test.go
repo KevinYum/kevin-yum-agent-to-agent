@@ -186,7 +186,7 @@ func TestMigratedPinnedCardUpdatesOrRotatesWithoutDuplicatePin(t *testing.T) {
 					if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
 						t.Error(err)
 					}
-					for _, text := range []string{"🌐 A2A 全局控制台", "🖥️ 打开实时控制台", "http://console.test"} {
+					for _, text := range []string{"🌐 全局控制台", "🖥️ 打开实时控制台", "http://console.test"} {
 						if !strings.Contains(payload["content"], text) {
 							t.Error("upgraded card missing content", text)
 						}
@@ -207,7 +207,7 @@ func TestMigratedPinnedCardUpdatesOrRotatesWithoutDuplicatePin(t *testing.T) {
 			}
 			control.Cards.Limiter = rate.NewLimiter(rate.Inf, 1)
 			for range 2 {
-				err := control.Cards.Update(context.Background(), "legacy", "🌐 A2A 全局控制台", "snapshot", time.Now(),
+				err := control.Cards.Update(context.Background(), "legacy", "🌐 全局控制台", "snapshot", "blue", time.Now(),
 					feishu.Button{Text: "🖥️ 打开实时控制台", URL: "http://console.test"})
 				if err != nil {
 					t.Fatal(err)

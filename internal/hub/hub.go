@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/reconciler"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/workflow"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -362,10 +364,11 @@ FROM model_health WHERE hour>=?`, time.Now().Add(-24*time.Hour).Unix()/3600*3600
 			if room.Status == "closed" {
 				continue
 			}
-			title, body := "A2A "+room.Slug, room.Slug+": "+room.Status+"\n"
+			title, body, color := "📋 任务看板 · "+room.Slug, room.Slug+": "+room.Status+"\n", "blue"
+			hasWorkflow := false
 			var buttons []feishu.Button
 			if room.Kind == "concierge" {
-				title, body = "🌐 A2A 全局控制台", global+health
+				title, body = "🌐 全局控制台", global+health
 				if hub.Config.ConsoleURL != "" {
 					buttons = append(buttons, feishu.Button{Text: "🖥️ 打开实时控制台", URL: hub.Config.ConsoleURL})
 				}
@@ -374,14 +377,27 @@ FROM model_health WHERE hour>=?`, time.Now().Add(-24*time.Hour).Unix()/3600*3600
 						body += item.Slug + ": " + item.Status + "\n"
 					}
 				}
+			} else {
+				wf, err := hub.Store.Workflow(ctx, room.RoomID)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					slog.Warn("Snapshot workflow read failed", "error", err)
+					continue
+				}
+				if err == nil {
+					hasWorkflow = true
+					body = workflow.BoardSummary(wf) + "\n" + workflow.RenderBoard(room, wf, turns)
+					color = workflow.BoardColor(room, wf)
+				} else if room.Status == "paused" {
+					color = "grey"
+				}
 			}
 			for _, turn := range turns {
-				if room.Kind == "concierge" || turn.RoomID == room.RoomID {
+				if room.Kind == "concierge" || (!hasWorkflow && turn.RoomID == room.RoomID) {
 					body += fmt.Sprintf("%s/%s: %s (%s) | %s\n", turn.RoomID, turn.RoleID, turn.Phase,
 						turn.Reason, feishu.FormatBeijingTime(time.UnixMilli(turn.CreatedAt)))
 				}
 			}
-			hub.Cards.Request(room.RoomID, title, strings.TrimSpace(body), time.Now(), buttons...)
+			hub.Cards.Request(room.RoomID, title, strings.TrimSpace(body), color, time.Now(), buttons...)
 		}
 	}
 }

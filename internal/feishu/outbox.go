@@ -31,57 +31,104 @@ func ReplyCard(payload json.RawMessage, kind, owner string) map[string]any {
 }
 
 func ReplyCardAt(payload json.RawMessage, kind, owner string, at time.Time) map[string]any {
+	return ReplyCardWithContext(payload, kind, CardContext{Owner: owner, At: at})
+}
+
+type CardContext struct {
+	RoomKind string
+	RoomSlug string
+	Owner    string
+	Meta     json.RawMessage
+	At       time.Time
+}
+
+func ReplyCardWithContext(payload json.RawMessage, kind string, context CardContext) map[string]any {
 	var text string
-	color, title := "blue", "A2A"
+	color, title := "blue", "🧭 Coordinator"
+	if context.RoomKind == "concierge" {
+		title = "🧭 总控台"
+	}
+	role, phase := "", ""
 	if json.Unmarshal(payload, &text) != nil {
 		var detail struct {
-			Tag    string `json:"tag"`
-			Reason string `json:"reason"`
-			RoleID string `json:"role_id"`
-			Phase  string `json:"phase"`
-			TurnID string `json:"turn_id"`
+			Tag         string `json:"tag"`
+			Reason      string `json:"reason"`
+			RoleID      string `json:"role_id"`
+			Phase       string `json:"phase"`
+			TurnID      string `json:"turn_id"`
+			NodeID      string `json:"node_id"`
+			Attempt     int    `json:"attempt"`
+			Limit       int    `json:"limit"`
+			Disposition string `json:"disposition"`
 		}
 		_ = json.Unmarshal(payload, &detail)
 		text = detail.Tag + "\n" + detail.Reason
 		if kind == "alert" {
-			title = detail.Tag
-			if detail.RoleID != "" {
-				title += " · " + detail.RoleID + " (" + detail.Phase + ")"
-			}
+			role, phase = detail.RoleID, detail.Phase
 			text = "角色: " + detail.RoleID + "\n阶段: " + detail.Phase + "\n原因: " + detail.Reason
 			if detail.TurnID != "" {
 				text += "\nTurn: " + detail.TurnID
 			}
-			if detail.RoleID == "coordinator" {
+			if detail.NodeID != "" {
+				text += fmt.Sprintf("\n节点: %s · 尝试 %d/%d\n%s", detail.NodeID, detail.Attempt, detail.Limit, detail.Disposition)
+			} else if detail.RoleID == "coordinator" {
 				text += "\n可重发消息重试，或发送 /new 重置会话"
 			}
 		}
 	}
 	state := ""
+	short, cardKind := "", ""
 	if kind == "alert" {
 		text = strings.NewReplacer("<", "＜", ">", "＞", "[", "［", "]", "］", "`", "｀").Replace(text)
 	} else {
-		state, text = reconciler.ReplyState(text)
-	}
-	if state == "NEED_INPUT" {
-		color = "purple"
-	}
-	if kind == "alert" {
-		color = "red"
-		if title == "A2A" || title == "" {
-			title = "ROLE_ERROR"
+		meta, body := reconciler.ParseReplyMeta(text)
+		state, short, text = meta.State, meta.CardTitle, body
+		var metadata struct {
+			Kind  string `json:"card_kind"`
+			Title string `json:"title"`
+			State string `json:"state"`
+		}
+		_ = json.Unmarshal(context.Meta, &metadata)
+		cardKind = metadata.Kind
+		if metadata.Title != "" {
+			short = metadata.Title
+		}
+		if metadata.State != "" {
+			state = metadata.State
 		}
 	}
-	if state == "NEED_INPUT" || state == "DONE_PAUSED" || kind == "alert" {
-		text = "<at id=" + html.EscapeString(owner) + "></at>\n" + text
+	mention := false
+	switch {
+	case kind == "alert":
+		title, color, mention = "🚨 异常告警", "red", true
+		if role != "" {
+			title += " · " + role
+			if phase != "" {
+				title += " (" + phase + ")"
+			}
+		}
+	case kind == "status_card" || cardKind == "system":
+		title, color = "⚙️ 系统回执", "grey"
+	case state == "NEED_INPUT" || cardKind == "gate":
+		title, color, mention = "🙋 待你拍板", "purple", true
+	case state == "DONE_PAUSED" || cardKind == "done":
+		title, color, mention = "✅ 已完成 · 待验收", "green", true
+	case state == "ACTIVE" || cardKind == "milestone":
+		title, color = "📊 进展同步", "turquoise"
+	}
+	if short != "" {
+		title += " · " + string([]rune(short)[:min(len([]rune(short)), 24)])
+	}
+	if mention && context.Owner != "" {
+		text = "<at id=" + html.EscapeString(context.Owner) + "></at>\n" + text
 	}
 	card := Card(title, text, color)
-	if !at.IsZero() {
+	if !context.At.IsZero() {
 		body := card["body"].(map[string]any)
 		elements := body["elements"].([]any)
 		elements = append(elements, map[string]string{
 			"tag":     "markdown",
-			"content": "🕒 " + FormatBeijingTime(at),
+			"content": "🕒 " + FormatBeijingTime(context.At),
 		})
 		body["elements"] = elements
 	}
@@ -104,11 +151,12 @@ func (adapter *Adapter) FlushMessages(ctx context.Context) error {
 		if pinned.Pinned {
 			continue
 		}
-		var chat string
-		if err := adapter.Store.ReadDB.QueryRowContext(ctx, "SELECT chat_id FROM rooms WHERE room_id=?", item.RoomID).Scan(&chat); err != nil {
+		var chat, roomKind, slug string
+		if err := adapter.Store.ReadDB.QueryRowContext(ctx, "SELECT chat_id,kind,slug FROM rooms WHERE room_id=?", item.RoomID).Scan(&chat, &roomKind, &slug); err != nil {
 			return err
 		}
-		id, failure := adapter.Bot.send(ctx, chat, item.FeishuUUID, ReplyCardAt(item.Payload, item.Kind, adapter.Owner, time.Now()))
+		id, failure := adapter.Bot.send(ctx, chat, item.FeishuUUID, ReplyCardWithContext(item.Payload, item.Kind,
+			CardContext{RoomKind: roomKind, RoomSlug: slug, Owner: adapter.Owner, Meta: item.Meta, At: time.Now()}))
 		if err := adapter.Store.Write(ctx, func(transaction *store.Tx) error {
 			state, retry := "sent", int64(0)
 			if failure != nil {

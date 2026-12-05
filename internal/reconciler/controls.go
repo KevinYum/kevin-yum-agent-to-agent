@@ -8,9 +8,10 @@ import (
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/workflow"
 )
 
-const Help = "/help /status /new /pause /resume /stop /close /worker <message> /worker-<name> <message>"
+const Help = "/help /status /workflow /approve [step] /retry <step> [reason] /skip <step> /new /pause /resume /stop /close /worker <message> /worker-<name> <message>"
 
 func (reconciler *Reconciler) controls(transaction *store.Tx, jobs *[]job) error {
 	inputs, err := transaction.PendingInbox()
@@ -22,6 +23,31 @@ func (reconciler *Reconciler) controls(transaction *store.Tx, jobs *[]job) error
 			continue
 		}
 		body := strings.TrimSpace(event.Body)
+		fields := strings.Fields(body)
+		if len(fields) > 0 && (fields[0] == "/workflow" || fields[0] == "/approve" || fields[0] == "/retry" || fields[0] == "/skip") {
+			step, reason := "", ""
+			if len(fields) > 1 {
+				step = fields[1]
+			}
+			if len(fields) > 2 {
+				reason = strings.Join(fields[2:], " ")
+			}
+			action := strings.TrimPrefix(fields[0], "/")
+			if action == "workflow" {
+				action = "show"
+			}
+			reply, failure := WorkflowControl(transaction, event.RoomID, action, step, reason)
+			if failure != nil {
+				reply = failure.Error()
+			}
+			if err := notice(transaction, event.RoomID, event.MessageID, "status_card", "workflow", reply); err != nil {
+				return err
+			}
+			if err := transaction.InputState([]string{event.MessageID}, "committed", ""); err != nil {
+				return err
+			}
+			continue
+		}
 		switch body {
 		case "/new", "/pause", "/resume", "/stop", "/close":
 			if err := reconciler.control(transaction, event, jobs); err != nil {
@@ -36,7 +62,7 @@ func (reconciler *Reconciler) controls(transaction *store.Tx, jobs *[]job) error
 				}
 				reply = fmt.Sprintf("%s: %s", room.Slug, room.Status)
 			}
-			if err := notice(transaction, event.RoomID, event.MessageID, "reply", "command", reply); err != nil {
+			if err := notice(transaction, event.RoomID, event.MessageID, "status_card", "command", reply); err != nil {
 				return err
 			}
 			if err := transaction.InputState([]string{event.MessageID}, "committed", ""); err != nil {
@@ -54,7 +80,7 @@ func (reconciler *Reconciler) controls(transaction *store.Tx, jobs *[]job) error
 			}
 			text := strings.TrimSpace(strings.TrimPrefix(body, fields[0]))
 			if err != nil || !agent.Enabled || text == "" {
-				if err := notice(transaction, event.RoomID, event.MessageID, "reply", "command", "Worker unavailable or message missing"); err != nil {
+				if err := notice(transaction, event.RoomID, event.MessageID, "status_card", "command", "Worker unavailable or message missing"); err != nil {
 					return err
 				}
 				if err := transaction.InputState([]string{event.MessageID}, "committed", ""); err != nil {
@@ -68,21 +94,54 @@ func (reconciler *Reconciler) controls(transaction *store.Tx, jobs *[]job) error
 	return nil
 }
 
-func ReplyState(reply string) (string, string) {
-	var state string
+type ReplyMeta struct {
+	State         string
+	CardTitle     string
+	RetryNode     string
+	RetryReason   string
+	NextTargets   []string
+	HasNextTarget bool
+}
+
+func ParseReplyMeta(reply string) (ReplyMeta, string) {
+	var meta ReplyMeta
 	var lines []string
 	for _, line := range strings.Split(reply, "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "TASK_STATE:") {
-			value := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "TASK_STATE:"))
-			switch value {
-			case "NEED_INPUT", "DONE_PAUSED", "RESUME", "ACTIVE":
-				state = value
+		key, value, found := strings.Cut(strings.TrimSpace(line), ":")
+		value = strings.TrimSpace(value)
+		if found {
+			switch key {
+			case "TASK_STATE":
+				switch value {
+				case "NEED_INPUT", "DONE_PAUSED", "RESUME", "ACTIVE":
+					meta.State = value
+				}
+				continue
+			case "CARD_TITLE":
+				meta.CardTitle = workflow.Truncate(value, 24)
+				continue
+			case "NODE_RETRY":
+				fields := strings.Fields(value)
+				if len(fields) > 0 {
+					meta.RetryNode = fields[0]
+					meta.RetryReason = strings.TrimSpace(strings.TrimPrefix(value, fields[0]))
+				}
+				continue
+			case "NEXT_TARGET":
+				meta.HasNextTarget = true
+				_, targets := nextTargets(line)
+				meta.NextTargets = append(meta.NextTargets, targets...)
 				continue
 			}
 		}
 		lines = append(lines, line)
 	}
-	return state, strings.TrimSpace(strings.Join(lines, "\n"))
+	return meta, strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+func ReplyState(reply string) (string, string) {
+	meta, body := ParseReplyMeta(reply)
+	return meta.State, body
 }
 
 func applyReplyState(transaction *store.Tx, roomID, reply string) error {

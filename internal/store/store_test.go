@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,29 @@ import (
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 )
+
+func TestWriteNormalizesCancelledRollbackOnly(t *testing.T) {
+	database := testStore(t)
+	for _, cancelled := range []bool{true, false} {
+		ctx, cancel := context.WithCancel(context.Background())
+		err := database.Write(ctx, func(transaction *Tx) error {
+			if cancelled {
+				cancel()
+			}
+			_ = transaction.Rollback()
+			_, err := transaction.Meta("compat_min")
+			return err
+		})
+		expected := error(sql.ErrTxDone)
+		if cancelled {
+			expected = context.Canceled
+		}
+		cancel()
+		if !errors.Is(err, expected) {
+			t.Fatalf("cancelled=%t: got %v, want %v", cancelled, err, expected)
+		}
+	}
+}
 
 func testStore(t *testing.T) *Store {
 	t.Helper()

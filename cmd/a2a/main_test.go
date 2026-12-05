@@ -37,6 +37,10 @@ func TestCLIAdminCommandsUseOnlyUnixSocket(t *testing.T) {
 	})}
 	go server.Serve(listener)
 	defer server.Close()
+	specPath := filepath.Join(root, "spec.json")
+	if err := os.WriteFile(specPath, []byte(`{"nodes":[{"id":"build","role":"worker"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	for _, test := range []struct {
 		args      []string
 		operation string
@@ -45,6 +49,15 @@ func TestCLIAdminCommandsUseOnlyUnixSocket(t *testing.T) {
 		{[]string{"hub", "restart", "--turn-id", "calling"}, "hub restart"},
 		{[]string{"room", "list"}, "room list"},
 		{[]string{"room", "create", "--room", "room", "--slug", "slug", "--chat-id", "chat", "--persistent"}, "room create"},
+		{[]string{"room", "create", "--room", "room", "--template", "quick-fix"}, "room create"},
+		{[]string{"workflow", "show", "--room", "room"}, "workflow show"},
+		{[]string{"workflow", "set", "--room", "room", "--template", "dev-ship"}, "workflow set"},
+		{[]string{"workflow", "set", "--room", "room", "--file", specPath}, "workflow set"},
+		{[]string{"workflow", "set", "--room", "room", "--spec", `{"nodes":[{"id":"build","role":"worker"}]}`}, "workflow set"},
+		{[]string{"workflow", "activate", "--room", "room", "--approve", "design"}, "workflow activate"},
+		{[]string{"workflow", "approve", "--room", "room", "--step", "design"}, "workflow approve"},
+		{[]string{"workflow", "retry", "--room", "room", "--step", "build", "--text", "fix"}, "workflow retry"},
+		{[]string{"workflow", "skip", "--room", "room", "--step", "build"}, "workflow skip"},
 		{[]string{"room", "pause", "--room", "room"}, "room pause"},
 		{[]string{"room", "resume", "--room", "room"}, "room resume"},
 		{[]string{"room", "close", "--room", "room"}, "room close"},
@@ -63,6 +76,20 @@ func TestCLIAdminCommandsUseOnlyUnixSocket(t *testing.T) {
 			command := <-received
 			if command.Operation != test.operation {
 				t.Fatal(command)
+			}
+			if strings.HasPrefix(command.Operation, "workflow ") {
+				if command.Agent.Node != "" {
+					t.Fatal("workflow step collided with host node", command)
+				}
+				if command.Operation == "workflow activate" && command.Approve != "design" {
+					t.Fatal(command)
+				}
+				if command.Operation == "workflow retry" && (command.Step != "build" || command.Text != "fix") {
+					t.Fatal(command)
+				}
+				if command.Operation == "workflow set" && command.Template == "" && (!json.Valid(command.Spec) || command.Path != "") {
+					t.Fatal("file not transferred as JSON spec", command)
+				}
 			}
 			if command.Operation == "hub restart" && command.TurnID != "calling" {
 				t.Fatal(command)

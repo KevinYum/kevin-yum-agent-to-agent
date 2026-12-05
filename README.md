@@ -63,7 +63,7 @@ A2A v2 将控制面（`BOE-CN` 唯一）与执行节点（`BOE-CN` + `Mac`）彻
 }
 ```
 
-`console_listen` 留空则不启动；监听失败只记录日志、不终止 Hub。`console_url` 是浏览器可达的地址，总控群（concierge）的「🌐 A2A 全局控制台」置顶卡自动附带「🖥️ 打开实时控制台」按钮；按钮不携带访问口令。
+`console_listen` 留空则不启动；监听失败只记录日志、不终止 Hub。`console_url` 是浏览器可达的地址，总控群（concierge）的「🌐 全局控制台」置顶卡自动附带「🖥️ 打开实时控制台」按钮；按钮不携带访问口令。
 
 控制台顶部展示 Hub、Nodes 在线灯和 SSE 心跳，下方为可快速筛选的 **Tasks / Coordinators / Workers / Models** 四个一等板块与最近 50 条 Events；移动端单列、桌面端双列，无前端构建链、无外部资源、无新增 Go 依赖。`/api/state` 保留原 `hub/nodes/rooms/health/events` 字段，新增 `tasks/coordinators/workers/models`。快照只查询 SQLite 只读连接及内存状态，SSE 每 2s 推送，每连接单槽队列、5s 写超时，慢客户端独立断开重连。运行计时取 `TurnStarted` 事件（缺失显示 N/A），排队计时取 Turn 创建时间；健康统计沿用小时桶，起始桶可能覆盖 24h 边界前不足一小时的数据。
 
@@ -82,9 +82,13 @@ a2a ctl dispatch --role worker-dev --text "完成实现并回报验证结果"
 a2a ctl artifact publish --room "$A2A_ROOM_ID" --file report.md
 ```
 
-子进程接收 `A2A_ADMIN_SOCKET / A2A_ROOM_ID / A2A_ROLE_ID / A2A_TURN_ID`，不继承节点令牌与飞书密钥。Unix socket 必须在执行节点可访问。`dispatch` 从当前 Turn 继承 CauseID / ParentTurnID；外部调用无 Turn 时建立新 CauseID，不允许 Coordinator 自派发。Coordinator 首次会话带五行操作引导，回复中的独立 `NEXT_TARGET: @worker-dev` 行会被剥离并派发（支持多个目标），控制行之外无正文时发送确认卡。
+子进程接收 `A2A_ADMIN_SOCKET / A2A_ROOM_ID / A2A_ROLE_ID / A2A_TURN_ID`，不继承节点令牌与飞书密钥。Unix socket 必须在执行节点可访问。`dispatch` 从当前 Turn 继承 CauseID / ParentTurnID；外部调用无 Turn 时建立新 CauseID，不允许 Coordinator 自派发。Coordinator 首次会话带精简操作引导，自由聊天回复中的独立 `NEXT_TARGET: @worker-dev` 行会被剥离并派发（支持多个目标），控制行之外无正文时发送确认卡。
 
-Coordinator / Worker 单轮硬超时分别为 900 / 1800 秒，超时清理进程组并上报 `turn_timeout`；主动取消仍为 `Interrupted / cancelled`。恢复会话失效时清空会话，下一轮重新建立、不当轮自动重试。Worker 所有终态通过 `[WORKER_RESULT] role=… phase=… reason=…` 回传 Coordinator；暂停房间保留待处理回调，关闭房间不再启动新轮次。失败红卡携带角色、阶段、Turn 与 stderr 末行摘要，Coordinator 失败时提示重试或 `/new`。
+Coordinator / Worker 单轮硬超时分别为 900 / 1800 秒，超时清理进程组并上报 `turn_timeout`；主动取消仍为 `Interrupted / cancelled`。恢复会话失效时清空会话，下一轮重新建立、不当轮自动重试。自由派单 Worker 的终态通过 `[WORKER_RESULT] role=… phase=… reason=…` 回传 Coordinator；暂停房间保留待处理回调，关闭房间不再启动新轮次。失败红卡携带角色、阶段、Turn 与 stderr 末行摘要，Coordinator 失败时提示重试或 `/new`。
+
+### 标准任务工作流（RFC-002 v2.1）
+
+新任务默认 `dev-ship` 草稿（设计确认 → worker-coder 实现 → 验收），可选 `batch-case`、`quick-fix` 或 `--template none`；总控默认无工作流。`/approve` 激活或批准门，`/retry <step>` 重跑，`/skip <step>` 跳过，`/workflow` 查看。门不暂停房间，Worker 默认静默，任务置顶卡及 Web Tasks 展示实时 DAG。CLI、状态隔离、自审批护栏和 Schema 5 回退要求见 [工作流说明](docs/workflow-v2.md)；隔离试验用 `python3 scripts/workflow_trial.py`。
 
 ### 1. Mac 与 `BOE-CN` 软链全局 Skill `agent-to-agent`
 ```bash
