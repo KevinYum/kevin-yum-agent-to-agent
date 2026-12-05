@@ -48,13 +48,15 @@ VALUES(?,'mac','claude',?,1,0,0,0,0,0,0,0,0,0)`, time.Now().Unix()/3600*3600, na
 		}
 		if health.Runner == "claude" {
 			foundDefault++
-			if health.Model != "default" || health.Turns != 2 || health.ErrorRate == nil || *health.ErrorRate != 0 {
+			if health.Model != "default" || health.Turns != 0 || health.ErrorRate != nil || health.Legacy == nil ||
+				health.Legacy.Turns != 2 || health.Legacy.ErrorRate == nil || *health.Legacy.ErrorRate != 0 ||
+				!strings.Contains(ModelMetrics(health), "旧turn口径 0.0% (0/2)") {
 				t.Fatal("default buckets not coalesced", health)
 			}
 		}
 		if health.Provider == "test-provider" {
 			foundEmpty++
-			if health.Turns != 0 || ModelMetrics(health) != "暂无样本 (0)" {
+			if health.Turns != 0 || ModelMetrics(health) != "待升级 node 探针" {
 				t.Fatal("configured model lost", health)
 			}
 		}
@@ -277,7 +279,7 @@ func TestCardRefreshKeepsEveryPanelCollapsed(t *testing.T) {
 				modelTitle := elements[2].(map[string]any)["header"].(map[string]any)["title"].(map[string]string)["content"]
 				wantTitle := "模型 · 最近 10 分钟"
 				if bucket == "24h" {
-					wantTitle = "模型 · 最近 24h（小时桶）"
+					wantTitle = "模型 · 最近 24h（分钟桶）"
 				}
 				if modelTitle != wantTitle {
 					t.Fatal("collapsed model panel lost its window label", modelTitle)

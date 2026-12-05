@@ -168,27 +168,30 @@ function render(state) {
     return panel;
   });
   const health = modelBucket === '10m' ? state.health : state.health_24h;
-  byID('health-window').textContent = (modelBucket === '10m' ? '最近 10 分钟 · 分钟桶起于 ' : '最近 24h · 小时桶起于 ') + date(health.from * 1000);
+  byID('health-window').textContent = (modelBucket === '10m' ? '最近 10 分钟 · 分钟桶起于 ' : '最近 24h · 分钟桶起于 ') + date(health.from * 1000);
   byID('model-bucket').textContent = modelBucket === '10m' ? '📊 切到 24h' : '📊 切回 10m';
   list('models', modelBucket === '10m' ? state.models_10m : state.models_24h, model => {
     const panel = element('article', 'panel');
     const header = element('div', 'spread');
-    header.append(element('h3', 'mono', model.model), pill(model.turns === 0 ? '0 turns (暂无样本)' : model.status === 'incomplete' ? '采集口径不足' : model.status, {healthy:'good', degraded:'warn', alert:'bad'}[model.status]));
+    header.append(element('h3', 'mono', model.model), pill(model.status === 'upgrade_required' ? '待升级 node 探针' : model.requests === 0 ? '暂无样本 (0)' : model.status, {healthy:'good', degraded:'warn', alert:'bad'}[model.status]));
     panel.append(header, element('p', 'meta mono', model.runner + ' / ' + (model.provider || '未记录 / 默认 provider')));
     const metrics = element('div', 'metrics');
-    const primary = [['error_rate', model.error_rate == null ? 'N/A' : model.error_rate.toFixed(1) + '%'],
-      ['err/turns', (model.error_rate == null ? 'N/A' : model.error_turns) + '/' + model.turns]];
+    const primary = [['错误率', model.error_rate == null ? 'N/A' : model.error_rate.toFixed(1) + '%'],
+      ['err/requests', model.errors + '/' + model.requests]];
     const secondary = [['Errors', model.errors], ['HTTP', model.http], ['Timeouts', model.timeouts],
-      ['Quota', model.quota], ['Fair-share', model.fair_share], ['Queue', model.queue], ['Reconnect', model.reconnect],
-      ['max_wait(s)', model.peak_wait_seconds.toFixed(1)]];
-    for (const metric of [...primary, ['Turns', model.turns], ...secondary]) {
+      ['Quota', model.quota], ['Fair-share', model.fair_share], ['Queue', model.queue], ['Reconnect', model.reconnect], ['Other', model.other]];
+    for (const metric of [...primary, ...secondary.filter(([, value]) => value > 0)]) {
       const [label, value] = metric;
       const cell = element('div', 'metric' + (primary.includes(metric) ? ' primary' : ''));
       cell.append(element('small', '', label), element('strong', label === 'Errors' && model.errors ? 'bad' : '', value));
       metrics.append(cell);
     }
     panel.append(metrics);
-    if (model.provider === 'model_hub') panel.append(element('p', 'meta', 'error_rate = 出现 errors / quota / HTTP / timeout / fair_share / queue / reconnect 的去重非中断轮次 ÷ turns；完整采集 ' + model.classified_turns + '/' + model.turns + '。旧样本缺失字段不视为零异常。'));
+    if (model.legacy) {
+      const old = model.legacy;
+      panel.append(element('p', 'meta', old.error_rate == null ? '旧turn口径 N/A (' + old.turns + ' turns · 缺诊断)' :
+        '旧turn口径 ' + old.error_rate.toFixed(1) + '% (' + old.error_turns + '/' + old.turns + ')'));
+    }
     return panel;
   });
   const signature = JSON.stringify(state.events);

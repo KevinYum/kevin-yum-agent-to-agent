@@ -21,7 +21,7 @@ import (
 //go:embed migrations/*.sql
 var migrations embed.FS
 
-const SchemaVersion = 6
+const SchemaVersion = 7
 
 type Store struct {
 	WriteDB *sql.DB
@@ -131,6 +131,56 @@ func (store *Store) Write(ctx context.Context, action func(*Tx) error) (err erro
 		store.Changed()
 	}
 	return nil
+}
+
+// UpsertRequestMetrics merges cumulative counters, never deltas, in one transaction.
+func (store *Store) UpsertRequestMetrics(ctx context.Context, snapshots []model.RequestMetricSnapshot) error {
+	if len(snapshots) == 0 {
+		return nil
+	}
+	now := time.Now().Unix()
+	cutoff := now/60*60 - 48*3600
+	return store.Write(ctx, func(tx *Tx) error {
+		errorIncreased := false
+		for _, s := range snapshots {
+			if s.Node == "" || s.RunEpoch == "" || s.TurnID == "" || s.Runner == "" || s.Minute%60 != 0 ||
+				s.Minute > now/60*60+60 || min(s.OK, s.Err, s.FairShare, s.Queue, s.HTTP, s.Timeout, s.Quota, s.Reconnect, s.Other) < 0 {
+				return errors.New("invalid request metric snapshot")
+			}
+			if s.Minute < cutoff {
+				continue
+			}
+			s.Model = model.ModelName(s.Model)
+			var previous int64
+			err := tx.QueryRowContext(ctx, `SELECT err FROM model_request_metrics_1m
+WHERE node=? AND run_epoch=? AND turn_id=? AND runner=? AND provider=? AND model=? AND minute=?`,
+				s.Node, s.RunEpoch, s.TurnID, s.Runner, s.Provider, s.Model, s.Minute).Scan(&previous)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			errorIncreased = errorIncreased || s.Err > previous
+			_, err = tx.ExecContext(ctx, `INSERT INTO model_request_metrics_1m
+(node,run_epoch,turn_id,runner,provider,model,minute,ok,err,fair_share,queue,http,timeout,quota,reconnect,other,updated_at)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(node,run_epoch,turn_id,runner,provider,model,minute) DO UPDATE SET
+ok=MAX(ok,excluded.ok),err=MAX(err,excluded.err),fair_share=MAX(fair_share,excluded.fair_share),
+queue=MAX(queue,excluded.queue),http=MAX(http,excluded.http),timeout=MAX(timeout,excluded.timeout),
+quota=MAX(quota,excluded.quota),reconnect=MAX(reconnect,excluded.reconnect),other=MAX(other,excluded.other),
+updated_at=MAX(updated_at,excluded.updated_at)`, s.Node, s.RunEpoch, s.TurnID, s.Runner, s.Provider,
+				s.Model, s.Minute, s.OK, s.Err, s.FairShare, s.Queue, s.HTTP, s.Timeout, s.Quota, s.Reconnect, s.Other, now)
+			if err != nil {
+				return err
+			}
+		}
+		if errorIncreased {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES('health_error_revision','1')
+ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1`); err != nil {
+				return err
+			}
+		}
+		_, err := tx.ExecContext(ctx, "DELETE FROM model_request_metrics_1m WHERE minute<?", cutoff)
+		return err
+	})
 }
 
 func encode(value any) string {

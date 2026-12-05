@@ -21,6 +21,8 @@ import (
 type Runner struct {
 	Executables map[string]string
 	Grace       time.Duration
+	OnHealth    func([]model.RequestMetricSnapshot)
+	HealthEvery time.Duration
 }
 
 func StopGroup(pgid int, grace time.Duration) {
@@ -107,7 +109,7 @@ func (runner *Runner) command(start model.Start) (*exec.Cmd, string, error) {
 	return command, output, nil
 }
 
-func (runner *Runner) Run(ctx context.Context, start model.Start, started func(pid, pgid int) error) model.Result {
+func (runner *Runner) Run(ctx context.Context, start model.Start, started func(pid, pgid int) error) (result model.Result) {
 	if start.TimeoutSeconds > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(start.TimeoutSeconds)*time.Second)
@@ -116,9 +118,41 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 	if start.Agent.SessionID == "" {
 		start.Agent.StepIndex = -1
 	}
-	result := model.Result{TurnID: start.TurnID, SessionEpoch: start.SessionEpoch, Phase: model.Failed,
+	result = model.Result{TurnID: start.TurnID, SessionEpoch: start.SessionEpoch, Phase: model.Failed,
 		SessionID: start.Agent.SessionID, StepIndex: start.Agent.StepIndex, InputEvidence: "Unknown"}
 	health := NewHealth(time.Now())
+	requests := NewRequestHealth(start)
+	report := func() {
+		if runner.OnHealth != nil {
+			if snapshots := requests.Snapshots(); len(snapshots) > 0 {
+				runner.OnHealth(snapshots)
+			}
+		}
+	}
+	stopReports, reportsDone := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(reportsDone)
+		every := runner.HealthEvery
+		if every <= 0 {
+			every = 10 * time.Second
+		}
+		ticker := time.NewTicker(every)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				report()
+			case <-stopReports:
+				return
+			}
+		}
+	}()
+	defer func() {
+		close(stopReports)
+		<-reportsDone
+		requests.Finish(time.Now(), result.Phase, result.Reason)
+		report()
+	}()
 	command, lastFile, err := runner.command(start)
 	if lastFile != "" {
 		defer os.Remove(lastFile)
@@ -185,16 +219,60 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 	}()
 	tracker := NewACKTracker(start.Agent.StepIndex)
 	var readers sync.WaitGroup
-	var stderrText, stdoutText strings.Builder
+	var stderrText string
 	var parseErr error
-	var expiredSession bool
+	var expiredSession, stderrExpired, stderrRefusal bool
 	readers.Add(2)
 	go func() {
 		defer readers.Done()
 		if start.Agent.Runner == "claude" {
-			_, parseErr = io.Copy(&stdoutText, stdout)
-			if errors.Is(parseErr, os.ErrClosed) {
-				parseErr = nil
+			decoder := json.NewDecoder(stdout)
+			decoder.UseNumber()
+			valid := false
+			for {
+				var payload map[string]any
+				decodeErr := decoder.Decode(&payload)
+				if errors.Is(decodeErr, io.EOF) || errors.Is(decodeErr, os.ErrClosed) {
+					break
+				}
+				if decodeErr != nil || payload == nil {
+					parseErr = errors.New("invalid claude JSON")
+					_, _ = io.Copy(io.Discard, stdout)
+					break
+				}
+				valid = true
+				if !errors.Is(ctx.Err(), context.Canceled) {
+					requests.Observe(payload, time.Now())
+				}
+				health.Observe(payload, time.Now())
+				if session := text(payload["session_id"]); session != "" {
+					result.SessionID = session
+				}
+				if eventType(payload) == "assistant" {
+					content, _ := object(payload["message"])["content"].([]any)
+					for _, part := range content {
+						if object(part)["type"] == "text" {
+							result.Reply += text(object(part)["text"])
+						}
+					}
+				}
+				if eventType(payload) == "" || eventType(payload) == "result" {
+					if reply := text(payload["result"]); reply != "" {
+						result.Reply = reply
+					} else if reply := text(payload["text"]); reply != "" {
+						result.Reply = reply
+					}
+					if payload["is_error"] == true {
+						result.Reason = "runner_error"
+						if eventType(payload) == "" {
+							health.Signal(fmt.Sprint(payload["result"], payload["error"]))
+						}
+						expiredSession = expiredSession || invalidSession(fmt.Sprint(payload["result"], payload["error"]))
+					}
+				}
+			}
+			if !valid {
+				parseErr = errors.New("no valid claude JSON")
 			}
 			return
 		}
@@ -217,6 +295,9 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 			}
 			validEvents++
 			health.Observe(event, time.Now())
+			if !errors.Is(ctx.Err(), context.Canceled) {
+				requests.Observe(event, time.Now())
+			}
 			tracker.Observe(event)
 			step, final := object(event["step_update"]), object(event["result"])
 			for _, value := range []any{event["conversation_id"], event["conversationId"], event["session_id"],
@@ -254,7 +335,25 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 	}()
 	go func() {
 		defer readers.Done()
-		_, _ = io.Copy(&stderrText, stderr)
+		reader := bufio.NewReader(stderr)
+		for {
+			line, readErr := reader.ReadString('\n')
+			if line != "" {
+				health.Signal(line)
+				if !errors.Is(ctx.Err(), context.Canceled) {
+					requests.Stderr(line, time.Now())
+				}
+				stderrExpired = stderrExpired || invalidSession(line)
+				stderrRefusal = stderrRefusal || ClaudeRefusal(line)
+				if trimmed := strings.TrimSpace(line); trimmed != "" {
+					// Retain a bounded tail, including the last nonempty line.
+					stderrText = trimmed[max(0, len(trimmed)-16*1024):]
+				}
+			}
+			if readErr != nil {
+				break
+			}
+		}
 	}()
 	if startErr != nil {
 		StopGroup(command.Process.Pid, grace)
@@ -285,30 +384,7 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 			result.CommittedInputIDs = append([]string{}, start.InputIDs...)
 		}
 	}
-	if start.Agent.Runner == "claude" {
-		var payload map[string]any
-		if err = json.Unmarshal([]byte(stdoutText.String()), &payload); err == nil {
-			result.Reply = text(payload["result"])
-			if result.Reply == "" {
-				result.Reply = text(payload["text"])
-			}
-			if session := text(payload["session_id"]); session != "" {
-				result.SessionID = session
-			}
-			if payload["is_error"] == true {
-				result.Reason = "runner_error"
-				health.Signal(result.Reply)
-				expiredSession = expiredSession || invalidSession(stdoutText.String())
-			}
-		} else {
-			result.Reply = strings.TrimSpace(stdoutText.String())
-			parseErr = err
-		}
-	}
-	for _, line := range strings.Split(stderrText.String(), "\n") {
-		health.Signal(line)
-		expiredSession = expiredSession || invalidSession(line)
-	}
+	expiredSession = expiredSession || stderrExpired
 	if lastFile != "" {
 		if reply, readErr := os.ReadFile(lastFile); readErr == nil && len(reply) > 0 {
 			result.Reply = strings.TrimSpace(string(reply))
@@ -317,7 +393,7 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 	switch {
 	case interrupted && errors.Is(ctx.Err(), context.DeadlineExceeded):
 		result.Phase, result.Reason = model.Failed, "turn_timeout"
-	case start.Agent.Runner == "claude" && ClaudeRefusal(result.Reply+"\n"+stderrText.String()):
+	case start.Agent.Runner == "claude" && (ClaudeRefusal(result.Reply) || stderrRefusal):
 		result.Phase, result.Reason = model.Failed, "claude_safeguard_refusal"
 		result.ClearSession, result.SessionID = true, ""
 	case interrupted:
@@ -333,7 +409,7 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 	}
 	if result.Phase == model.Failed {
 		if result.Reason != "turn_timeout" && (waitErr != nil || result.Reason == "runner_error") {
-			lines := strings.Split(strings.TrimSpace(stderrText.String()), "\n")
+			lines := strings.Split(strings.TrimSpace(stderrText), "\n")
 			summary := []rune(strings.TrimSpace(lines[len(lines)-1]))
 			if len(summary) > 0 {
 				result.Reason += ": " + string(summary[:min(len(summary), 240)])

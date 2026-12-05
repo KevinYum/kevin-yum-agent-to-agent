@@ -131,6 +131,16 @@ func Open(ctx context.Context, config Config) (*Hub, error) {
 	hub := &Hub{Config: config, Store: database, Broker: transport, Reconciler: control,
 		Feishu: adapter, Cards: feishu.NewCards(database, bot), Artifacts: &artifact.ArtifactPublisher{Root: config.Root},
 		Started: time.Now(), lock: lock, snapshotWake: make(chan struct{}, 1)}
+	transport.Handle = func(ctx context.Context, node string, envelope model.Envelope) error {
+		if envelope.Type == model.HealthReport {
+			var snapshots []model.RequestMetricSnapshot
+			if err := json.Unmarshal(envelope.Payload, &snapshots); err != nil {
+				return err
+			}
+			return database.UpsertRequestMetrics(ctx, snapshots)
+		}
+		return control.Handle(ctx, node, envelope)
+	}
 	database.Changed = func() { adapter.Notify(); hub.wakeSnapshots() }
 	transport.Changed = func() { control.Wake(); hub.wakeSnapshots() }
 	adapter.StateChanged = hub.wakeSnapshots

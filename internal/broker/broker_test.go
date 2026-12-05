@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -84,6 +85,75 @@ func TestAuthLeaseAndResultCommitACK(t *testing.T) {
 	}
 	if err := transport.Cancel(ctx, "mac", "turn", 2); err == nil {
 		t.Fatal("sent to expired node")
+	}
+}
+
+func TestHealthCapabilityIdentityAndCommitAck(t *testing.T) {
+	for _, test := range []struct {
+		name, node, epoch string
+		failCommit        bool
+	}{
+		{"valid", "mac", "epoch", false},
+		{"other-node", "boe-cn", "epoch", false},
+		{"other-epoch", "mac", "old-epoch", false},
+		{"failed-commit", "mac", "epoch", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			transport, _ := New([]model.NodeConfig{{Name: "mac", Token: "secret"}})
+			var committed atomic.Int32
+			transport.Handle = func(_ context.Context, _ string, envelope model.Envelope) error {
+				if envelope.Type == model.HealthReport {
+					if test.failCommit {
+						return errors.New("disk full")
+					}
+					committed.Add(1)
+				}
+				return nil
+			}
+			server := httptest.NewServer(transport)
+			defer server.Close()
+			defer transport.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			connection, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"?node=mac", &websocket.DialOptions{
+				HTTPHeader: http.Header{"Authorization": []string{"Bearer secret"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer connection.CloseNow()
+			hello := model.NodeHello{RunEpoch: "epoch", Caps: []string{model.HealthRequestV1, "future_cap"}}
+			if err := wsjson.Write(ctx, connection, model.Wrap(model.Hello, "", 0, hello)); err != nil {
+				t.Fatal(err)
+			}
+			var response model.Envelope
+			if err := wsjson.Read(ctx, connection, &response); err != nil || response.Type != model.Pong {
+				t.Fatal(response, err)
+			}
+			status := transport.Status("mac")
+			if status.RunEpoch != "epoch" || len(status.Caps) != 2 {
+				t.Fatal(status)
+			}
+			status.Caps[0] = "mutated"
+			if transport.Status("mac").Caps[0] != model.HealthRequestV1 {
+				t.Fatal("caller can mutate broker capabilities")
+			}
+			report := model.Wrap(model.HealthReport, "", 0, []model.RequestMetricSnapshot{{Node: test.node, RunEpoch: test.epoch}})
+			if err := wsjson.Write(ctx, connection, report); err != nil {
+				t.Fatal(err)
+			}
+			err = wsjson.Read(ctx, connection, &response)
+			if test.name != "valid" {
+				if err == nil || committed.Load() != 0 {
+					t.Fatal("invalid report committed or acknowledged", response, err)
+				}
+				return
+			}
+			var ack string
+			if err != nil || response.Type != model.HealthAck || json.Unmarshal(response.Payload, &ack) != nil || ack != report.ID || committed.Load() != 1 {
+				t.Fatal(response, err)
+			}
+		})
 	}
 }
 

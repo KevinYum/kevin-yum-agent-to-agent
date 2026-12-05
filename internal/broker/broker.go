@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -72,7 +73,9 @@ func (broker *Broker) Status(name string) model.NodeStatus {
 		if time.Since(current.status.LastLeaseMono) >= broker.Timeout {
 			current.setState(model.NotReady)
 		}
-		return current.status
+		status := current.status
+		status.Caps = slices.Clone(status.Caps)
+		return status
 	}
 	return model.NodeStatus{State: model.NotReady}
 }
@@ -145,6 +148,8 @@ func (broker *Broker) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 		current.status = old.status
 		current.setState(model.NotReady)
 	}
+	current.status.Caps = slices.Clone(inventory.Caps)
+	current.status.RunEpoch = inventory.RunEpoch
 	broker.peers[name] = current
 	broker.mu.Unlock()
 	if old != nil {
@@ -171,6 +176,12 @@ func (broker *Broker) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 			return
 		}
 	}
+	if slices.Contains(inventory.Caps, model.HealthRequestV1) {
+		if err := broker.write(request.Context(), current, model.Wrap(model.Pong, "", 0,
+			model.NodeHello{Caps: []string{model.HealthRequestV1}})); err != nil {
+			return
+		}
+	}
 	for {
 		envelope, err := read()
 		if err != nil {
@@ -192,6 +203,26 @@ func (broker *Broker) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 			err = broker.Handle(request.Context(), name, envelope)
 			if err == nil {
 				err = broker.write(request.Context(), current, model.Wrap(model.ResultAck, envelope.TurnID, envelope.SessionEpoch, nil))
+			}
+		case model.HealthReport:
+			var snapshots []model.RequestMetricSnapshot
+			err = json.Unmarshal(envelope.Payload, &snapshots)
+			if err == nil && (len(snapshots) > 256 || inventory.RunEpoch == "" || !slices.Contains(inventory.Caps, model.HealthRequestV1)) {
+				err = errors.New("invalid health report capability or batch size")
+			}
+			if err == nil {
+				for _, snapshot := range snapshots {
+					if snapshot.Node != name || snapshot.RunEpoch != inventory.RunEpoch {
+						err = errors.New("health report identity mismatch")
+						break
+					}
+				}
+			}
+			if err == nil {
+				err = broker.Handle(request.Context(), name, envelope)
+			}
+			if err == nil {
+				err = broker.write(request.Context(), current, model.Wrap(model.HealthAck, "", 0, envelope.ID))
 			}
 		default:
 			err = errors.New("unexpected node message")

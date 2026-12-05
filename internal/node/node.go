@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/runner"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"github.com/google/uuid"
 )
 
 type RunRecord struct {
@@ -34,6 +36,7 @@ type RunRecord struct {
 
 type Node struct {
 	Name        string
+	RunEpoch    string
 	HubURL      string
 	Token       string
 	Directory   string
@@ -49,6 +52,7 @@ type Node struct {
 	notify      chan struct{}
 	failures    chan error
 	workers     sync.WaitGroup
+	health      healthBuffer
 }
 
 func Open(name, directory string) (*Node, error) {
@@ -59,7 +63,7 @@ func Open(name, directory string) (*Node, error) {
 		return nil, err
 	}
 	client, _ := HTTPClient("")
-	node := &Node{Name: name, Directory: directory, Client: client, Reconnect: time.Second,
+	node := &Node{Name: name, RunEpoch: uuid.NewString(), Directory: directory, Client: client, Reconnect: time.Second,
 		PingEvery: broker.PingInterval, ReadTimeout: broker.LeaseTimeout,
 		records: make(map[string]RunRecord), results: make(map[string]model.Result),
 		running: make(map[string]context.CancelFunc), notify: make(chan struct{}, 1), failures: make(chan error, 1)}
@@ -232,7 +236,8 @@ func (node *Node) fail(err error) {
 func (node *Node) Inventory() model.NodeHello {
 	node.mu.Lock()
 	defer node.mu.Unlock()
-	inventory := model.NodeHello{RunningTurns: []model.RunningTurn{}, Results: []model.Result{}}
+	inventory := model.NodeHello{RunEpoch: node.RunEpoch, Caps: []string{model.HealthRequestV1},
+		RunningTurns: []model.RunningTurn{}, Results: []model.Result{}}
 	for turnID := range node.running {
 		inventory.RunningTurns = append(inventory.RunningTurns, model.RunningTurn{TurnID: turnID, SessionEpoch: node.records[turnID].SessionEpoch})
 	}
@@ -265,7 +270,16 @@ func (node *Node) Start(ctx context.Context, start model.Start) error {
 	go func() {
 		defer node.workers.Done()
 		defer cancel()
-		result := node.Runner.Run(runContext, start, func(pid, pgid int) error {
+		executor := node.Runner
+		onHealth := executor.OnHealth
+		executor.OnHealth = func(snapshots []model.RequestMetricSnapshot) {
+			node.health.add(snapshots, node.Name, node.RunEpoch)
+			node.wake()
+			if onHealth != nil {
+				onHealth(snapshots)
+			}
+		}
+		result := executor.Run(runContext, start, func(pid, pgid int) error {
 			actualGroup, started, err := ProcessIdentity(pid)
 			if err != nil {
 				return err
@@ -420,6 +434,27 @@ func (node *Node) connect(root context.Context, address string) error {
 	}()
 	ticker := time.NewTicker(node.PingEvery)
 	defer ticker.Stop()
+	node.health.pending(time.Now(), true)
+	healthSupported := false
+	var inflight model.Envelope
+	var batch []model.RequestMetricSnapshot
+	var sentAt time.Time
+	sendHealth := func() error {
+		if !healthSupported {
+			return nil
+		}
+		if inflight.ID == "" {
+			batch = node.health.pending(time.Now(), false)
+			if len(batch) == 0 {
+				return nil
+			}
+			inflight = model.Wrap(model.HealthReport, "", 0, batch)
+		} else if time.Since(sentAt) < node.ReadTimeout {
+			return nil
+		}
+		sentAt = time.Now()
+		return write(inflight)
+	}
 	node.wake()
 	for {
 		select {
@@ -434,7 +469,13 @@ func (node *Node) connect(root context.Context, address string) error {
 			if err := write(model.Wrap(model.Ping, "", 0, nil)); err != nil {
 				return err
 			}
+			if err := sendHealth(); err != nil {
+				return err
+			}
 		case <-node.notify:
+			if err := sendHealth(); err != nil {
+				return err
+			}
 			for _, result := range node.Inventory().Results {
 				if err := write(model.Wrap(model.TurnResult, result.TurnID, result.SessionEpoch, result)); err != nil {
 					return err
@@ -464,9 +505,25 @@ func (node *Node) connect(root context.Context, address string) error {
 				if err := node.Ack(envelope.TurnID, envelope.SessionEpoch); err != nil {
 					return err
 				}
+			case model.HealthAck:
+				var id string
+				if json.Unmarshal(envelope.Payload, &id) == nil && id == inflight.ID && id != "" {
+					node.health.ack(batch)
+					inflight = model.Envelope{}
+					if err := sendHealth(); err != nil {
+						return err
+					}
+				}
 			case model.Pong:
+				var capabilities model.NodeHello
+				if json.Unmarshal(envelope.Payload, &capabilities) == nil && slices.Contains(capabilities.Caps, model.HealthRequestV1) {
+					healthSupported = true
+					if err := sendHealth(); err != nil {
+						return err
+					}
+				}
 			default:
-				return errors.New("unexpected hub message")
+				// Optional messages from a newer Hub must not break older peers.
 			}
 		}
 	}

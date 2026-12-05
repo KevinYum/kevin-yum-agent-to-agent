@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
@@ -20,6 +21,7 @@ var signalPatterns = []*regexp.Regexp{
 }
 
 type Health struct {
+	mu      sync.Mutex
 	started time.Time
 	wait    time.Time
 	waiting bool
@@ -33,6 +35,12 @@ func NewHealth(now time.Time) *Health {
 }
 
 func (health *Health) Signal(text string) {
+	health.mu.Lock()
+	defer health.mu.Unlock()
+	health.signal(text)
+}
+
+func (health *Health) signal(text string) {
 	counts := []*int{&health.sample.Signals.FairShare, &health.sample.Signals.Queue,
 		&health.sample.Signals.Reconnect, &health.sample.Signals.HTTP, &health.sample.Signals.Timeout, &health.sample.Signals.Quota}
 	matched := false
@@ -84,6 +92,8 @@ func eventType(event map[string]any) string {
 }
 
 func (health *Health) Observe(event map[string]any, now time.Time) {
+	health.mu.Lock()
+	defer health.mu.Unlock()
 	kind := eventType(event)
 	item, step := object(event["item"]), object(event["step_update"])
 	toolID, done := "", false
@@ -139,22 +149,24 @@ func (health *Health) Observe(event map[string]any, now time.Time) {
 			}
 		}
 		data, _ := json.Marshal(fields)
-		health.Signal(kind + " " + string(data))
+		health.signal(kind + " " + string(data))
 	case "result":
 		if failure := object(event["result"])["error"]; failure != nil {
-			health.Signal(fmt.Sprint(failure))
+			health.signal(fmt.Sprint(failure))
 		}
 		if event["is_error"] == true {
-			health.Signal(fmt.Sprint(event["result"], event["error"]))
+			health.signal(fmt.Sprint(event["result"], event["error"]))
 		}
 	case "step_update":
 		if failure := step["error"]; failure != nil {
-			health.Signal(fmt.Sprint(failure))
+			health.signal(fmt.Sprint(failure))
 		}
 	}
 }
 
 func (health *Health) Finish(now time.Time) model.ModelHealthSample {
+	health.mu.Lock()
+	defer health.mu.Unlock()
 	health.endWait(now)
 	health.sample.Duration = now.Sub(health.started).Seconds()
 	return health.sample

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"time"
 
@@ -58,9 +59,14 @@ type ModelHealth struct {
 	Provider string `json:"provider"`
 	Model    string `json:"model"`
 	Health
-	Status     string   `json:"status"`
-	ErrorRate  *float64 `json:"error_rate"`
-	ErrorTurns int64    `json:"error_turns"`
+	Status      string       `json:"status"`
+	ErrorRate   *float64     `json:"error_rate"`
+	ErrorTurns  int64        `json:"error_turns"`
+	MetricBasis string       `json:"metric_basis"`
+	Requests    int64        `json:"requests"`
+	OK          int64        `json:"ok"`
+	Other       int64        `json:"other"`
+	Legacy      *ModelHealth `json:"legacy,omitempty"`
 }
 
 type HubState struct {
@@ -76,6 +82,7 @@ type Node struct {
 	LastHeartbeat  *time.Time      `json:"last_heartbeat"`
 	StateChangedAt *time.Time      `json:"state_changed_at"`
 	ActiveTurns    int             `json:"active_turns"`
+	Caps           []string        `json:"caps"`
 }
 
 type Room struct {
@@ -170,7 +177,9 @@ func (health *ModelHealth) classify() {
 	if health.Turns == 0 {
 		return
 	}
-	if health.Provider == "model_hub" && health.ClassifiedTurns < health.Turns {
+	if health.MetricBasis == "request" {
+		health.ErrorTurns = health.Errors
+	} else if health.Provider == "model_hub" && health.ClassifiedTurns < health.Turns {
 		health.ErrorTurns = health.AffectedTurns
 		health.Status = "incomplete"
 		return
@@ -316,11 +325,12 @@ FROM turns WHERE phase IN ('Queued','Running') ORDER BY turns.created_at,turns.t
 	if err != nil {
 		return state, err
 	}
-	state.Models10m, state.Health, err = readModels(ctx, transaction, state.Rooms, "model_health_1m", "minute", (now.Unix()-600)/60*60, now.Unix()/60*60)
+	nodes := console.config.States()
+	state.Models10m, state.Health, err = readRequestModels(ctx, transaction, state.Rooms, nodes, (now.Unix()-600)/60*60, now.Unix()/60*60, false)
 	if err != nil {
 		return state, err
 	}
-	state.Models24h, state.Health24h, err = readModels(ctx, transaction, state.Rooms, "model_health", "hour", (now.Unix()-86400)/3600*3600, now.Unix()/3600*3600)
+	state.Models24h, state.Health24h, err = readRequestModels(ctx, transaction, state.Rooms, nodes, (now.Unix()-86400)/60*60, now.Unix()/60*60, true)
 	if err != nil {
 		return state, err
 	}
@@ -384,7 +394,6 @@ FROM events ORDER BY created_at DESC,rowid DESC LIMIT 50`, func(rows *sql.Rows) 
 	if err := transaction.Commit(); err != nil {
 		return state, err
 	}
-	nodes := console.config.States()
 	for _, name := range []string{"boe-cn", "mac"} {
 		status, exists := nodes[name]
 		if !exists {
@@ -392,9 +401,99 @@ FROM events ORDER BY created_at DESC,rowid DESC LIMIT 50`, func(rows *sql.Rows) 
 		}
 		state.Nodes = append(state.Nodes, Node{Name: name, State: status.State,
 			LastHeartbeat: timestamp(status.LastLeaseMono), StateChangedAt: timestamp(status.StateChangedAt),
-			ActiveTurns: activeTurns[name]})
+			ActiveTurns: activeTurns[name], Caps: slices.Clone(status.Caps)})
 	}
 	return state, nil
+}
+
+func readRequestModels(ctx context.Context, tx *sql.Tx, rooms []Room, nodes map[string]model.NodeStatus, from, until int64, legacy24h bool) ([]ModelHealth, Health, error) {
+	table, column, legacyFrom, legacyUntil := "model_health_1m", "minute", from, until
+	if legacy24h {
+		table, column, legacyFrom, legacyUntil = "model_health", "hour", from/3600*3600, until/3600*3600
+	}
+	legacy, _, err := readModels(ctx, tx, rooms, table, column, legacyFrom, legacyUntil)
+	total := Health{From: from}
+	if err != nil {
+		return nil, total, err
+	}
+	type key = [3]string
+	models := make(map[key]ModelHealth)
+	supported := make(map[key]bool)
+	known := make(map[key]bool)
+	addNode := func(k key, node string) {
+		capable := slices.Contains(nodes[node].Caps, model.HealthRequestV1)
+		supported[k] = (!known[k] || supported[k]) && capable
+		known[k] = true
+	}
+	for _, room := range rooms {
+		for _, role := range room.Roles {
+			addNode(key{role.Runner, role.Provider, role.Model}, role.Node)
+		}
+	}
+	err = readRows(ctx, tx, fmt.Sprintf(`SELECT DISTINCT runner,provider,COALESCE(NULLIF(trim(model),''),'default'),node
+FROM %s WHERE %s>=? AND %s<=?`, table, column, column), func(rows *sql.Rows) error {
+		var k key
+		var node string
+		if err := rows.Scan(&k[0], &k[1], &k[2], &node); err != nil {
+			return err
+		}
+		addNode(k, node)
+		return nil
+	}, legacyFrom, legacyUntil)
+	if err != nil {
+		return nil, total, err
+	}
+	for _, old := range legacy {
+		k := key{old.Runner, old.Provider, old.Model}
+		health := ModelHealth{Runner: old.Runner, Provider: old.Provider, Model: old.Model,
+			Health: Health{From: from}, MetricBasis: "request", Status: "no_samples"}
+		if !known[k] || !supported[k] {
+			health.Status = "upgrade_required"
+			if legacy24h && old.Turns > 0 {
+				old.MetricBasis = "legacy_turn"
+				health.Legacy = &old
+			}
+		}
+		models[k] = health
+	}
+	err = readRows(ctx, tx, `SELECT runner,provider,model,SUM(ok),SUM(err),SUM(fair_share),SUM(queue),
+SUM(http),SUM(timeout),SUM(quota),SUM(reconnect),SUM(other)
+FROM model_request_metrics_1m WHERE minute>=? AND minute<=?
+GROUP BY runner,provider,model HAVING SUM(ok)+SUM(err)>0`, func(rows *sql.Rows) error {
+		health := ModelHealth{Health: Health{From: from}, MetricBasis: "request"}
+		if err := rows.Scan(&health.Runner, &health.Provider, &health.Model, &health.OK, &health.Errors,
+			&health.FairShare, &health.Queue, &health.HTTP, &health.Timeouts, &health.Quota, &health.Reconnect, &health.Other); err != nil {
+			return err
+		}
+		health.Requests = health.OK + health.Errors
+		health.Turns = health.Requests
+		health.classify()
+		models[key{health.Runner, health.Provider, health.Model}] = health
+		total.Turns += health.Requests
+		total.Errors += health.Errors
+		total.FairShare += health.FairShare
+		total.Queue += health.Queue
+		total.HTTP += health.HTTP
+		total.Timeouts += health.Timeouts
+		total.Quota += health.Quota
+		total.Reconnect += health.Reconnect
+		return nil
+	}, from, until)
+	result := make([]ModelHealth, 0, len(models))
+	for _, health := range models {
+		result = append(result, health)
+	}
+	sort.Slice(result, func(i, j int) bool {
+		a, b := result[i], result[j]
+		if a.Runner != b.Runner {
+			return a.Runner < b.Runner
+		}
+		if a.Provider != b.Provider {
+			return a.Provider < b.Provider
+		}
+		return a.Model < b.Model
+	})
+	return result, total, err
 }
 
 func readModels(ctx context.Context, transaction *sql.Tx, rooms []Room, table, column string, from, until int64) ([]ModelHealth, Health, error) {

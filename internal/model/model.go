@@ -24,6 +24,39 @@ type NodeStatus struct {
 	State          Readiness
 	LastLeaseMono  time.Time
 	StateChangedAt time.Time
+	RunEpoch       string
+	Caps           []string
+}
+
+const HealthRequestV1 = "health_req_v1"
+
+type RequestMetricSnapshot struct {
+	Node      string `json:"node"`
+	RunEpoch  string `json:"run_epoch"`
+	TurnID    string `json:"turn_id"`
+	Runner    string `json:"runner"`
+	Provider  string `json:"provider"`
+	Model     string `json:"model"`
+	Minute    int64  `json:"minute"`
+	OK        int64  `json:"ok"`
+	Err       int64  `json:"err"`
+	FairShare int64  `json:"fair_share"`
+	Queue     int64  `json:"queue"`
+	HTTP      int64  `json:"http"`
+	Timeout   int64  `json:"timeout"`
+	Quota     int64  `json:"quota"`
+	Reconnect int64  `json:"reconnect"`
+	Other     int64  `json:"other"`
+}
+
+type RequestMetricKey struct {
+	Node, RunEpoch, TurnID, Runner, Provider, Model string
+	Minute                                          int64
+}
+
+func (snapshot RequestMetricSnapshot) Key() RequestMetricKey {
+	return RequestMetricKey{snapshot.Node, snapshot.RunEpoch, snapshot.TurnID, snapshot.Runner,
+		snapshot.Provider, snapshot.Model, snapshot.Minute}
 }
 
 type Room struct {
@@ -168,14 +201,16 @@ func ModelName(name string) string {
 type MessageType string
 
 const (
-	Hello      MessageType = "hello"
-	Ping       MessageType = "ping"
-	Pong       MessageType = "pong"
-	StartTurn  MessageType = "start_turn"
-	CancelTurn MessageType = "cancel_turn"
-	Accepted   MessageType = "accepted"
-	TurnResult MessageType = "result"
-	ResultAck  MessageType = "result_ack"
+	Hello        MessageType = "hello"
+	Ping         MessageType = "ping"
+	Pong         MessageType = "pong"
+	StartTurn    MessageType = "start_turn"
+	CancelTurn   MessageType = "cancel_turn"
+	Accepted     MessageType = "accepted"
+	TurnResult   MessageType = "result"
+	ResultAck    MessageType = "result_ack"
+	HealthReport MessageType = "health_report"
+	HealthAck    MessageType = "health_ack"
 )
 
 type Envelope struct {
@@ -222,6 +257,8 @@ type RunningTurn struct {
 }
 
 type NodeHello struct {
+	RunEpoch     string        `json:"run_epoch,omitempty"`
+	Caps         []string      `json:"caps,omitempty"`
 	RunningTurns []RunningTurn `json:"running_turns"`
 	Results      []Result      `json:"results"`
 }

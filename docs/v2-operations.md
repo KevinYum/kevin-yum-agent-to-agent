@@ -70,7 +70,7 @@ a2a ctl feishu-probe --app-id cli_ab9863c054b85cc9 --secret-file /private/test-a
 - 控制台卡片 v2 使用 5s / 15s 事件防抖、2m 统计合刷与业务指纹去重。模型默认 10m、可切 24h；需在开放平台回调配置启用 `card.action.trigger` 长连接回调，Owner 才能点刷新/切桶。手动刷新有工作中 UI 态并强制 PATCH 统一最近刷新时间，详见 [控制台操作说明](console.md)。飞书群名缓存启动时与每 5m 校验，可订阅 `im.chat.updated_v1` 即时同步外部改名；权限不足时保留旧值/回退 slug。
 - 房间展示排序固定为 error > need_input > active > done/paused（无 P 前缀），同级按最近活动倒序；角色按 Error > Running > Idle 后按最近活动排序。角色当前 Running 优先于历史失败，重试显示 `Running（上轮失败重试中）`，房间标题同时统计 error/running。NEED_INPUT 不是普通暂停；DONE_PAUSED 是待验收完成，人工 `/pause` 会清除旧等待 meta。
 - Hub 根 JSON 的 `display_limit` 默认 8，所有 error/need_input/active 超额仍全显，只有 done/paused 使用剩余配额；卡片尾部报告省略数，Web/API 永不截断。API `last_activity_at` 为毫秒（不同于 Events 的秒），仅活动重排等待 2m 批次，状态变化即时请求刷新。
-- Schema 5 需配套新版 Node 才能完整采集 quota/insufficient 信号。旧 model_hub 样本显示采集覆盖不足而非 0%（24h 小时桶自然过期后恢复完整错误率）；不从工具正文补算历史信号。仅在用户批准部署时迁移生产库及切换 Hub/Node，隔离验收须对只读生产库做 SQLite backup 后在副本迁移、渲染，禁止启动第二个 Hub 或修改生产置顶卡。
+- Schema 7 请求级探针需 Node 声明 `health_req_v1`；旧 Node 保持连接但显示 `待升级 node 探针`，旧 turn 数据只在 24h 独立标注，不混入实时分母。Hub 按累积计数 MAX 幂等合并，`compat_min=7`，不可回退到 Schema 6 写入器。仅在用户批准部署时迁移生产库及切换 Hub/Node，隔离验收须以只读连接一致性备份生产库，在 `/tmp/test-mig-v7.db` 副本迁移、检查完整性后删除；禁止启动第二个生产 Hub 或修改生产置顶卡。
 - Guardian 每秒采样本地 liveness，30 秒启动窗口；通过检查后连续 3 次失败才重启，连续健康 60 秒清零失败计数，10 分钟晋升 `last_good`。Hub stderr 同时进入 `<bin-dir>/hub.stderr.log` 和告警尾部；Webhook 遵循默认代理和 `NO_PROXY`。二进制目录使用 `a2a-<sha>` 和 `current` / `last_good` 软链。WS 断连只告警，不重启 Hub；无限重试退避上限 300 秒。
 - schema v3 仅新增 Agent `provider` 列，保留 v1 `codex_provider` 并传入 Codex CLI，`compat_min=1`；迁移前沿用 Phase 1A 的 `VACUUM INTO` 一致性备份。
 

@@ -91,7 +91,8 @@
 - **`outbox`**：`outbox_id (PK), room_id, turn_id, kind (reply|alert|status_card|reaction), feishu_uuid (UNIQUE), payload_json, state (pending|sent|failed), attempts, next_retry_at`。
 - **`events`**：系统级关键事件流（`NodeReady/NotReady`、`TurnStarted/Preempted/Failed`、`HubRestarted`、`BudgetExceeded`，保留 14 天）。
 - **`timers`**：显式一次性/有限次定时器（默认为空；随 Room 暂停/关闭自动失效）。
-- **`model_health`**：按小时聚合的模型错误率、fair-share/排队/重连次数与慢步峰值。
+- **`model_health` / `model_health_1m`**：保留 turn 级历史、诊断次数与慢步峰值；不参与新请求级分母。
+- **`model_request_metrics_1m`（Schema 7）**：Node 按进程 epoch、turn、模型和分钟上报累积请求计数；Hub 按字段 MAX 幂等合并，供 10m / 24h 实时错误率读取，保留 48h。
 
 ### 3.2 极简二元角色 + 默认零定时 LLM 循环
 
@@ -225,10 +226,10 @@ flowchart TB
 
 总控群（`kind=concierge`）维护唯一 1 张合二为一的置顶全局状态卡（普通任务群仅维护单群状态卡）：
 - **展示内容（全部使用绝对时间戳，不写会过期的“10 秒前”）**：
-  - Hub / 节点状态 ｜ 以飞书真实群名分组的 coordinator / Workers（status、error/running 数、节点与模型）｜ 默认 10m、可切 24h 的模型 `error_rate / err/turns / http / timeout / max_wait(s)` ｜ 折叠 Recent Events ｜ Web 入口、Owner 刷新/切桶按钮 ｜ 统一最近刷新时间。
+  - Hub / 节点状态 ｜ 以飞书真实群名分组的 coordinator / Workers（status、error/running 数、节点与模型）｜ 默认 10m、可切 24h 的模型请求 `error_rate / err/requests` 与非零异常标签 ｜ 折叠 Recent Events ｜ Web 入口、Owner 刷新/切桶按钮 ｜ 统一最近刷新时间。
 - **防限流与防失效工程规则**：
   - **`Cards.Run` 单写者串行更新**：离散状态/异常/10m 错误率跨档事件立即 Request，**5s 防抖 / 最大等待 15s**；正常成功统计与事件滚动 **2m 合刷**；业务 JSON 的 SHA-256 不含底部刷新时间，未变化零 PATCH（重启后同样适用），避免折叠面板频繁收起。手动刷新先返回工作中卡片，再强制原位 PATCH，与自动更新串行且取消旧待发批次。
-  - 卡片和 Web 共用 `internal/console` 的只读 Snapshot；群名持久化缓存与统一错误率口径详见 README「只读实时 Web 控制台」。Schema 5 的 model_hub 分子按异常轮次取并集，不将缺失新诊断字段的历史样本当作 0%。
+  - 卡片和 Web 共用 `internal/console` 的只读 Snapshot；新请求级口径统一为 `err/(ok+err)`，异常子类不重复计分。旧节点无 `health_req_v1` 显示待升级，旧 turn 历史独立标识；能力协商、WS 累积快照与 ACK、去重规则详见 `docs/console.md`。
   - 展示态独立于调度 status：error > need_input > active > done/paused，文案不展示 P 前缀，closed 不占卡片配额。同级按完整历史的 last_activity_at（毫秒）倒序，角色按 Error > Running > Idle 后按最近活动排序。角色先判断当前 Running，历史失败仅加重试标注；未运行且最近有效结果失败才显示 Error。
   - 根配置 display_limit 默认 8：error/need_input/active 无条件全显，仅以余量补齐最近 done/paused，省略数链接到全量 Web 视图。活动引起的重新排序不进入 Class 1 离散指纹，仍每 2m 合刷；房间/角色状态改变则即时 Request。分钟桶双写、回调配置及 Pin 升级详见 [控制台交互设计](console.md)。
   - 全局 `x/time/rate` 令牌桶限流，429 按响应退避；**卡片更新失败绝不阻塞或回滚 Turn 结算与 OnIt 撤销**；

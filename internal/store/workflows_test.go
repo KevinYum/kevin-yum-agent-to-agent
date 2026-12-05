@@ -63,12 +63,12 @@ VALUES(3600,'mac','codex','model_hub','model',7,2,3,7)`); err != nil {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if compat, err := database.Meta(ctx, "compat_min"); err != nil || compat != "6" {
+	if compat, err := database.Meta(ctx, "compat_min"); err != nil || compat != "7" {
 		t.Fatal(compat, err)
 	}
 	var version int
-	if err := database.ReadDB.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 6 {
-		t.Fatal("schema 5 did not migrate to schema 6", version, err)
+	if err := database.ReadDB.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != SchemaVersion {
+		t.Fatal("schema 5 did not migrate to current schema", version, err)
 	}
 	for _, table := range []string{"model_health", "model_health_1m"} {
 		var turns, quota, affected, classified int
@@ -77,8 +77,8 @@ VALUES(3600,'mac','codex','model_hub','model',7,2,3,7)`); err != nil {
 			t.Fatal("schema 6 lost schema 5 health data", table, turns, quota, affected, classified, err)
 		}
 	}
-	if err := Migrate(ctx, database.WriteDB, migrations, 5, path+".unused"); err == nil || !strings.Contains(err.Error(), "requires version 6") {
-		t.Fatal("v5 binary accepted v6 state", err)
+	if err := Migrate(ctx, database.WriteDB, migrations, 5, path+".unused"); err == nil || !strings.Contains(err.Error(), "requires version 7") {
+		t.Fatal("v5 binary accepted current state", err)
 	}
 	database.Close()
 	database, err = Open(ctx, path)

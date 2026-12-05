@@ -80,6 +80,17 @@ func modelLabel(health ModelHealth) string {
 }
 
 func ModelMetrics(health ModelHealth) string {
+	if health.Status == "upgrade_required" {
+		summary := "待升级 node 探针"
+		if old := health.Legacy; old != nil && old.Turns > 0 {
+			if old.ErrorRate != nil {
+				summary += fmt.Sprintf(" · 旧turn口径 %.1f%% (%d/%d)", *old.ErrorRate, old.ErrorTurns, old.Turns)
+			} else {
+				summary += fmt.Sprintf(" · 旧turn口径 N/A (%d turns · 缺诊断)", old.Turns)
+			}
+		}
+		return summary
+	}
 	if health.Turns == 0 {
 		return "暂无样本 (0)"
 	}
@@ -102,6 +113,7 @@ func ModelMetrics(health ModelHealth) string {
 		{"timeout", health.Timeouts},
 		{"quota", health.Quota},
 		{"reconnect", health.Reconnect},
+		{"other", health.Other},
 	} {
 		if item.count > 0 {
 			signals = append(signals, fmt.Sprintf("%s %d", item.name, item.count))
@@ -132,7 +144,7 @@ func conciergeHasActiveWorker(room Room) bool {
 func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshing bool) map[string]any {
 	models, modelTitle := state.Models10m, "模型 · 最近 10 分钟"
 	if bucket == "24h" {
-		models, modelTitle = state.Models24h, "模型 · 最近 24h（小时桶）"
+		models, modelTitle = state.Models24h, "模型 · 最近 24h（分钟桶）"
 	} else {
 		bucket = "10m"
 	}

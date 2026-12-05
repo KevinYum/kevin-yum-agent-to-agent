@@ -122,10 +122,15 @@ func TestStateIsReadOnlyJSON(t *testing.T) {
 		role.Turns[0].Phase != "Running" || role.Turns[1].Phase != "Queued" || role.Turns[1].StartedAt != 0 {
 		t.Fatal(role)
 	}
-	if state.Health24h.Turns != 20 || state.Health24h.Errors != 2 || state.Health24h.HTTP != 10 || state.Health24h.Timeouts != 12 ||
-		state.Health24h.FairShare != 4 || state.Health24h.Queue != 6 || state.Health24h.Reconnect != 8 ||
-		state.Health24h.PeakWait != 47 || state.Health24h.SlowWaitCount != 14 || state.Health.Turns != 0 {
+	if state.Health24h.Turns != 0 || state.Health24h.Errors != 0 || state.Health.Turns != 0 {
 		t.Fatal(state.Health24h, state.Health)
+	}
+	for _, health := range state.Models24h {
+		if health.Provider == "" && (health.Legacy == nil || health.Legacy.Turns != 20 || health.Legacy.Errors != 2 ||
+			health.Legacy.HTTP != 10 || health.Legacy.Timeouts != 12 || health.Legacy.FairShare != 4 ||
+			health.Legacy.Queue != 6 || health.Legacy.Reconnect != 8 || health.Legacy.PeakWait != 47 || health.Legacy.SlowWaitCount != 14) {
+			t.Fatal("legacy history lost", health)
+		}
 	}
 	if len(state.Events) != 50 || state.Events[0].ID != "59" || state.Events[49].ID != "10" {
 		t.Fatal(state.Events)
@@ -282,6 +287,19 @@ func TestFirstClassViewsAndProviderHealth(t *testing.T) {
 		t.Fatal(state.Coordinators, state.Workers)
 	}
 	for _, health := range state.Models24h {
+		if health.Status != "upgrade_required" || health.Turns != 0 || health.ErrorRate != nil {
+			t.Fatal("legacy data mixed into request metric", health)
+		}
+		if health.Provider == "test-provider" {
+			if health.Legacy != nil {
+				t.Fatal("invented legacy samples", health)
+			}
+			continue
+		}
+		if health.Legacy == nil {
+			t.Fatal("missing labelled legacy history", health)
+		}
+		health = *health.Legacy
 		switch health.Provider {
 		case "model_hub":
 			if health.Status != "alert" || health.ErrorRate == nil || *health.ErrorRate != 100 || health.Turns != 2 || health.Errors != 0 || health.FairShare != 2 ||
@@ -294,10 +312,6 @@ func TestFirstClassViewsAndProviderHealth(t *testing.T) {
 			}
 		case "":
 			if health.Status != "degraded" || health.ErrorRate == nil || *health.ErrorRate != 10 || health.Turns != 20 || health.HTTP != 10 || health.Timeouts != 12 {
-				t.Fatal(health)
-			}
-		case "test-provider":
-			if health.Status != "no_samples" || health.Turns != 0 || health.ErrorRate != nil {
 				t.Fatal(health)
 			}
 		default:

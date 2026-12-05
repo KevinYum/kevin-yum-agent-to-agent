@@ -80,6 +80,8 @@ a2a ctl workflow activate --room cases
 
 Schema 6 的 `006.sql` 增加 `workflows`、`turns.workflow_node_id`、`outbox.meta_json`；`compat_min=6`，旧 Schema 5 二进制明确拒绝启动。已发布的 `005.sql`（健康统计新列与 `model_health_1m`）保持原样，Schema 5 可直接顺序升级到 6。迁移前自动 `VACUUM INTO` 备份；采用前回退应恢复 `a2a.db.pre-*`，采用后使用工作流感知的 Schema 6 `last_good`，不得强行降低兼容门槛。生产切换须另行批准，本地试验不操作生产数据库或守护进程。
 
+后续请求级探针升级使用独立 `007.sql`，不改上述工作流表；一旦升级到 Schema 7 / `compat_min=7`，回退二进制也必须支持 Schema 7，不可继续套用 Schema 6 `last_good`。统计口径与隔离迁移验收见 [控制台文档](console.md)。
+
 ```bash
 gofmt -l .
 go vet ./...
