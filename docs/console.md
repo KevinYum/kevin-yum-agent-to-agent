@@ -52,7 +52,7 @@
 - 自由派单任务群置顶摘要展示 `最新进展：<summary> (HH:mm)`（北京时间）；Console Room 只暴露 `progress`，更新时间直接读取 `Progress.UpdatedAt`（JSON `progress.updated_at`），不再重复提供 `progress_updated_at`。进展变化进入现有离散刷新契约，5s Debounce / 15s MaxWait 原位 PATCH，不新增群消息、不调用回复回调、不触发卡片沉底。工作流任务群仍使用原 DAG 双置顶。
 - 损坏的 `room_progress:*` JSON（包括字段类型错误）只记录 Warn 并忽略该房间进展，其余房间继续读取，不阻断全局控制台。`/new` 和关闭房间清理该进展投影、待发回调批次和里程碑限额；模型退化尾部的内部框架块在结算前清洗，不进入卡片和摘要。
 - 非人类 Coordinator 默认静默；外部 CLI 直接派单默认回复，总控台 `dispatch_result` 在无运行/排队 Worker、无待发批次时默认发普通汇报（两者均可显式 SKIP）。显式里程碑按房间每 10 分钟最多一次，决策、完工待验收、派单诊断和错误仍必达。活跃且未完成任务群无后续工作时升级 `NEED_INPUT`，持久 DONE_PAUSED/SOLVED 和常驻总控台豁免。完整判定和 30 秒 Worker 合批见 [ReportingProtocol](workflow-v2.md#reportingprotocol统一通知与汇报)。
-- 节点展示为 `boe-cn 🟢 在线 (N running)` / `mac 🔴 离线 (HH:mm)`；从未连接显示 `mac 🔴 离线 (未连接)`。在线节点保留灰字 `升级排空中` / `版本待同步`。离线仍保留 `Queued(reason=waiting_node)` 并在恢复后自动执行，但不再发送群内 `NotReady` / `waiting_node` 告警。
+- 节点每个单独一行展示：`boe-cn 🟢 在线 (N running)` / `mac 🔴 离线 (HH:mm)`；从未连接显示 `mac 🔴 离线 (未连接)`。在线节点保留灰字 `升级排空中` / `版本待同步`。离线仍保留 `Queued(reason=waiting_node)` 并在恢复后自动执行，但不再发送群内 `NotReady` / `waiting_node` 告警。
 - Node 首次连接失败立即记 `slog.Warn`，失败告警每 60 秒最多一条，携带连续失败计数；收到恢复后的首个 Pong 时记一条 `slog.Info` 并重置计数，但保留上次 Warn 时间，连接反复抖动也不突破限流。正常停止不计失败，不影响在途 Turn。
 - 本协议保持 Schema 8 / `compat_min=8`，只复用 `meta` 和现有业务表，不新增迁移、不改 `005/006/007/008.sql`。以下 Schema 7 说明仅为历史请求级探针升级记录。
 

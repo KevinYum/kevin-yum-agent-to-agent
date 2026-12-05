@@ -233,7 +233,7 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 				nodeParts = append(nodeParts, part)
 			}
 		}
-		summaryLines = append(summaryLines, "节点："+strings.Join(nodeParts, " · "))
+		summaryLines = append(summaryLines, nodeParts...)
 	}
 	if !state.Hub.WSConnected && state.Hub.PID > 0 {
 		summaryLines = append(summaryLines, "⚠️ 飞书 WS 未连接")

@@ -135,6 +135,10 @@ func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 	if request.Context().Err() != nil {
 		return
 	}
+	if path := parts[3]; path == "responses/compact" || strings.HasSuffix(path, "/compact") {
+		server.attempt(writer, request, turnID, path, payload, server.control.directFallback("compact_fallback"))
+		return
+	}
 	ticket := server.control.admitTurn(turnID)
 	retry := server.attempt(writer, request, turnID, parts[3], payload, ticket)
 	if retry && request.Context().Err() == nil {

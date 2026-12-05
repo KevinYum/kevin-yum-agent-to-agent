@@ -67,6 +67,25 @@ func TestProgressSnapshotReadAndCardSummary(t *testing.T) {
 	}
 }
 
+func TestConsoleCardRendersEachNodeOnOwnLine(t *testing.T) {
+	at := time.Date(2026, 12, 5, 4, 30, 0, 0, time.UTC)
+	state := Snapshot{
+		Rooms: []Room{{ID: "concierge", Name: "总控台", Kind: "concierge", Status: "active"}},
+		Nodes: []Node{
+			{Name: "boe-cn", State: model.Ready, ActiveTurns: 2},
+			{Name: "mac", State: model.NotReady, StateChangedAt: &at},
+		},
+	}
+	data, err := json.Marshal(RenderCard(state, "concierge", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `boe-cn 🟢 在线 (2 running)\nmac 🔴 离线 (12:30)`
+	if !strings.Contains(string(data), want) {
+		t.Fatalf("nodes not rendered on separate lines: %s", string(data))
+	}
+}
+
 // One invalid projection used to prevent every room from loading on the global console.
 func TestCorruptProgressIsIsolatedPerRoom(t *testing.T) {
 	for _, raw := range []string{"{", `{"updated_at":"bad"}`, `{"summary":["bad"]}`} {

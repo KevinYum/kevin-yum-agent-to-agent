@@ -154,6 +154,13 @@ func (control *controller) admitTurn(turnID string) admission {
 	return result
 }
 
+func (control *controller) directFallback(reason string) admission {
+	control.mu.Lock()
+	defer control.mu.Unlock()
+	control.status.InFlightFerry++
+	return admission{reason: reason}
+}
+
 func (control *controller) failover(turnID ...string) admission {
 	control.mu.Lock()
 	defer control.mu.Unlock()

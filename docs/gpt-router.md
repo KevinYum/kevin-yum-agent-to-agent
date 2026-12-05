@@ -26,7 +26,7 @@ Go `Config` 同样可以直接指定上游、参数、`Now` 时钟和 `OnMetric`
 
 1. 只绑定 `127.0.0.1:0`，生成进程随机 256-bit Bearer Token。每个 Turn 使用 `/t/<turn_id>/v1`；只接受带正确认证的 POST，请求体上限 32MiB，必须为 JSON 对象。
 2. Node 给 `model.Start` 注入 `RouterBaseURL` / `RouterToken`，两字段均 `json:"-"`，不进入 WS、SQLite、journal 或结果 outbox。Runner 以 `-c model_provider=a2a_gpt` 等配置覆盖 provider，将 key 仅放入 `A2A_GPT_ROUTER_KEY` 环境变量，不放命令行。resume 使用相同机制；子 Agent 继承同一地址与 Turn 关联。非路由 CLI 不继承残留的 router key。
-3. 上游请求保留 JSON 各字段（包括大整数、`store`、`previous_response_id` 与输入内容），仅重写 `model`：ModelHub 为 `gpt-6-astra`，Ferry 为 `ferry-gpt-6-astra-ap`。本地认证不会转发，使用各上游独立凭据；禁止跟随 HTTP 重定向。
+3. 上游请求保留 JSON 各字段（包括大整数、`store`、`previous_response_id` 与输入内容），仅重写 `model`：ModelHub 为 `gpt-6-astra`，Ferry 为 `ferry-gpt-6-astra-ap`。本地认证不会转发，使用各上游独立凭据；禁止跟随 HTTP 重定向。`responses/compact`（远程上下文压缩端点，仅 Ferry 支持）直接走 Ferry（`reason=compact_fallback`），不消耗 ModelHub 错误分母，也不把当前 Turn 锁死到 Ferry，后续正常 `/responses` 请求继续优先走 ModelHub。ModelHub 不支持的 `/responses/compact`（或 `*/compact`）端点直接走 Ferry（`reason=compact_fallback`），不计入主站失败，也不触发该 Turn 的 Ferry 粘滞锁定。
 4. 在提交下游 Headers 前，最多预读 64KiB 诊断前缀：SSE 以首个完整事件为界，非流式 JSON 以响应结束或上限为界。首字节超时覆盖连接、响应 Headers 和此前缀；开始流式转发后撤销超时，每个读取块立即 Flush，不缓存整个 SSE。超时同样约束 Ferry 的响应前缀，但 Ferry 失败不重试。
 5. ModelHub 的传输错误、429、5xx、前缀错误/排队/公平份额/限流或首字节超时，先释放主站槽位、更新状态并报告主站失败，再立即在 Ferry 重放一次。**只要 Headers 或任何字节已交给调用者，就绝不 failover**；之后发生错误仅统计，截断流中止下游连接，不能伪装正常 EOF。
 6. 这是无输出重复的传输边界，不是对任意上游业务操作的 exactly-once 承诺：超时无法证明上游未进行推理或计费。跨源切换依赖已验证的 Codex 无状态 Responses 调用（`store=false`、`previous_response_id=null`），不应把它当作任意有副作用 API 的重试网关。

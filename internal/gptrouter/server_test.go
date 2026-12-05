@@ -553,3 +553,81 @@ func TestCloseCancelsActiveRequestAndReleasesSlot(t *testing.T) {
 		t.Fatal(value, router.Status())
 	}
 }
+
+func TestCompactEndpointRoutesDirectToFerryWithoutLatchingTurn(t *testing.T) {
+	var primaryCompact atomic.Int32
+	router, metrics := routerFixture(t, func(writer http.ResponseWriter, request *http.Request) {
+		if strings.HasSuffix(request.URL.Path, "/compact") {
+			primaryCompact.Add(1)
+			writer.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		success(writer, request)
+	}, success, nil)
+	request, err := http.NewRequestWithContext(context.Background(), http.MethodPost, router.BaseURL("turn-compact")+"/responses/compact", strings.NewReader(`{"model":"gpt-6-astra","input":"compact"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer "+router.Token())
+	request.Header.Set("Content-Type", "application/json")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drain(t, response)
+	if response.StatusCode != http.StatusOK || primaryCompact.Load() != 0 {
+		t.Fatalf("compact should bypass primary and succeed on ferry: status=%d primaryCalls=%d", response.StatusCode, primaryCompact.Load())
+	}
+	if value := nextMetric(t, metrics); !value.ok || value.provider != "ferry" || value.tags.Reason != "compact_fallback" {
+		t.Fatal("unexpected compact metric", value)
+	}
+	// Subsequent normal /responses request in the same turn must still use ModelHub.
+	drain(t, callRouterTurn(t, router, context.Background(), "turn-compact"))
+	if value := nextMetric(t, metrics); !value.ok || value.provider != "model_hub" || value.tags.Reason != "primary" {
+		t.Fatal("compact should not latch turn onto ferry", value)
+	}
+}
+
+func TestCompactEndpointRoutesDirectlyToFerryWithoutStickyLatch(t *testing.T) {
+	var primaryCalls atomic.Int32
+	var fallbackPath atomic.Value
+	router, metrics := routerFixture(t, func(writer http.ResponseWriter, request *http.Request) {
+		primaryCalls.Add(1)
+		success(writer, request)
+	}, func(writer http.ResponseWriter, request *http.Request) {
+		fallbackPath.Store(request.URL.Path)
+		success(writer, request)
+	}, nil)
+	request, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+		router.BaseURL("turn-compact")+"/responses/compact", strings.NewReader(`{"model":"gpt-6-astra","input":"hi"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer "+router.Token())
+	request.Header.Set("Content-Type", "application/json")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drain(t, response)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for compact fallback, got %d", response.StatusCode)
+	}
+	if primaryCalls.Load() != 0 {
+		t.Fatalf("compact request must not hit model_hub, got %d calls", primaryCalls.Load())
+	}
+	if got, _ := fallbackPath.Load().(string); got != "/v1/responses/compact" {
+		t.Fatalf("expected fallback path /v1/responses/compact, got %q", got)
+	}
+	if value := nextMetric(t, metrics); !value.ok || value.provider != "ferry" || value.tags.Reason != "compact_fallback" {
+		t.Fatal("unexpected compact metric", value)
+	}
+	// Normal /responses request in the same turn must still use model_hub (not latched to ferry).
+	drain(t, callRouterTurn(t, router, context.Background(), "turn-compact"))
+	if value := nextMetric(t, metrics); !value.ok || value.provider != "model_hub" || value.tags.Reason != "primary" {
+		t.Fatal("compact fallback wrongly latched turn to ferry", value)
+	}
+	if status := router.Status(); status.InFlightFerry != 0 || status.InFlightModelHub != 0 || status.TotalFailover != 0 {
+		t.Fatal("unexpected router status after compact", status)
+	}
+}
