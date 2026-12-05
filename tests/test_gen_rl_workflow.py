@@ -41,7 +41,7 @@ class WorkflowGeneratorTests(unittest.TestCase):
     def test_release_gates_and_exact_version_copyback(self):
         """S4 and S5 used to share a node and had no audited copy-back gate."""
         nodes, ancestors = self.assert_graph(GENERATOR.generate_workflow(["56", "NM06"], lanes=2))
-        self.assertEqual(len(nodes), 20)
+        self.assertEqual(len(nodes), 24)
         for case in (1, 2):
             prefix = f"case{case}"
             self.assertEqual(nodes[f"{prefix}_s4"]["depends_on"], [f"{prefix}_codecheck"])
@@ -50,8 +50,15 @@ class WorkflowGeneratorTests(unittest.TestCase):
             self.assertEqual(nodes[f"{prefix}_codecheck"]["role"], "worker-auditor")
             for stage in ("s2r", "s3r", "s5r"):
                 self.assertEqual(nodes[f"{prefix}_{stage}"]["role"], "worker-reviewer")
-                self.assertIn("a2a ctl dispatch --role coordinator", nodes[f"{prefix}_{stage}"]["prompt"])
-                self.assertIn("Wait for the version-bound", nodes[f"{prefix}_{stage}"]["prompt"])
+                self.assertNotIn("ctl dispatch", nodes[f"{prefix}_{stage}"]["prompt"])
+                self.assertNotIn("Wait for the version-bound", nodes[f"{prefix}_{stage}"]["prompt"])
+            for stage, review, source in (("s2_decide", "s2r", "s12"), ("s3_decide", "s3r", "s3")):
+                decide = nodes[f"{prefix}_{stage}"]
+                self.assertEqual(decide["role"], "coordinator")
+                self.assertEqual(decide["depends_on"], [f"{prefix}_{review}"])
+                self.assertEqual(decide["retry_to"], [f"{prefix}_{review}", f"{prefix}_{source}"])
+                self.assertIn("validate_scope_result.py", decide["prompt"])
+                self.assertIn("decisions.md", decide["prompt"])
             self.assertIn(f"{prefix}_s3r", ancestors[f"{prefix}_s4"])
             self.assertIn("rewrites-sha256.json", nodes[f"{prefix}_s3_lock"]["prompt"])
             self.assertIn("Oracle=1.0 / Noop=0.0", nodes[f"{prefix}_s4"]["prompt"])
@@ -90,7 +97,8 @@ class WorkflowGeneratorTests(unittest.TestCase):
                                 self.assertEqual(nodes[f"case{i}_{stage}"]["role"], f"worker-exec-{lane}")
                             expected = ["plan"]
                             if i > actual_lanes:
-                                expected.append(f"case{i - actual_lanes}_s5")
+                                tail = "s5r" if mode == "release" else "s5"
+                                expected.append(f"case{i - actual_lanes}_{tail}")
                             self.assertEqual(nodes[f"case{i}_s12"]["depends_on"], expected)
 
     def test_invalid_inputs(self):
@@ -125,13 +133,45 @@ class WorkflowGeneratorTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, "")
-            self.assertIn("not workflow set", result.stderr)
+            self.assertEqual(result.stderr, "")
             self.assertEqual(json.loads(output.read_text()), GENERATOR.generate_workflow(["1", "2", "3", "4"], lanes=2))
         for args in ([], ["--cases", "1,,2"], ["--cases", "1", "--lanes", "0"],
                      ["--cases", "1", "--mode", "invalid"]):
             result = subprocess.run(command + args, capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(result.stdout, "")
+
+    def test_multistage_case_groups_preserve_lanes(self):
+        """Large release DAGs must split without letting the next case outrun S5R."""
+        cases = [f"NM{index}" for index in range(21)]
+        explore = GENERATOR.generate_stages(cases, "explore", 4)
+        self.assertEqual(len(explore), 1)
+        self.assertEqual(len(explore[0]["nodes"]), 107)
+        stages = GENERATOR.generate_stages(cases, "release", 4)
+        self.assertEqual([len(stage["nodes"]) for stage in stages], [112, 123])
+        self.assertEqual([stage["checkpoint"] for stage in stages], [True, False])
+        smaller = GENERATOR.generate_stages(cases, "release", 4, max_nodes=96)
+        self.assertEqual([len(stage["nodes"]) for stage in smaller], [79, 79, 79])
+        for stage in stages + smaller:
+            nodes, _ = self.assert_graph(stage)
+            roots = [node for node in nodes.values() if node["depends_on"] == ["plan"]]
+            self.assertEqual(len(roots), 4)
+            for node in nodes.values():
+                self.assertNotIn("ctl dispatch", node["prompt"])
+            self.assertIn("case1_s5r", nodes["case5_s12"]["depends_on"])
+        with self.assertRaises(ValueError):
+            GENERATOR.generate_stages(cases, "release", 4, "none")
+        with self.assertRaises(ValueError):
+            GENERATOR.generate_stages(cases, "release", 4, max_nodes=40)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "batch.json"
+            command = [sys.executable, str(SCRIPT), "--cases", ",".join(cases), "--lanes", "4"]
+            result = subprocess.run(command, capture_output=True, text=True, check=True)
+            self.assertEqual(len(json.loads(result.stdout)["stages"]), 2)
+            subprocess.run(command + ["--out", str(output)], check=True)
+            self.assertFalse(output.exists())
+            for index, stage in enumerate(stages, 1):
+                self.assertEqual(json.loads(output.with_name(f"batch-stage-{index}.json").read_text()), stage)
 
     def test_playbook_reporting_and_endpoint_separation(self):
         """Progress score buckets must not redefine the business release tables."""

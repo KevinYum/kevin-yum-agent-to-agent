@@ -628,6 +628,9 @@ func (reconciler *Reconciler) dispatch(transaction *store.Tx, turn model.Turn) e
 		if parent.RoomID != turn.RoomID {
 			return errors.New("dispatch must stay in the originating room")
 		}
+		if parent.WorkflowNodeID != "" {
+			return errors.New("workflow node turns cannot dispatch ad-hoc worker turns; use NODE_RETRY or TASK_STATE: NEED_INPUT")
+		}
 		if parent.RoleID == "coordinator" && agent.RoleType == "coordinator" {
 			return errors.New("coordinator cannot dispatch to itself")
 		}
@@ -898,6 +901,23 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 		return err
 	}
 	for _, turn := range turns {
+		if turn.WorkflowNodeID != "" {
+			current, err := transaction.Workflow(turn.RoomID)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			state := current.State.Nodes[turn.WorkflowNodeID]
+			if errors.Is(err, sql.ErrNoRows) || current.Archived || current.WorkflowID != turn.WorkflowID || state == nil || state.ActiveTurnID != turn.TurnID {
+				turn.Phase, turn.Reason = model.Interrupted, "workflow_superseded"
+				if err := transaction.PutTurn(turn); err != nil {
+					return err
+				}
+				if err := reconciler.settleWorkflowTurn(transaction, turn); err != nil {
+					return err
+				}
+				continue
+			}
+		}
 		agent, err := transaction.Agent(turn.RoomID, turn.RoleID)
 		if err != nil {
 			return err
@@ -982,7 +1002,7 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 
 const coordinatorGuide = `你是唯一向用户发声的角色；收到指令先简短、及时回复用户。
 回复可用独立行 CARD_TITLE: <24字内标题>、TASK_STATE: NEED_INPUT|DONE_PAUSED|ACTIVE。
-工作流由 DAG 自动调度；用 a2a ctl workflow show|set|retry|skip 管理，activate/approve、/solved 仅可转达人类确认，禁止自批；完成只发待验收绿卡。
+工作流由 DAG 自动调度；用 a2a ctl workflow show|list|set|next|archive|retry|skip 管理（--wf 阶段）。工作流节点禁止 ctl dispatch；用 NODE_RETRY 打回上游。activate/approve、/solved 仅可转达人类确认，禁止自批；仅收到 [WORKFLOW_CHECKPOINT] 的原始轮次可 workflow next --wf <id> --file <spec> --activate 推进下一阶段，禁止自批门禁。
 [WORKFLOW_NODE] 验收需打回时用 NODE_RETRY: <上游step> <原因>；工作流轮次不要使用 NEXT_TARGET 或自行派单。
 fork worker 用 a2a ctl role attach --role worker-<name> --workdir <dir>；异步派单用 a2a ctl dispatch --role worker-<name> --text "..."，或回复末尾独立行 NEXT_TARGET: @worker-<name>。
 独立子任务群用 a2a ctl room create --room-id t_<id> --slug "<name>" --workdir <dir>。

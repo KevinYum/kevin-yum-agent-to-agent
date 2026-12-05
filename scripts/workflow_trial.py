@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import sqlite3
 import subprocess
 import time
 
@@ -42,6 +43,9 @@ def main():
             """#!/bin/sh
 printf '%s\\n' '{"event":"init","conversation_id":"trial-agy"}'
 case "$*" in
+  *"[WORKFLOW_CHECKPOINT] workflow_id=stage-1"*)
+    "$TMPDIR/a2a" ctl --socket "$TMPDIR/admin.sock" workflow next --room stages --wf stage-2 --file "$TMPDIR/stage-2.json" --activate > "$TMPDIR/checkpoint-next.json" || exit 1
+    printf '%s\\n' '{"event":"result","result":{"response":"Next stage activated"}}' ;;
   *"[WORKFLOW_NODE] id=design"*)
     printf '%s\\n' '{"event":"result","result":{"response":"CARD_TITLE: Trial design\\nDesign ready"}}' ;;
   *"[WORKFLOW_NODE] id=verify"*)
@@ -178,12 +182,48 @@ printf '%s\\n' '{"type":"thread.started","thread_id":"trial-codex"}' '{"type":"t
             ctl("workflow", "approve", "--room", "trial", "--step", "verify")
         final = ctl("workflow", "show", "--room", "trial")
         assert final["status"] == "done", final
+        stage2 = {"nodes": [{"id": "execute", "role": "coordinator"}]}
+        (ROOT / "stage-2.json").write_text(json.dumps(stage2), encoding="utf-8")
+        ctl("room", "create", "--room", "stages", "--slug", "stages", "--chat-id", "offline-stages",
+            "--template", "none", "--workdir", str(ROOT))
+        ctl("workflow", "set", "--room", "stages", "--wf", "stage-1", "--spec",
+            json.dumps({"checkpoint": True, "nodes": [{"id": "execute", "role": "coordinator"}]}))
+        ctl("workflow", "activate", "--room", "stages")
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            stage = ctl("workflow", "show", "--room", "stages")
+            if stage["workflow_id"] == "stage-2" and stage["status"] == "done":
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError(f"checkpoint did not advance atomically: {stage}")
+        stages = ctl("workflow", "list", "--room", "stages")
+        assert len(stages) == 2 and stages[0]["archived"], stages
+        checkpoint_id = stages[0]["state"]["checkpoint_turn_id"]
+        assert checkpoint_id and (ROOT / "checkpoint-next.json").exists()
+        ctl("say", "--room", "stages", "--text", "/workflow stage-1")
+        ctl("say", "--room", "stages", "--text", "/solved")
+        with sqlite3.connect(f"file:{ROOT / 'hub/a2a.db'}?mode=ro", uri=True) as database:
+            assert database.execute(
+                "SELECT COUNT(*) FROM turns WHERE cause_id='checkpoint:stages:stage-1'"
+            ).fetchone()[0] == 1
+            receipts = [json.loads(row[0]) for row in database.execute(
+                "SELECT meta_json FROM outbox WHERE room_id='stages' AND meta_json!=''"
+            )]
+            assert any(card.get("card_kind") == "milestone" and card.get("image_svg")
+                       and not card.get("solve_on_ack") for card in receipts), receipts
+            assert any(card.get("card_kind") == "done" and card.get("image_svg")
+                       and card.get("solve_on_ack") for card in receipts), receipts
+            assert database.execute(
+                "SELECT value FROM meta WHERE key='room_state:stages'"
+            ).fetchone()[0] == "SOLVED"
         print(json.dumps({
             "status": "PASS",
             "flow": "draft -> design gate -> Codex failure/retry -> verify gate -> done -> explicit retry -> verify gate -> done",
             "workflow": final["status"],
             "implementation_total_attempts": final["state"]["nodes"]["implement"]["total_attempts"],
             "explicit_cancel": "PASS: running Codex cancelled by turn-id and role; no auto-restart; /retry recovered both",
+            "multistage": "PASS: checkpoint -> exact Coordinator next --activate -> archived Stage 1 -> Stage 2 done -> human solved; both final SVGs retained",
             "network": "private loopback only; Feishu offline",
         }, ensure_ascii=False))
     finally:

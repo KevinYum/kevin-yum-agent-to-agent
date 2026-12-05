@@ -3,6 +3,7 @@ package reconciler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -118,6 +119,191 @@ func (harness *workflowHarness) outbox(kind string) []model.OutboxItem {
 	return selected
 }
 
+func TestCheckpointWakeRecoversOnlySafeQueuedInterruptions(t *testing.T) {
+	for _, scenario := range []struct {
+		name, reason, evidence string
+		started, recover       bool
+	}{
+		{name: "cancel", reason: "operator_cancelled"},
+		{name: "cancel-with-reason", reason: "operator_cancelled: owner stopped"},
+		{name: "unknown-reason", reason: "Unknown"},
+		{name: "unknown-pause", reason: "/pause", evidence: "Unknown"},
+		{name: "unknown-new", reason: "/new", evidence: "Unknown"},
+		{name: "unknown-superseded", reason: "superseded", evidence: "Unknown"},
+		{name: "other-interruption", reason: "node_crashed", evidence: "Exact"},
+		{name: "started-pause", reason: "/pause", evidence: "Exact", started: true},
+		{name: "started-new", reason: "/new", evidence: "Exact", started: true},
+		{name: "started-superseded", reason: "superseded", evidence: "Exact", started: true},
+		{name: "pause", reason: "/pause", recover: true},
+		{name: "new", reason: "/new", recover: true},
+		{name: "superseded", reason: "superseded", recover: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			harness := newWorkflowHarness(t, model.WorkflowSpec{Checkpoint: true, Nodes: []model.WorkflowNode{{ID: "step", Role: "worker-coder"}}})
+			if err := harness.command("activate", ""); err != nil {
+				t.Fatal(err)
+			}
+			harness.tick()
+			harness.finish("step", model.Succeeded, "Exact", "", "checkpoint evidence")
+			previous := harness.workflow().State.CheckpointTurnID
+			harness.write(func(transaction *store.Tx) error {
+				var jobs []job
+				switch scenario.name {
+				case "cancel":
+					return harness.control.cancelRequestedTurn(transaction, model.Turn{RoomID: "room", RoleID: "coordinator"}, &jobs)
+				case "pause", "new":
+					return harness.control.control(transaction, model.InboxEvent{RoomID: "room", MessageID: scenario.name, Body: scenario.reason}, &jobs)
+				default:
+					wake, err := transaction.Turn(previous)
+					if err != nil {
+						return err
+					}
+					wake.Phase, wake.Reason = model.Interrupted, scenario.reason
+					if scenario.evidence != "" {
+						wake.Result = &model.Result{Phase: model.Interrupted, Reason: scenario.reason, InputEvidence: scenario.evidence}
+					}
+					if scenario.started {
+						wake.Request = &model.Start{TurnID: previous}
+					}
+					return transaction.PutTurn(wake)
+				}
+			})
+			if scenario.name == "pause" {
+				harness.tick()
+				if harness.workflow().State.CheckpointTurnID != previous {
+					t.Fatal("paused checkpoint woke before resume")
+				}
+				harness.write(func(transaction *store.Tx) error {
+					var jobs []job
+					return harness.control.control(transaction, model.InboxEvent{RoomID: "room", MessageID: "resume", Body: "/resume"}, &jobs)
+				})
+			}
+			harness.tick()
+			harness.tick()
+			current := harness.workflow()
+			if current.State.CheckpointTurnID == "" || (current.State.CheckpointTurnID != previous) != scenario.recover {
+				t.Fatal("unsafe or missing checkpoint recovery", current.State.CheckpointTurnID, previous)
+			}
+			harness.write(func(transaction *store.Tx) error {
+				wakes, err := transaction.Turns("WHERE cause_id=?", "checkpoint:room:default")
+				expected := 1
+				if scenario.recover {
+					expected = 2
+				}
+				if err != nil || len(wakes) != expected {
+					t.Fatal("checkpoint recovery was not idempotent", wakes, err)
+				}
+				original, err := transaction.Turn(previous)
+				if err != nil || original.Phase != model.Interrupted || original.Reason != scenario.reason {
+					t.Fatal("original interruption changed", original, err)
+				}
+				if scenario.recover {
+					wake, err := transaction.Turn(current.State.CheckpointTurnID)
+					agent, agentErr := transaction.Agent("room", "coordinator")
+					if err != nil || agentErr != nil || wake.Phase != model.Running || wake.SessionEpoch != agent.SessionEpoch ||
+						!strings.Contains(wake.Prompt, "[WORKFLOW_CHECKPOINT]") {
+						t.Fatal(wake, err, agentErr)
+					}
+				}
+				return err
+			})
+			if len(harness.outbox("reply")) != 1 {
+				t.Fatal("checkpoint recovery duplicated completion history")
+			}
+		})
+	}
+}
+
+func TestMissingWorkflowRowsDoNotBlockQueuedTurns(t *testing.T) {
+	for _, missing := range []string{"checkpoint-turn", "workflow"} {
+		t.Run(missing, func(t *testing.T) {
+			harness := newWorkflowHarness(t, model.WorkflowSpec{Checkpoint: true, Nodes: []model.WorkflowNode{{ID: "step", Role: "worker-coder"}}})
+			if err := harness.command("activate", ""); err != nil {
+				t.Fatal(err)
+			}
+			if missing == "checkpoint-turn" {
+				harness.tick()
+				harness.finish("step", model.Succeeded, "Exact", "", "checkpoint evidence")
+			}
+			previous := harness.workflow().State.CheckpointTurnID
+			harness.write(func(transaction *store.Tx) error {
+				if missing == "checkpoint-turn" {
+					if _, err := transaction.Exec("DELETE FROM turns WHERE turn_id=?", previous); err != nil {
+						return err
+					}
+				} else {
+					if _, err := transaction.Exec("DELETE FROM workflows WHERE room_id='room'"); err != nil {
+						return err
+					}
+					if err := transaction.PutTurn(model.Turn{TurnID: "orphan", RoomID: "room", RoleID: "worker-coder",
+						WorkflowID: "default", WorkflowNodeID: "step", Phase: model.Queued, Trigger: "dispatch"}); err != nil {
+						return err
+					}
+				}
+				return transaction.PutTurn(model.Turn{TurnID: "independent", RoomID: "room", RoleID: "worker-1", Phase: model.Queued, Trigger: "dispatch"})
+			})
+			harness.tick()
+			harness.tick()
+			harness.write(func(transaction *store.Tx) error {
+				independent, err := transaction.Turn("independent")
+				if err != nil || independent.Phase != model.Running {
+					t.Fatal("missing row blocked unrelated work", independent, err)
+				}
+				if missing == "workflow" {
+					orphan, err := transaction.Turn("orphan")
+					if err != nil || orphan.Phase != model.Interrupted || orphan.Reason != "workflow_superseded" || orphan.Request != nil {
+						t.Fatal("orphaned workflow turn was not superseded", orphan, err)
+					}
+				} else {
+					wf, err := transaction.Workflow("room")
+					wakes, turnsErr := transaction.Turns("WHERE cause_id=?", "checkpoint:room:default")
+					if err != nil || turnsErr != nil || wf.State.CheckpointTurnID != previous || len(wakes) != 0 {
+						t.Fatal("missing checkpoint was recreated without evidence", wf, wakes, err, turnsErr)
+					}
+				}
+				return err
+			})
+		})
+	}
+}
+
+func TestArchivedFinalGateRejectsStaleAcceptance(t *testing.T) {
+	for _, source := range []string{"reaction", "chat"} {
+		t.Run(source, func(t *testing.T) {
+			spec, _ := workflow.Template("quick-fix")
+			harness := newWorkflowHarness(t, spec)
+			if err := harness.command("activate", ""); err != nil {
+				t.Fatal(err)
+			}
+			harness.tick()
+			harness.finish("execute", model.Succeeded, "Exact", "", "ready for acceptance")
+			before := harness.workflow()
+			harness.write(func(transaction *store.Tx) error {
+				state, err := transaction.SolveState("room")
+				if err != nil {
+					return err
+				}
+				if _, err := transaction.BindSolveMessage("room", state.OutboxID, "completion"); err != nil {
+					return err
+				}
+				before.Archived = true
+				return transaction.PutWorkflow(before)
+			})
+			if err := harness.control.AcceptSolved(context.Background(), "room", "completion", source); !errors.Is(err, errNoCompletion) {
+				t.Fatal("archived completion was accepted", err)
+			}
+			after := harness.workflow()
+			if !after.Archived || after.Status != model.WorkflowWaitingGate ||
+				*after.State.Nodes["execute"] != *before.State.Nodes["execute"] {
+				t.Fatal("acceptance mutated the frozen terminal gate", after)
+			}
+			if state, err := harness.database.Meta(context.Background(), "room_state:room"); err != nil || state == "SOLVED" {
+				t.Fatal(state, err)
+			}
+		})
+	}
+}
+
 func TestWorkflowDevShipGatesSilentHandoffAndRetries(t *testing.T) {
 	spec, _ := workflow.Template("dev-ship")
 	harness := newWorkflowHarness(t, spec)
@@ -159,7 +345,7 @@ func TestWorkflowDevShipGatesSilentHandoffAndRetries(t *testing.T) {
 	}
 	harness.tick()
 	wf = harness.workflow()
-	if len([]rune(wf.State.Nodes["implement"].LastSummary)) != 2000 {
+	if len([]rune(wf.State.Nodes["implement"].LastSummary)) != 1000 {
 		t.Fatal("summary not bounded")
 	}
 	harness.write(func(transaction *store.Tx) error {
@@ -182,7 +368,7 @@ func TestWorkflowDevShipGatesSilentHandoffAndRetries(t *testing.T) {
 		t.Fatal(err)
 	}
 	if harness.workflow().Status != model.WorkflowDone || len(harness.outbox("reply")) != 2 {
-		t.Fatal("approval duplicated completion card")
+		t.Fatal("approval duplicated the final completion card")
 	}
 	harness.write(func(transaction *store.Tx) error {
 		var jobs []job
@@ -483,6 +669,15 @@ func TestWorkflowWaitingRoleControlsAndAdhocIsolation(t *testing.T) {
 	if harness.workflow().Status != model.WorkflowDone {
 		t.Fatal(harness.workflow())
 	}
+	completions := 0
+	for _, card := range harness.outbox("reply") {
+		if strings.Contains(string(card.Meta), `"solve_on_ack":true`) {
+			completions++
+		}
+	}
+	if completions != 1 {
+		t.Fatal("skipping the terminal step must still emit a completion card", completions)
+	}
 }
 
 func TestReplyMetadataStripsAllDirectives(t *testing.T) {
@@ -513,7 +708,7 @@ func TestWorkflowMilestoneDoneNeedInputAndSafetyFuse(t *testing.T) {
 					if err != nil {
 						return err
 					}
-					for index := range workflowSafetyBudget {
+					for index := range workflowSafetyBudget(len(wf.Spec.Nodes)) {
 						if err := transaction.PutTurn(model.Turn{TurnID: fmt.Sprint(index), RoomID: "room", RoleID: "worker-coder",
 							Trigger: "dispatch", Phase: model.Succeeded, CauseID: wf.State.CauseID}); err != nil {
 							return err

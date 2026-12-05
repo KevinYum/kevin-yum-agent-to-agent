@@ -61,6 +61,13 @@ ORDER BY CASE WHEN role_type='coordinator' THEN 0 ELSE 1 END, role_id`, room.Roo
 	if len(roles) > 0 {
 		brief += "\n**角色**：\n" + strings.Join(roles, "\n")
 	}
+	stages, err := hub.Store.RoomWorkflows(ctx, room.RoomID)
+	if err != nil {
+		return err
+	}
+	if len(stages) > 1 {
+		brief = workflow.StageStrip(stages) + "\n" + brief
+	}
 	hub.Cards.RequestSlot(room.RoomID, "brief", feishu.PinnedContent{
 		Title: "📌 任务档案 · " + room.Slug, Text: brief, Color: "blue", ImageAfterText: true,
 		ImageSVG: workflow.RenderSVG(wf, false, nil, now),
@@ -68,6 +75,10 @@ ORDER BY CASE WHEN role_type='coordinator' THEN 0 ELSE 1 END, role_id`, room.Roo
 	progress := feishu.PinnedContent{
 		Title: "📋 实时进度 · " + room.Slug, Text: workflow.LiveSummary(room, wf, turns), Color: workflow.BoardColor(room, wf),
 		ImageSVG: workflow.RenderSVG(wf, true, liveTurns, now), Fallback: workflow.RenderBoard(room, wf, turns) + "\n" + workflow.BoardCommands,
+	}
+	if len(stages) > 1 {
+		progress.Text = "[" + wf.WorkflowID + "] " + progress.Text
+		progress.Fallback = "[" + wf.WorkflowID + "] " + progress.Fallback
 	}
 	if resurfaceProgress {
 		hub.Cards.RequestResurfaceSlot(room.RoomID, "", progress, now)

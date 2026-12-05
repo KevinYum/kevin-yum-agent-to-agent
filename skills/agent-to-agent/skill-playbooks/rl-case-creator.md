@@ -71,10 +71,10 @@ a2a ctl workflow set --room <id> --file <task-dir>/workflow.json
 a2a ctl workflow show --room <id>
 ```
 
-- 生成器支持任意 1..N 个真实题号，按 K 路独占 worktree 分配；同 lane 下一题在前题 S5 后启动，S5R 可与下一题交错。不同 lane 不设全批齐步门。
+- 生成器支持真实题号按 K 路独占 worktree 分配；release 同 lane 下一题在前题 S5R 后启动，避免运行中的后题阻塞打回；explore 在 S5 后启动。不同 lane 不设全批齐步门。
 - 小批（1–3 题）可直接加载 [三路示例](rl-case-creator.workflow.json)，补实际路径、版本与 prompt 后请人类激活。节点把 S4 与 S5 完全拆开，原生双控不是模型实测的一句附带说明。
-- 当前 Hub 单 DAG 上限 32 节点，release 每题 9 节点加首尾 2 节点，explore 每题 5 节点加首尾 2 节点。生成器不改通用引擎容量，超限时给 stderr 提示，不把图宣称为可直接加载。
-- 大批（通常 4–25 题）使用 `--template none`、K=2..4 路 worktree 与同一生成图作为状态契约；Coordinator 用 `a2a ctl dispatch` 推进逐题节点并维护 task state.md，逐项核查前置证据。仍按 2–3 题送 Reviewer，不等待全批收齐；不得丢弃门禁改为裸派单。
+- Hub 每阶段最多 128 节点、每房间最多 16 阶段；release 每题 11 节点（含 S2/S3 decide 总控核验）加首尾 2 节点，explore 每题 5 节点加首尾 2 节点。Worker 回包交证据，不原地等总控、不 ctl dispatch。
+- 大批默认 `--split-stages auto --max-nodes-per-stage 128` 按题组拆分，保留各阶段 K 路。21 题 release 输出 112/123 节点两阶段，21 题 explore 单阶段 107 节点。中间阶段 checkpoint=true；完成后原始 checkpoint Coordinator 用 `workflow next --wf stage-2 --file ... --activate` 推进，最终阶段才请求人类验收。归档阶段图保留在聊天历史。
 - 每个审阅关口 max_bounces=3；第 4 次转 NEED_INPUT 请求用户拍板。DAG 用 `NODE_RETRY: <严格上游节点> <原因>`，自由派单由 Coordinator 记录等价回退和计数。质量过关但弱模型高分只给加难建议，不自动回跳 S2。
 
 ## 3. Coordinator 手机汇报契约

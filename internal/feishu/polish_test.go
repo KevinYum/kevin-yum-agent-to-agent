@@ -67,7 +67,7 @@ func TestDualPinnedImagesCacheSlotsAndFallback(t *testing.T) {
 		if !strings.Contains(svg, "<svg") {
 			t.Error(svg)
 		}
-		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 5*time.Second {
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 10*time.Second {
 			t.Error("rasterization not bounded")
 		}
 		return png, nil

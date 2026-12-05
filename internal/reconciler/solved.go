@@ -2,10 +2,13 @@ package reconciler
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"time"
 
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/workflow"
 	"github.com/google/uuid"
 )
 
@@ -25,6 +28,34 @@ func acceptSolved(transaction *store.Tx, roomID, messageID, source string) error
 	if room.Status == "closed" || room.Kind != "task" {
 		return errNoCompletion
 	}
+	current, err := transaction.Workflow(roomID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	var terminalGate *model.WorkflowNodeState
+	if err == nil {
+		if current.Archived || current.Spec.Checkpoint {
+			return errNoCompletion
+		}
+		if current.Status != model.WorkflowDone {
+			if current.Status != model.WorkflowWaitingGate {
+				return errNoCompletion
+			}
+			for _, node := range current.Spec.Nodes {
+				state := current.State.Nodes[node.ID]
+				if workflow.Complete(state) {
+					continue
+				}
+				if terminalGate != nil || state.Status != model.NodeWaitingGate {
+					return errNoCompletion
+				}
+				terminalGate = state
+			}
+			if terminalGate == nil {
+				return errNoCompletion
+			}
+		}
+	}
 	state, err := transaction.SolveState(roomID)
 	if err != nil {
 		return err
@@ -40,6 +71,12 @@ func acceptSolved(transaction *store.Tx, roomID, messageID, source string) error
 			return errNoCompletion
 		}
 		state.OutboxID, state.DoneAt = "approval:"+uuid.NewString(), time.Now().UnixMilli()
+	}
+	if terminalGate != nil {
+		terminalGate.Status, terminalGate.UpdatedAt = model.NodeDone, time.Now().UnixMilli()
+		if err := saveWorkflow(transaction, current); err != nil {
+			return err
+		}
 	}
 	state.Solved = true
 	if err := transaction.PutSolveState(roomID, state); err != nil {

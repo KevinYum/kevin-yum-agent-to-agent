@@ -20,6 +20,78 @@ import (
 	"golang.org/x/time/rate"
 )
 
+func TestWorkflowNextAfterNonCheckpointCompletion(t *testing.T) {
+	for _, origin := range []string{"", "human"} {
+		t.Run("origin="+origin, func(t *testing.T) {
+			ctx := context.Background()
+			control, err := Open(ctx, faultConfig(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer control.Close()
+			room := model.Room{RoomID: "stages", Slug: "stages", ChatID: "chat", Kind: "task"}
+			if _, err := control.Execute(ctx, Command{Operation: "room create", Room: room, Template: "quick-fix"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := control.Execute(ctx, Command{Operation: "workflow activate", Room: room, Approve: "execute"}); err != nil {
+				t.Fatal(err)
+			}
+			first, err := control.Store.Workflow(ctx, room.RoomID)
+			if err != nil || first.Spec.Checkpoint || first.Status != model.WorkflowDone {
+				t.Fatal(first, err)
+			}
+			if err := control.Reconciler.AcceptSolved(ctx, room.RoomID, "", "chat"); err != nil {
+				t.Fatal(err)
+			}
+			if err := control.Store.Write(ctx, func(transaction *store.Tx) error {
+				state, err := transaction.SolveState(room.RoomID)
+				if err != nil || !state.Solved || state.OutboxID == "" {
+					t.Fatal(state, err)
+				}
+				if _, err := transaction.BindSolveMessage(room.RoomID, state.OutboxID, "completion"); err != nil {
+					return err
+				}
+				if origin != "" {
+					return transaction.PutTurn(model.Turn{TurnID: origin, RoomID: room.RoomID, RoleID: "coordinator", Trigger: "human", Phase: model.Succeeded})
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := control.Execute(ctx, Command{Operation: "workflow next", Room: room, WorkflowID: "stage-2",
+				Template: "quick-fix", Activate: true, TurnID: origin}); err != nil {
+				t.Fatal(err)
+			}
+			current, err := control.Store.Workflow(ctx, room.RoomID)
+			if err != nil || current.WorkflowID != "stage-2" || current.Seq != 2 || !current.State.Activated ||
+				current.Status != model.WorkflowActive || current.State.CauseID == first.State.CauseID {
+				t.Fatal("next stage was not activated", current, err)
+			}
+			if err := control.Store.Write(ctx, func(transaction *store.Tx) error {
+				archived, err := transaction.WorkflowByID(room.RoomID, first.WorkflowID)
+				if err != nil || !archived.Archived || archived.Status != model.WorkflowDone ||
+					*archived.State.Nodes["execute"] != *first.State.Nodes["execute"] {
+					t.Fatal("completed stage was not preserved", archived, err)
+				}
+				state, err := transaction.SolveState(room.RoomID)
+				if err != nil || state.Solved || state.OutboxID != "" || state.MessageID != "" {
+					t.Fatal("next stage retained solved state", state, err)
+				}
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if state, err := control.Store.Meta(ctx, "room_state:"+room.RoomID); err != nil || state == "SOLVED" {
+				t.Fatal(state, err)
+			}
+			if _, err := control.Execute(ctx, Command{Operation: "workflow retry", Room: room, WorkflowID: first.WorkflowID, Step: "execute"}); err == nil ||
+				!strings.Contains(err.Error(), "read-only") {
+				t.Fatal("archived stage accepted mutation", err)
+			}
+		})
+	}
+}
+
 func TestWorkflowAdminDefaultsDraftEditingAndApprovalOrigins(t *testing.T) {
 	ctx := context.Background()
 	control, err := Open(ctx, faultConfig(t))

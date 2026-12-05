@@ -63,7 +63,7 @@ VALUES(3600,'mac','codex','model_hub','model',7,2,3,7)`); err != nil {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if compat, err := database.Meta(ctx, "compat_min"); err != nil || compat != "7" {
+	if compat, err := database.Meta(ctx, "compat_min"); err != nil || compat != "8" {
 		t.Fatal(compat, err)
 	}
 	var version int
@@ -77,7 +77,7 @@ VALUES(3600,'mac','codex','model_hub','model',7,2,3,7)`); err != nil {
 			t.Fatal("schema 6 lost schema 5 health data", table, turns, quota, affected, classified, err)
 		}
 	}
-	if err := Migrate(ctx, database.WriteDB, migrations, 5, path+".unused"); err == nil || !strings.Contains(err.Error(), "requires version 7") {
+	if err := Migrate(ctx, database.WriteDB, migrations, 5, path+".unused"); err == nil || !strings.Contains(err.Error(), "requires version 8") {
 		t.Fatal("v5 binary accepted current state", err)
 	}
 	database.Close()

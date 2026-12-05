@@ -42,6 +42,7 @@ type WorkflowNode struct {
 }
 
 type WorkflowSpec struct {
+	Checkpoint bool           `json:"checkpoint,omitempty"`
 	Title      string         `json:"title,omitempty"`
 	Template   string         `json:"template,omitempty"`
 	MaxBounces int            `json:"max_bounces,omitempty"`
@@ -63,17 +64,21 @@ type WorkflowNodeState struct {
 }
 
 type WorkflowState struct {
-	Activated bool                          `json:"activated"`
-	CauseID   string                        `json:"cause_id,omitempty"`
-	Bounces   int                           `json:"bounces"`
-	Nodes     map[string]*WorkflowNodeState `json:"nodes"`
+	CheckpointTurnID string                        `json:"checkpoint_turn_id,omitempty"`
+	Activated        bool                          `json:"activated"`
+	CauseID          string                        `json:"cause_id,omitempty"`
+	Bounces          int                           `json:"bounces"`
+	Nodes            map[string]*WorkflowNodeState `json:"nodes"`
 }
 
 type Workflow struct {
-	RoomID    string         `json:"room_id"`
-	Template  string         `json:"template"`
-	Status    WorkflowStatus `json:"status"`
-	Spec      WorkflowSpec   `json:"spec"`
-	State     WorkflowState  `json:"state"`
-	UpdatedAt int64          `json:"updated_at"`
+	WorkflowID string         `json:"workflow_id"`
+	Seq        int            `json:"seq"`
+	Archived   bool           `json:"archived"`
+	RoomID     string         `json:"room_id"`
+	Template   string         `json:"template"`
+	Status     WorkflowStatus `json:"status"`
+	Spec       WorkflowSpec   `json:"spec"`
+	State      WorkflowState  `json:"state"`
+	UpdatedAt  int64          `json:"updated_at"`
 }

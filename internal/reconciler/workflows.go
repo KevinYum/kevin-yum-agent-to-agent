@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
@@ -13,8 +12,6 @@ import (
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/workflow"
 	"github.com/google/uuid"
 )
-
-const workflowSafetyBudget = 1000
 
 func workflowNode(wf model.Workflow, id string) (model.WorkflowNode, error) {
 	for _, node := range wf.Spec.Nodes {
@@ -35,7 +32,7 @@ func affectedBusy(transaction *store.Tx, wf model.Workflow, affected map[string]
 			return true, nil
 		}
 	}
-	turns, err := transaction.Turns("WHERE room_id=? AND phase IN ('Queued','Running')", wf.RoomID)
+	turns, err := transaction.Turns("WHERE room_id=? AND workflow_id=? AND phase IN ('Queued','Running')", wf.RoomID, wf.WorkflowID)
 	for _, turn := range turns {
 		if affected[turn.WorkflowNodeID] && turn.TurnID != except {
 			return true, err
@@ -59,6 +56,10 @@ func resetSubtree(wf *model.Workflow, target string) {
 }
 
 func WorkflowControl(transaction *store.Tx, roomID, action, step, reason string) (string, error) {
+	return WorkflowStageControl(transaction, roomID, "", action, step, reason)
+}
+
+func WorkflowStageControl(transaction *store.Tx, roomID, workflowID, action, step, reason string) (string, error) {
 	room, err := transaction.Room(roomID)
 	if err != nil {
 		return "", err
@@ -70,10 +71,21 @@ func WorkflowControl(transaction *store.Tx, roomID, action, step, reason string)
 	if err != nil {
 		return "", fmt.Errorf("workflow unavailable: %w", err)
 	}
+	currentID := wf.WorkflowID
+	if workflowID != "" {
+		wf, err = transaction.WorkflowByID(roomID, workflowID)
+		if err != nil {
+			return "", err
+		}
+	}
 	if action == "show" {
 		turns, err := transaction.Turns("WHERE room_id=? AND phase IN ('Queued','Running')", roomID)
 		return workflow.RenderBoard(room, wf, turns), err
 	}
+	if wf.Archived || wf.WorkflowID != currentID {
+		return "", errors.New("archived workflows are read-only")
+	}
+	previousStatus := workflow.DeriveStatus(wf.Spec, wf.State)
 	approvedGate := false
 	if action == "activate" || (action == "approve" && !wf.State.Activated) {
 		if wf.State.Activated {
@@ -152,6 +164,7 @@ AND (reason='Unknown' OR json_extract(result_json,'$.input_evidence')='Unknown')
 				state.ExtraRetries++
 			}
 			resetSubtree(&wf, step)
+			wf.State.CheckpointTurnID = ""
 			state.RetryFeedback = reason
 			if err := transaction.SetMeta("room_state:"+roomID, "RESUME"); err != nil {
 				return "", err
@@ -161,10 +174,16 @@ AND (reason='Unknown' OR json_extract(result_json,'$.input_evidence')='Unknown')
 		}
 		state.UpdatedAt = time.Now().UnixMilli()
 	}
+	if previousStatus != model.WorkflowDone && workflow.DeriveStatus(wf.Spec, wf.State) == model.WorkflowDone &&
+		(!approvedGate || wf.Spec.Checkpoint) {
+		if err := completeWorkflow(transaction, &wf, model.Turn{TurnID: uuid.NewString(), RoomID: roomID}); err != nil {
+			return "", err
+		}
+	}
 	if err := saveWorkflow(transaction, wf); err != nil {
 		return "", err
 	}
-	if approvedGate && workflow.DeriveStatus(wf.Spec, wf.State) == model.WorkflowDone {
+	if approvedGate && !wf.Spec.Checkpoint && workflow.DeriveStatus(wf.Spec, wf.State) == model.WorkflowDone {
 		if err := acceptSolved(transaction, roomID, "", "approve"); err != nil {
 			return "", err
 		}
@@ -178,6 +197,13 @@ func (reconciler *Reconciler) reconcileWorkflows(transaction *store.Tx, jobs *[]
 		return err
 	}
 	for _, wf := range workflows {
+		current, err := transaction.Workflow(wf.RoomID)
+		if err != nil {
+			return err
+		}
+		if wf.Archived || wf.WorkflowID != current.WorkflowID {
+			continue
+		}
 		for _, node := range wf.Spec.Nodes {
 			state := wf.State.Nodes[node.ID]
 			if state.Status != model.NodeRunning {
@@ -196,14 +222,21 @@ func (reconciler *Reconciler) reconcileWorkflows(transaction *store.Tx, jobs *[]
 			}
 			if errors.Is(err, sql.ErrNoRows) {
 				turn = model.Turn{TurnID: state.ActiveTurnID, RoomID: wf.RoomID, RoleID: node.Role,
-					WorkflowNodeID: node.ID, Phase: model.Interrupted, Reason: "missing_turn",
+					WorkflowID: wf.WorkflowID, WorkflowNodeID: node.ID, Phase: model.Interrupted, Reason: "missing_turn",
 					Result: &model.Result{Phase: model.Interrupted, Reason: "missing_turn", InputEvidence: "Unknown"}}
+			}
+			if turn.RoomID != wf.RoomID || turn.WorkflowID != wf.WorkflowID || turn.WorkflowNodeID != node.ID {
+				state.Status, state.ActiveTurnID, state.LastError = model.NodeFailed, "", "workflow turn identity mismatch"
+				if err := saveWorkflow(transaction, wf); err != nil {
+					return err
+				}
+				continue
 			}
 			if turn.Phase.Terminal() {
 				if err := reconciler.settleWorkflowTurn(transaction, turn); err != nil {
 					return err
 				}
-				wf, err = transaction.Workflow(wf.RoomID)
+				wf, err = transaction.WorkflowByID(wf.RoomID, wf.WorkflowID)
 				if err != nil {
 					return err
 				}
@@ -214,6 +247,26 @@ func (reconciler *Reconciler) reconcileWorkflows(transaction *store.Tx, jobs *[]
 			return err
 		}
 		status := workflow.DeriveStatus(wf.Spec, wf.State)
+		if status == model.WorkflowDone && wf.Spec.Checkpoint && room.Status == "active" && wf.State.CheckpointTurnID != "" {
+			wake, err := transaction.Turn(wf.State.CheckpointTurnID)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			queuedInterruption := wake.Request == nil && (wake.Reason == "/pause" || wake.Reason == "/new" || wake.Reason == "superseded")
+			unknownExecution := wake.Reason == "Unknown" || (wake.Result != nil && wake.Result.InputEvidence == "Unknown")
+			if wake.Phase == model.Interrupted && queuedInterruption && !operatorCancelled(wake.Reason) && !unknownExecution {
+				wf.State.CheckpointTurnID = ""
+				if err := enqueueWorkflowCheckpoint(transaction, &wf); err != nil {
+					return err
+				}
+				if err := saveWorkflow(transaction, wf); err != nil {
+					return err
+				}
+			}
+		}
 		if !wf.State.Activated || (status != model.WorkflowActive && status != model.WorkflowWaitingGate) || room.Status != "active" {
 			continue
 		}
@@ -231,7 +284,7 @@ func (reconciler *Reconciler) reconcileWorkflows(transaction *store.Tx, jobs *[]
 			if !ready {
 				continue
 			}
-			turns, err := transaction.Turns("WHERE room_id=? AND workflow_node_id=? AND phase IN ('Queued','Running')", wf.RoomID, node.ID)
+			turns, err := transaction.Turns("WHERE room_id=? AND workflow_id=? AND workflow_node_id=? AND phase IN ('Queued','Running')", wf.RoomID, wf.WorkflowID, node.ID)
 			if err != nil {
 				return err
 			}
@@ -256,7 +309,7 @@ func (reconciler *Reconciler) reconcileWorkflows(transaction *store.Tx, jobs *[]
 			if err != nil {
 				return err
 			}
-			if count >= workflowSafetyBudget {
+			if count >= workflowSafetyBudget(len(wf.Spec.Nodes)) {
 				state.Status, state.LastError, dirty = model.NodeFailed, "workflow safety budget exceeded", true
 				if err := notice(transaction, wf.RoomID, wf.State.CauseID, "alert", "workflow_budget", map[string]string{
 					"tag": "ROLE_ERROR", "role_id": node.Role, "reason": state.LastError, "to_role": "user"}); err != nil {
@@ -264,19 +317,9 @@ func (reconciler *Reconciler) reconcileWorkflows(transaction *store.Tx, jobs *[]
 				}
 				break
 			}
-			var prompt strings.Builder
-			fmt.Fprintf(&prompt, "[WORKFLOW_NODE] id=%s title=%s attempt=%d/%d\n%s\n[UPSTREAM_OUTPUTS]\n",
-				node.ID, node.Title, state.Attempts+1, 1+node.MaxRetries+state.ExtraRetries, node.Prompt)
-			for _, parent := range node.DependsOn {
-				upstream := wf.State.Nodes[parent]
-				fmt.Fprintf(&prompt, "step=%s turn=%s\n%s\n", parent, upstream.LastTurnID, workflow.Truncate(upstream.LastSummary, 2000))
-			}
-			if state.RetryFeedback != "" {
-				fmt.Fprintf(&prompt, "[RETRY_FEEDBACK]\n%s\n", state.RetryFeedback)
-			}
-			turn := model.Turn{TurnID: uuid.NewString(), RoomID: wf.RoomID, RoleID: node.Role, WorkflowNodeID: node.ID,
+			turn := model.Turn{TurnID: uuid.NewString(), RoomID: wf.RoomID, RoleID: node.Role, WorkflowID: wf.WorkflowID, WorkflowNodeID: node.ID,
 				Phase: model.Queued, CauseID: wf.State.CauseID, SessionEpoch: agent.SessionEpoch, Trigger: "dispatch",
-				Prompt: prompt.String(), CreatedAt: time.Now().UnixMilli()}
+				Prompt: workflowPrompt(wf, node), CreatedAt: time.Now().UnixMilli()}
 			if err := transaction.PutTurn(turn); err != nil {
 				return err
 			}
@@ -294,8 +337,13 @@ func (reconciler *Reconciler) reconcileWorkflows(transaction *store.Tx, jobs *[]
 }
 
 func workflowCard(transaction *store.Tx, turn model.Turn, kind, title, body string) error {
+	return workflowImageCard(transaction, turn, kind, title, body, "", "")
+}
+
+func workflowImageCard(transaction *store.Tx, turn model.Turn, kind, title, body, svg, fallback string) error {
 	payload, _ := json.Marshal(body)
-	meta, _ := json.Marshal(map[string]any{"card_kind": kind, "title": workflow.Truncate(title, 24), "solve_on_ack": kind == "done"})
+	metadata := map[string]any{"card_kind": kind, "title": workflow.Truncate(title, 24), "solve_on_ack": kind == "done", "image_svg": svg, "image_fallback": fallback}
+	meta, _ := json.Marshal(metadata)
 	return transaction.PutOutbox(model.OutboxItem{OutboxID: uuid.NewString(), RoomID: turn.RoomID, TurnID: turn.TurnID,
 		Kind: "reply", FeishuUUID: uuid.NewSHA1(uuid.NameSpaceOID, []byte(turn.TurnID+":reply")).String(),
 		Payload: payload, Meta: meta, State: "pending"})
@@ -305,9 +353,25 @@ func (reconciler *Reconciler) settleWorkflowTurn(transaction *store.Tx, turn mod
 	if turn.WorkflowNodeID == "" {
 		return nil
 	}
-	wf, err := transaction.Workflow(turn.RoomID)
+	if turn.WorkflowID == "" {
+		turn.WorkflowID = "default"
+	}
+	wf, err := transaction.WorkflowByID(turn.RoomID, turn.WorkflowID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
 	if err != nil {
 		return err
+	}
+	current, err := transaction.Workflow(turn.RoomID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if wf.Archived || current.WorkflowID != wf.WorkflowID {
+		return nil
 	}
 	node, err := workflowNode(wf, turn.WorkflowNodeID)
 	if err != nil {
@@ -328,7 +392,7 @@ func (reconciler *Reconciler) settleWorkflowTurn(transaction *store.Tx, turn mod
 		state.Attempts++
 		state.TotalAttempts++
 		meta, body := ParseReplyMeta(result.Reply)
-		state.LastSummary = workflow.Truncate(body, 2000)
+		state.LastSummary = workflow.Truncate(body, 1000)
 		if meta.HasNextTarget {
 			if err := notice(transaction, turn.RoomID, turn.TurnID, "status_card", "next_target", "工作流轮次忽略 NEXT_TARGET，由 DAG 调度下游。"); err != nil {
 				return err
@@ -387,13 +451,15 @@ func (reconciler *Reconciler) settleWorkflowTurn(transaction *store.Tx, turn mod
 		cardKind := ""
 		if node.HumanGate || meta.State == "NEED_INPUT" {
 			state.Status, cardKind = model.NodeWaitingGate, "gate"
-			if terminal && meta.State != "NEED_INPUT" {
+			if terminal && meta.State != "NEED_INPUT" && !wf.Spec.Checkpoint {
 				cardKind = "done"
 			}
 		} else {
 			state.Status = model.NodeDone
 			if workflow.DeriveStatus(wf.Spec, wf.State) == model.WorkflowDone {
-				cardKind = "done"
+				if err := completeWorkflow(transaction, &wf, turn); err != nil {
+					return err
+				}
 			} else if node.Notify == model.NotifyMilestone {
 				cardKind = "milestone"
 			}
@@ -441,6 +507,58 @@ func (reconciler *Reconciler) settleWorkflowTurn(transaction *store.Tx, turn mod
 		}
 	}
 	return saveWorkflow(transaction, wf)
+}
+
+func workflowCompletionSummary(wf model.Workflow) string {
+	var summary string
+	for _, node := range wf.Spec.Nodes {
+		if len(workflow.Descendants(wf.Spec, node.ID)) == 0 {
+			summary += node.ID + ": " + wf.State.Nodes[node.ID].LastSummary + "\n"
+		}
+	}
+	return workflow.Truncate(summary, 4000)
+}
+
+func enqueueWorkflowCheckpoint(transaction *store.Tx, wf *model.Workflow) error {
+	agent, err := transaction.Agent(wf.RoomID, "coordinator")
+	if err != nil {
+		return err
+	}
+	wake := model.Turn{
+		TurnID: uuid.NewString(), RoomID: wf.RoomID, RoleID: "coordinator",
+		Phase: model.Queued, Trigger: "dispatch_result", SessionEpoch: agent.SessionEpoch,
+		CauseID: "checkpoint:" + wf.RoomID + ":" + wf.WorkflowID, CreatedAt: time.Now().UnixMilli(),
+		Prompt: "[WORKFLOW_CHECKPOINT] workflow_id=" + wf.WorkflowID + "\n" + workflowCompletionSummary(*wf) +
+			"\nReview this finished stage. Advance with a2a ctl workflow next --room " + wf.RoomID +
+			" --wf <new_id> --file <spec.json> --activate. This exact checkpoint turn may activate the next stage; never self-approve gates.",
+	}
+	if err := transaction.PutTurn(wake); err != nil {
+		return err
+	}
+	wf.State.CheckpointTurnID = wake.TurnID
+	return nil
+}
+
+func completeWorkflow(transaction *store.Tx, wf *model.Workflow, turn model.Turn) error {
+	room, err := transaction.Room(wf.RoomID)
+	if err != nil {
+		return err
+	}
+	kind, title := "done", "阶段 "+wf.WorkflowID+" 已完成"
+	if wf.Spec.Checkpoint {
+		if wf.State.CheckpointTurnID != "" {
+			return nil
+		}
+		kind = "milestone"
+		if err := enqueueWorkflowCheckpoint(transaction, wf); err != nil {
+			return err
+		}
+	} else if err := transaction.SetMeta("room_state:"+wf.RoomID, "DONE_PAUSED"); err != nil {
+		return err
+	}
+	return workflowImageCard(transaction, turn, kind, title,
+		workflow.LiveSummary(room, *wf, nil)+"\n"+workflowCompletionSummary(*wf),
+		workflow.RenderSVG(*wf, true, nil, time.Now()), workflow.RenderBoard(room, *wf, nil))
 }
 
 func bounceLimit(node model.WorkflowNode) int {

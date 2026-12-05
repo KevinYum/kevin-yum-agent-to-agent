@@ -53,6 +53,11 @@ func TestCLIAdminCommandsUseOnlyUnixSocket(t *testing.T) {
 		{[]string{"room", "create", "--room", "room", "--slug", "slug", "--chat-id", "chat", "--persistent"}, "room create"},
 		{[]string{"room", "create", "--room", "room", "--template", "quick-fix"}, "room create"},
 		{[]string{"workflow", "show", "--room", "room"}, "workflow show"},
+		{[]string{"workflow", "show", "--room", "room", "--wf", "stage-1"}, "workflow show"},
+		{[]string{"workflow", "list", "--room", "room"}, "workflow list"},
+		{[]string{"workflow", "archive", "--room", "room"}, "workflow archive"},
+		{[]string{"workflow", "next", "--room", "room", "--wf", "stage-2", "--file", specPath, "--activate"}, "workflow next"},
+		{[]string{"workflow", "next", "--room", "room", "--wf", "stage-2", "--spec", `{"nodes":[{"id":"build","role":"worker"}]}`, "--activate"}, "workflow next"},
 		{[]string{"workflow", "set", "--room", "room", "--template", "dev-ship"}, "workflow set"},
 		{[]string{"workflow", "set", "--room", "room", "--file", specPath}, "workflow set"},
 		{[]string{"workflow", "set", "--room", "room", "--spec", `{"nodes":[{"id":"build","role":"worker"}]}`}, "workflow set"},
@@ -83,6 +88,9 @@ func TestCLIAdminCommandsUseOnlyUnixSocket(t *testing.T) {
 				t.Fatal(command)
 			}
 			if strings.HasPrefix(command.Operation, "workflow ") {
+				if command.Operation == "workflow next" && (command.WorkflowID != "stage-2" || !command.Activate || !json.Valid(command.Spec) || command.Path != "") {
+					t.Fatal(command)
+				}
 				if command.Agent.Node != "" {
 					t.Fatal("workflow step collided with host node", command)
 				}

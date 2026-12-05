@@ -151,7 +151,7 @@ func verifyV7Migration(t *testing.T, path string) {
 		t.Fatal("expected schema 6 input", version, err)
 	}
 	before := tableDigests(t, db)
-	if err := Migrate(ctx, db, migrations, SchemaVersion, filepath.Join(t.TempDir(), "pre-v7.db")); err != nil {
+	if err := Migrate(ctx, db, migrations, 7, filepath.Join(t.TempDir(), "pre-v7.db")); err != nil {
 		t.Fatal(err)
 	}
 	after := tableDigests(t, db)

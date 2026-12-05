@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -13,14 +14,29 @@ import (
 var nodeID = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 var roleID = regexp.MustCompile(`^(coordinator|worker|worker-[a-z0-9][a-z0-9_-]*)$`)
 
+const (
+	MaxWorkflowNodes   = 128
+	MaxWorkflowStages  = 16
+	MaxNodePromptBytes = 16 * 1024
+	MaxSpecBytes       = 2 * 1024 * 1024
+)
+
+func ValidID(id string) bool { return nodeID.MatchString(id) }
+
 func ValidateSpec(spec *model.WorkflowSpec) error {
-	if len(spec.Nodes) < 1 || len(spec.Nodes) > 32 {
-		return errors.New("workflow requires 1..32 nodes")
+	if len(spec.Nodes) < 1 || len(spec.Nodes) > MaxWorkflowNodes {
+		return errors.New("workflow requires 1..128 nodes")
+	}
+	if data, err := json.Marshal(spec); err != nil || len(data) > MaxSpecBytes {
+		return errors.New("workflow spec exceeds 2 MiB")
 	}
 	if spec.MaxBounces < 0 {
 		return errors.New("max_bounces must be nonnegative")
 	}
 	for _, node := range spec.Nodes {
+		if len(node.Prompt) > MaxNodePromptBytes {
+			return fmt.Errorf("node %q prompt exceeds 16 KiB", node.ID)
+		}
 		if !nodeID.MatchString(node.ID) || utf8.RuneCountInString(node.Title) > 40 ||
 			!roleID.MatchString(node.Role) || node.MaxRetries < 0 || node.MaxRetries > 10 || node.MaxBounces < 0 ||
 			(node.Notify != "" && node.Notify != model.NotifySilent && node.Notify != model.NotifyMilestone) {
@@ -58,6 +74,9 @@ func ValidateSpec(spec *model.WorkflowSpec) error {
 				node.Notify = model.NotifyMilestone
 			}
 		}
+	}
+	if data, err := json.Marshal(spec); err != nil || len(data) > MaxSpecBytes {
+		return errors.New("normalized workflow spec exceeds 2 MiB")
 	}
 	return nil
 }
@@ -177,7 +196,7 @@ func New(roomID string, spec model.WorkflowSpec) (model.Workflow, error) {
 	for _, node := range spec.Nodes {
 		state.Nodes[node.ID] = &model.WorkflowNodeState{Status: model.NodePending, UpdatedAt: now}
 	}
-	return model.Workflow{RoomID: roomID, Template: spec.Template, Status: model.WorkflowDraft, Spec: spec, State: state, UpdatedAt: now}, nil
+	return model.Workflow{RoomID: roomID, WorkflowID: "default", Seq: 1, Template: spec.Template, Status: model.WorkflowDraft, Spec: spec, State: state, UpdatedAt: now}, nil
 }
 
 func Template(name string) (model.WorkflowSpec, error) {
@@ -212,4 +231,15 @@ func Truncate(text string, limit int) string {
 		return string(runes[:limit])
 	}
 	return text
+}
+
+func TruncateBytes(text string, limit int) string {
+	if len(text) <= limit {
+		return text
+	}
+	limit = max(0, limit)
+	for limit > 0 && !utf8.RuneStart(text[limit]) {
+		limit--
+	}
+	return text[:limit]
 }

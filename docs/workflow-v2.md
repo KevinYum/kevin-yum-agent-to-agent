@@ -22,7 +22,7 @@ a2a ctl workflow retry --room demo --step implement --text "补充边界测试"
 a2a ctl workflow skip --room demo --step implement
 ```
 
-`workflow set` 仅草稿可用，支持互斥的 `--template`、`--file`、`--spec`。自定义 JSON 可带工作流 `title`；`nodes` 支持 `id`、`title`、`role`、`depends_on`、`max_retries`、`max_bounces`（每节点默认 3）、`retry_to`、`notify`（`silent|milestone`）、`human_gate`、`prompt`；总节点数 1–32，必须无环。`retry_to` 只能引用严格上游，用于图中打回虚线，不限制运行时合法的上游打回。旧工作流级 bounce 字段保留兼容，但不再决定审阅节点额度。
+`workflow set` 仅编辑当前草稿，支持互斥的 `--template`、`--file`、`--spec`。自定义 JSON 可带工作流 `title`、`checkpoint`；`nodes` 支持 `id`、`title`、`role`、`depends_on`、`max_retries`、`max_bounces`（每节点默认 3）、`retry_to`、`notify`（`silent|milestone`）、`human_gate`、`prompt`；总节点数 1–128，必须无环。单节点 prompt ≤16 KiB，Spec JSON ≤2 MiB，组装 prompt（含上游与反馈）≤64 KiB，上游摘要总预算 32 KiB，始终保留所有父节点 turn_id。`retry_to` 只能引用严格上游，用于图中打回虚线，不限制运行时合法的上游打回。旧工作流级 bounce 字段保留兼容，但不再决定审阅节点额度。
 
 群内 `/workflow` 查看，`/approve [step]` 激活草稿或批准等待节点，`/retry <step> [原因]` 重跑节点及非跳过的下游，`/skip <step>` 跳过。多门等待时必须指定 step。`activate --approve design` 可在同一事务内确认 DAG 并批准初始根门。门只修改节点状态，不暂停房间，其他就绪分支继续执行。`/pause` 是手动暂停，`/resume` 恢复；关闭房间与总控房间拒绝工作流命令。
 
@@ -53,15 +53,15 @@ a2a ctl turn cancel --room demo --role worker-coder
 
 有工作流的任务固定两张置顶卡：`📌 任务档案 · <slug>`（brief）仅两行模板/并发/启用角色及按角色着色的结构图；`📋 实时进度 · <slug>`（原 live 槽）显示同布局状态图，图下只有进度/阻塞摘要和命令行，不重复列节点。brief 不随执行状态变化；live 的运行分钟数随快照刷新。零次重试不显示。PNG 渲染或上传不可用时，live 回退文字 DAG，超过 10 节点折叠完成项；卡片序列化上限 24 KB。
 
-Go 纯函数生成 SVG；可选 rasterizer 通过 `uv run --no-project --index-url https://bytedpypi.byted.org/simple --with resvg-py` 使用系统 Noto Sans CJK 字体，限时 5 秒，失败不阻断卡片。图片按 SVG SHA-256 缓存在 `img_cache:*`；brief 的置顶 ID/轮换状态放 `card_slot:<room>:brief`，不改 rooms 表。总控仍只有原 `🌐 A2A 全局控制台` 与控制台按钮；Console、Runner、总控展示保持基线。
+Go 纯函数生成 SVG，不压缩链，完整展示每个节点；超过 32 节点使用紧凑框，宽层每行最多 8 节点。可选 rasterizer 通过 `uv run --no-project --index-url https://bytedpypi.byted.org/simple --with resvg-py` 使用系统 Noto Sans CJK 字体，内外统一限时 10 秒，长边动态缩放到不超过 4096px，PNG 上限 8 MiB，失败不阻断卡片。文字降级在超过 20 节点时仅展示前沿就绪与运行/待批/失败节点，折叠远端待执行项；阻塞列表最多列 5 项。图片按 SVG SHA-256 缓存在 `img_cache:*`；brief 的置顶 ID/轮换状态放 `card_slot:<room>:brief`，不改 rooms 表。总控仍只有原 `🌐 A2A 全局控制台` 与控制台按钮；Console、Runner、总控展示保持基线。
 
-回复指令行 `CARD_TITLE:`（最多 24 字）、`TASK_STATE:`、`NODE_RETRY:`、`NEXT_TARGET:` 不出现在正文。异常红、系统回执灰、待拍板紫、完成待验收绿、进展青、总控/Coordinator 默认蓝；节点 NotReady 告警保留橙色警示，不降级成普通灰色操作回执。Worker 默认静默，仅更新置顶卡。所有卡片带去 Markdown/@ 的 60 字内会话摘要，完成终门只发一次绿卡，批准时只发灰色回执。
+回复指令行 `CARD_TITLE:`（最多 24 字）、`TASK_STATE:`、`NODE_RETRY:`、`NEXT_TARGET:` 不出现在正文。异常红、系统回执灰、待拍板紫、完成待验收绿、进展青、总控/Coordinator 默认蓝；节点 NotReady 告警保留橙色警示，不降级成普通灰色操作回执。Worker 默认静默，仅更新置顶卡。所有卡片带去 Markdown/@ 的 60 字内会话摘要；最终门批准沿用已有绿卡，只发灰色操作与验收回执，不再重复发绿卡。完整完成态 DAG 可通过 `/workflow` 保存到聊天历史。
 
 普通回复（`Card` / `CardWithImage`）使用 `width_mode=fill`，将正文中的标准 GFM 表格拆为根级原生 table，正文顺序不变，围栏与缩进代码不转换。原生表格列宽 auto、冻结首列、每页 10 行、低行高，数值和 Δ 列右对齐；表头与单元格去反引号，加粗或链接列使用 lark_md。超过 5 张表或 50 列时回退为去反引号的 Markdown 表格。按实际 JSON 字节数执行 28KB 护栏（预留时间戳空间）：先回退完整 Markdown，仍超限才保留带明确提示的节选；完整报告仍须由角色发布产物链接。置顶看板保持原有渲染与 24KB 护栏，不受此规则影响。
 
 ### 人工验收与群名
 
-`DONE_PAUSED`、`WorkflowDone` 和终门完成只发绿卡 @owner，不自动标 `[SOLVED]`。完成回执带 `solve_on_ack=true`，事务内保存 `solve_state:<room>`；发送成功仅给仍匹配该 outbox ID 的回执绑定 message ID。群主对该卡点 👍（`THUMBSUP`）、`OK` 或 `DONE`，发 `/solved`，或批准使 DAG 完成的最终门，才幂等设置 `room_state=SOLVED` 并发灰色验收回执。Agent 不能通过 `say "/solved"` 自验收。
+`DONE_PAUSED`、`WorkflowDone` 和终门完成不自动标 `[SOLVED]`。最终阶段完成回执带 `solve_on_ack=true`，事务内保存 `solve_state:<room>`；发送成功仅给仍匹配该 outbox ID 的回执绑定 message ID，保留已确认的 Solved 状态。群主对该卡点 👍（`THUMBSUP`）、`OK` 或 `DONE`，发 `/solved`，或批准使 DAG 完成的最终门，才幂等设置 `room_state=SOLVED` 并发灰色验收回执。有工作流时必须当前阶段未归档且 `checkpoint=false`，且当前阶段已 Done，或仅剩唯一一个 waiting_gate 节点未完成；后一种情况在验收事务内同时将终门和阶段置 Done。归档阶段、中间阶段或仍有其他未完成节点时不得验收，失效卡 reaction 不推进终门。Agent 不能通过 `say "/solved"` 自验收。
 
 既有 WS 订阅 reaction-created 事件；发送完成卡后及 WS 重连补偿时各检查一次未验收卡的 reaction，无逐群轮询。比 `done_at` 更新的人类工作消息自动移除 `[SOLVED]`、作废旧回执；`/solved`、`/approve`、`/status`、`/workflow`、`/help` 不作废。旧卡的延迟发送或 reaction 不能恢复失效的验收状态。
 
@@ -78,11 +78,28 @@ a2a ctl workflow activate --room cases
 
 独立脚本接受 WorkflowSpec 或 `workflow show` 导出的完整 JSON，输出同名 SVG 与 PNG；依赖可选的 uv/resvg-py，不增加 Go 依赖。
 
-零第三方依赖的 `python3 scripts/gen_rl_workflow.py --cases 56,NM06 --mode release --lanes 2 --out /tmp/rl-workflow.json` 可生成任意题数、K 路互斥写域的标准 DAG JSON。release 每题 9 节点加首尾 2 节点；explore 每题 5 节点加首尾 2 节点，必须用户授权，保留 Auditor 与 S4 硬门，不能用于正式准出。超过现有 32 节点限制时生成器明确警告；使用 `--template none` 按生成图逐题派单并维护门禁状态，不能直接 `workflow set`。
+零第三方依赖的 `python3 scripts/gen_rl_workflow.py --cases 56,NM06 --mode release --lanes 2 --out /tmp/rl-workflow.json` 生成 K 路互斥写域的标准 DAG。release 每题 11 节点（含 Coordinator 的 S2/S3 decide 核验）加首尾 2 节点；同 lane 后题等待前题 S5R，避免阻塞回退。explore 每题 5 节点加首尾 2 节点，必须用户授权，保留 Auditor 与 S4 硬门，不能用于正式准出。21 题 explore 为单阶段 107 节点；21 题 release 自动分成 112/123 节点两阶段，保留每阶段 K 路并发。`--split-stages auto|none` 默认 auto，`--max-nodes-per-stage 128`；超限 none 明确拒绝。多阶段 stdout 为 `stages:[{workflow_id,spec}]`，`--out batch.json` 写 `batch-stage-1.json` 等，目录输出 `stage-1.json` 等。
+
+## 顺序多阶段（Schema 8）
+
+每房间最多 16 个阶段，ID 规则同 step。旧工作流迁为 `default/seq=1`。`show|set|activate|approve|retry|skip` 可用 `--wf` 精确定位，省略即最高 seq 的当前阶段；归档只读，不能重开。步骤 ID 可跨阶段复用，角色串行锁仍是 room+role，工作目录锁仍是 host+workdir。
+
+```bash
+a2a ctl workflow list --room cases
+a2a ctl workflow next --room cases --wf stage-2 --file batch-stage-2.json --activate
+a2a ctl workflow show --room cases --wf default
+a2a ctl workflow archive --room cases
+```
+
+`next` 原子归档当前 Done/Archived 且无在途 DAG turn 的阶段、插入下一阶段并清除旧验收状态；不接受 `--approve`。`--activate` 仅人类来源，或由上一 `checkpoint=true` 阶段完成后精确持久化的 `[WORKFLOW_CHECKPOINT]` Coordinator 原始轮次调用；其子轮次/其他房间不可继承授权。不带 activate 创建草稿，随后仍须人类激活。`set --wf <新ID>` 在前阶段 Done/Archived 后可创建下一草稿；建议使用 next。
+
+中间阶段 Done 发青色阶段里程碑和一次 checkpoint 唤醒，不设置 solve_state；最终阶段自动结束或 `/skip` 完成时发带最终 DAG 的绿色待验收卡，终门则沿用进入 waiting_gate 时已发的绿卡。渲染或上传不可用时追加文字 DAG，保留原完成摘要，历史图永远留在聊天中。`/workflow list` 列全部阶段，`/workflow <stage_id>` 查看历史图。置顶始终两张：brief 顶部加最近 4 阶段进度条，live 摘要带当前阶段 ID，图随当前阶段切换。工作流节点不能通过 `ctl dispatch` 或 `ctl say --role worker-…` 绕过 DAG；审阅用 NODE_RETRY，需要人类决策用 TASK_STATE: NEED_INPUT，总控核验用显式后继节点。
+
+`/retry` 重开当前阶段时立即清空旧 checkpoint TurnID，使旧轮次失去推进授权；再次完成生成新的唤醒和阶段历史卡。当前非归档阶段仍为 Done 且房间恢复 active 后，仅对尚无执行请求、因 `/pause`、`/new` 或 `superseded` 进入 Interrupted 的排队 checkpoint 轮次补建一个新唤醒并更新授权，不重复历史卡。显式 `/cancel`（`operator_cancelled`）、Unknown 原因或输入证据、已下发执行请求以及 Succeeded/Failed 均不自动重建；暂停和关闭房间不唤醒。checkpoint 轮次记录缺失时跳过恢复，不阻塞其他任务。
 
 ## 存储与验收
 
-Schema 6 的 `006.sql` 增加 `workflows`、`turns.workflow_node_id`、`outbox.meta_json`；`compat_min=6`，旧 Schema 5 二进制明确拒绝启动。已发布的 `005.sql`（健康统计新列与 `model_health_1m`）保持原样，Schema 5 可直接顺序升级到 6。迁移前自动 `VACUUM INTO` 备份；采用前回退应恢复 `a2a.db.pre-*`，采用后使用工作流感知的 Schema 6 `last_good`，不得强行降低兼容门槛。生产切换须另行批准，本地试验不操作生产数据库或守护进程。
+Schema 8 仅新增 `008.sql`：workflows 主键改为 `(room_id,workflow_id)`、增加 seq/archived；turns 增加 workflow_id，旧 DAG turn 回填 default。`compat_min=8`，已发布 `005/006/007.sql` 不改。迁移前自动 `VACUUM INTO` 备份；回退到 Schema 7 或更旧二进制必须先恢复对应 `a2a.db.pre-*`，不能强行降低兼容门槛，会丢失迁移后的进度。生产切换须另行批准，本地试验不操作生产守护进程。
 
 后续请求级探针升级使用独立 `007.sql`，不改上述工作流表；一旦升级到 Schema 7 / `compat_min=7`，回退二进制也必须支持 Schema 7，不可继续套用 Schema 6 `last_good`。统计口径与隔离迁移验收见 [控制台文档](console.md)。
 
