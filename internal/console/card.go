@@ -108,14 +108,14 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 		summaryLines = append(summaryLines, "**⏳ 正在刷新全部状态…**")
 	}
 	if selected.Kind == "concierge" {
-		counts := [5]int{}
+		counts := [4]int{}
 		for _, room := range displaySource {
 			if priority := room.Priority(); priority < len(counts) {
 				counts[priority]++
 			}
 		}
-		summaryLines = append(summaryLines, fmt.Sprintf("🚨 error %d · 🙋 need_input %d · 🟢 active %d · 🟡 idle %d · ⏸️ paused %d",
-			counts[0], counts[1], counts[2], counts[3], counts[4]))
+		summaryLines = append(summaryLines, fmt.Sprintf("🚨 error %d · 🙋 need_input %d · 🟢 active %d · ⏸️ paused %d",
+			counts[0], counts[1], counts[2], counts[3]))
 	} else {
 		line := fmt.Sprintf("**%s** · %s", escaped(selected.Name), selected.Label())
 		if rc := selected.RoleCounts(); rc != "" {
@@ -171,7 +171,7 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 			header += " · " + rc
 		}
 		if len(activeLines) > 0 {
-			roomPanels = append(roomPanels, panel(header, room.Priority() < 4, []any{cardText(strings.Join(activeLines, "\n"))}))
+			roomPanels = append(roomPanels, panel(header, room.Priority() < 3, []any{cardText(strings.Join(activeLines, "\n"))}))
 		} else {
 			line := fmt.Sprintf("%s · **%s**", room.Label(), escaped(room.Name))
 			if rc := room.RoleCounts(); rc != "" {

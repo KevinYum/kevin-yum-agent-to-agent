@@ -89,7 +89,7 @@ func (room Room) State() string {
 		if room.Kind == "concierge" || room.HasActiveWork() {
 			return "active"
 		}
-		return "idle"
+		return "need_input"
 	}
 	return "paused"
 }
@@ -102,12 +102,10 @@ func (room Room) Priority() int {
 		return 1
 	case "active":
 		return 2
-	case "idle":
-		return 3
 	case "done", "paused":
-		return 4
+		return 3
 	default:
-		return 5
+		return 4
 	}
 }
 
@@ -119,8 +117,6 @@ func (room Room) Label() string {
 		return "🙋 need_input"
 	case "active":
 		return "🟢 active"
-	case "idle":
-		return "🟡 idle"
 	case "done":
 		return "✅ done"
 	case "paused":
@@ -195,10 +191,10 @@ func VisibleRooms(rooms []Room, limit int) ([]Room, int) {
 	hidden := 0
 	for _, room := range PrioritizeRooms(rooms) {
 		priority := room.Priority()
-		if priority > 4 {
+		if priority > 3 {
 			continue
 		}
-		if priority < 4 || len(visible) < limit {
+		if priority < 3 || len(visible) < limit {
 			visible = append(visible, room)
 		} else {
 			hidden++

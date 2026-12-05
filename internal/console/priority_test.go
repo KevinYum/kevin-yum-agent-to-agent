@@ -22,7 +22,7 @@ func TestRoomDisplayStatePrecedence(t *testing.T) {
 		{"concierge", "active", "", "", false, 0, "active"},
 		{"task", "active", "", "", true, 0, "active"},
 		{"task", "active", "", "", false, 1, "active"},
-		{"task", "active", "", "", false, 0, "idle"},
+		{"task", "active", "", "", false, 0, "need_input"},
 		{"task", "paused", "", "", false, 0, "paused"},
 		{"task", "paused", "NEED_INPUT", "", false, 0, "need_input"},
 		{"task", "active", "NEED_INPUT", "", false, 0, "need_input"},
@@ -44,7 +44,7 @@ func TestRoomDisplayStatePrecedence(t *testing.T) {
 	}
 	// Disabled role with historical failure must not flag room as error.
 	disabledErr := Room{Kind: "task", Status: "active", Roles: []Role{{LastOutcome: "Failed", Enabled: false}}}
-	if disabledErr.State() != "idle" {
+	if disabledErr.State() != "need_input" {
 		t.Fatalf("disabled failed role dragged room to %s", disabledErr.State())
 	}
 }
@@ -52,10 +52,10 @@ func TestRoomDisplayStatePrecedence(t *testing.T) {
 func TestRoomAndRolePriorityBeforeRecency(t *testing.T) {
 	rooms := []Room{
 		{ID: "paused", Status: "paused", LastActivityAt: 500},
-		{ID: "idle-old", Status: "active", LastActivityAt: 100},
+		{ID: "waiting-old", Status: "active", LastActivityAt: 100},
 		{ID: "active-work", Status: "active", LastActivityAt: 80, Roles: []Role{{ID: "r1", Enabled: true, Turns: []Turn{{Phase: "Running"}}}}},
 		{ID: "done", Status: "paused", RoomState: "DONE_PAUSED", LastActivityAt: 600},
-		{ID: "idle-new", Status: "active", LastActivityAt: 200},
+		{ID: "waiting-new", Status: "active", LastActivityAt: 200},
 		{ID: "need-input", Status: "paused", RoomState: "NEED_INPUT", LastActivityAt: 50},
 		{ID: "error", Status: "paused", LastActivityAt: 1, Roles: []Role{
 			{ID: "idle-new", Enabled: true, LastActivityAt: 900},
@@ -75,7 +75,7 @@ func TestRoomAndRolePriorityBeforeRecency(t *testing.T) {
 			t.Fatal("missing display state", room)
 		}
 	}
-	if !slices.Equal(ids, []string{"error", "need-input", "active-work", "idle-new", "idle-old", "done", "paused"}) {
+	if !slices.Equal(ids, []string{"error", "waiting-new", "waiting-old", "need-input", "active-work", "done", "paused"}) {
 		t.Fatal("priority must precede recency", ids)
 	}
 	ids = nil
@@ -125,8 +125,8 @@ func TestElasticLimitNeverTruncatesHighPriorityRooms(t *testing.T) {
 					t.Fatal(len(visible), hidden)
 				}
 				for index, room := range visible {
-					if index < activeCount && room.Priority() >= 4 {
-						t.Fatal("active/idle room lost", room)
+					if index < activeCount && room.Priority() >= 3 {
+						t.Fatal("active/need_input room lost", room)
 					}
 					if index >= activeCount && room.ID != fmt.Sprintf("inactive-%02d", 9-(index-activeCount)) {
 						t.Fatal("inactive recency", room)
@@ -306,19 +306,15 @@ func TestCardRendersEveryActiveRoomBeyondDefaultQuota(t *testing.T) {
 		!strings.HasPrefix(errGroup["header"].(map[string]any)["title"].(map[string]string)["content"], "真实群名-00 · 🚨 error · 1 error") {
 		t.Fatal("error room panel wrong", errGroup)
 	}
-	// Need-input room without running/error roles -> compact markdown line.
-	if groups[1].(map[string]any)["tag"] != "markdown" || !strings.Contains(groups[1].(map[string]any)["content"].(string), "🙋 need_input · **真实群名-01**") {
+	// Need-input rooms (both explicit NEED_INPUT and idle-waiting task rooms) precede active running room.
+	if groups[1].(map[string]any)["tag"] != "markdown" || !strings.Contains(groups[1].(map[string]any)["content"].(string), "🙋 need_input") {
 		t.Fatal("need_input compact line wrong", groups[1])
 	}
-	// Active running room -> expanded collapsible_panel.
-	runGroup := groups[2].(map[string]any)
+	// Active running room (index 2 in fixture) comes after all need_input rooms (1 error + 10 need_input = index 11).
+	runGroup := groups[11].(map[string]any)
 	if runGroup["tag"] != "collapsible_panel" || runGroup["expanded"] != true ||
 		!strings.HasPrefix(runGroup["header"].(map[string]any)["title"].(map[string]string)["content"], "真实群名-02 · 🟢 active · 1 running") {
 		t.Fatal("active running panel wrong", runGroup)
-	}
-	// Idle task room -> compact markdown line with 🟡 idle.
-	if groups[3].(map[string]any)["tag"] != "markdown" || !strings.Contains(groups[3].(map[string]any)["content"].(string), "🟡 idle") {
-		t.Fatal("idle compact line wrong", groups[3])
 	}
 	if groups[12].(map[string]any)["content"] != "另有 1 个已完工/暂停任务，见 Web 控制台" {
 		t.Fatal("wrong omission count")
