@@ -307,6 +307,10 @@ func TestHealthProviderMigrationPreservesLegacyAndSeparatesProviders(t *testing.
 	if err := database.QueryRow("SELECT provider,turns,errors FROM model_health").Scan(&provider, &turns, &failures); err != nil || provider != "" || turns != 2 || failures != 1 {
 		t.Fatal(provider, turns, failures, err)
 	}
+	var classified, affected, quota int
+	if err := database.QueryRow("SELECT classified_turns,affected_turns,quota FROM model_health").Scan(&classified, &affected, &quota); err != nil || classified != 0 || affected != 0 || quota != 0 {
+		t.Fatal("migration fabricated unavailable historical diagnostics", classified, affected, quota, err)
+	}
 	if err := Migrate(ctx, database, migrations, 3, "unused"); err == nil {
 		t.Fatal("old writer accepted incompatible health primary key")
 	}

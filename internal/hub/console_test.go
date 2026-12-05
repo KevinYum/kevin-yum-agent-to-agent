@@ -141,7 +141,7 @@ func TestPinnedConsoleButtonOnlyForConcierge(t *testing.T) {
 					wantButton := enabled && payload["receive_id"] == "concierge"
 					if strings.Contains(content, `"open_url"`) != wantButton ||
 						strings.Contains(content, config.ConsoleSecret) ||
-						(wantButton && (!strings.Contains(content, config.ConsoleURL) || !strings.Contains(content, "🖥️ 打开实时控制台"))) {
+						(wantButton && (!strings.Contains(content, config.ConsoleURL) || !strings.Contains(content, "🖥️ 打开 Web 控制台（内网）"))) {
 						t.Fatal("incorrect pinned button", payload)
 					}
 				case <-time.After(3 * time.Second):

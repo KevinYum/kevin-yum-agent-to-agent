@@ -69,7 +69,7 @@ func (adapter *Adapter) WS(appID, secret string) (*ws.Client, error) {
 	}
 	ready := func() { adapter.ConnectionChanged(true) }
 	disconnected := func() { adapter.ConnectionChanged(false) }
-	handler := dispatcher.NewEventDispatcher("", "").OnP2MessageReceiveV1(adapter.Handle)
+	handler := dispatcher.NewEventDispatcher("", "").OnP2MessageReceiveV1(adapter.Handle).OnP2ChatUpdatedV1(adapter.HandleChatUpdated)
 	return ws.NewClient(appID, secret, ws.WithEventHandler(handler),
 		ws.WithOnReady(ready), ws.WithOnReconnected(ready),
 		ws.WithOnReconnecting(disconnected), ws.WithOnDisconnected(disconnected),
@@ -221,7 +221,7 @@ rooms:
 
 func (adapter *Adapter) Run(ctx context.Context) {
 	var workers sync.WaitGroup
-	for _, work := range []func(context.Context){adapter.messages, adapter.reactions, adapter.voices} {
+	for _, work := range []func(context.Context){adapter.messages, adapter.reactions, adapter.voices, adapter.chatNames} {
 		workers.Add(1)
 		go func() { defer workers.Done(); work(ctx) }()
 	}

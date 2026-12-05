@@ -12,10 +12,11 @@ import (
 
 var signalPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\bfair[ _-]share\b`),
-	regexp.MustCompile(`(?i)\b(?:queue|queued|rate[ _-]limit(?:ed|ing)?|too many requests|overloaded)\b`),
+	regexp.MustCompile(`(?i)\b(?:queue|queued|rate[ _-]limit(?:ed|ing)?|too many requests|overloaded)(?:\b|_)`),
 	regexp.MustCompile(`(?i)\b(?:reconnecting|reconnect|stream_error)\b`),
-	regexp.MustCompile(`\b(?:429|428|503|502|504)\b`),
+	regexp.MustCompile(`\b(?:4[0-9]{2}|5[0-9]{2})\b`),
 	regexp.MustCompile(`(?i)\b(?:timed out|timeout)\b`),
+	regexp.MustCompile(`(?i)\b(?:quota|insufficient(?:[ _-](?:quota|credits|balance))?|credit[ _-]balance)(?:\b|_)`),
 }
 
 type Health struct {
@@ -28,12 +29,12 @@ type Health struct {
 
 func NewHealth(now time.Time) *Health {
 	return &Health{started: now, wait: now, waiting: true, tools: make(map[string]bool),
-		sample: model.ModelHealthSample{SlowThreshold: 45, Signals: model.HealthSignals{Samples: []string{}}}}
+		sample: model.ModelHealthSample{SignalVersion: 1, SlowThreshold: 45, Signals: model.HealthSignals{Samples: []string{}}}}
 }
 
 func (health *Health) Signal(text string) {
 	counts := []*int{&health.sample.Signals.FairShare, &health.sample.Signals.Queue,
-		&health.sample.Signals.Reconnect, &health.sample.Signals.HTTP, &health.sample.Signals.Timeout}
+		&health.sample.Signals.Reconnect, &health.sample.Signals.HTTP, &health.sample.Signals.Timeout, &health.sample.Signals.Quota}
 	matched := false
 	for index, pattern := range signalPatterns {
 		if pattern.MatchString(text) {
@@ -142,6 +143,9 @@ func (health *Health) Observe(event map[string]any, now time.Time) {
 	case "result":
 		if failure := object(event["result"])["error"]; failure != nil {
 			health.Signal(fmt.Sprint(failure))
+		}
+		if event["is_error"] == true {
+			health.Signal(fmt.Sprint(event["result"], event["error"]))
 		}
 	case "step_update":
 		if failure := step["error"]; failure != nil {

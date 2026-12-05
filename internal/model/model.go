@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -133,6 +134,7 @@ type Timer struct {
 }
 
 type HealthSignals struct {
+	Quota     int      `json:"quota"`
 	FairShare int      `json:"fair_share"`
 	Queue     int      `json:"queue"`
 	Reconnect int      `json:"reconnect"`
@@ -143,6 +145,7 @@ type HealthSignals struct {
 }
 
 type ModelHealthSample struct {
+	SignalVersion int           `json:"signal_version"`
 	Duration      float64       `json:"duration_sec"`
 	MaxWait       float64       `json:"max_model_wait_sec"`
 	SlowWaitCount int           `json:"slow_wait_count"`
@@ -150,6 +153,13 @@ type ModelHealthSample struct {
 	Signals       HealthSignals `json:"error_queue_events"`
 	Error         bool          `json:"error"`
 	Interrupted   bool          `json:"interrupted"`
+}
+
+func ModelName(name string) string {
+	if name = strings.TrimSpace(name); name != "" {
+		return name
+	}
+	return "default"
 }
 
 type MessageType string

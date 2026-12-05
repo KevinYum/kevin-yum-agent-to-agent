@@ -202,6 +202,7 @@ func TestEventLookupsUseIndexes(t *testing.T) {
 FROM turns WHERE phase IN ('Queued','Running')`, "idx_events_turn_kind"},
 		{`SELECT room_id,COALESCE((SELECT MAX(created_at) FROM events WHERE room_id=rooms.room_id),0) FROM rooms`, "idx_events_room_time"},
 		{`SELECT id,room_id,turn_id,kind,created_at FROM events ORDER BY created_at DESC,rowid DESC LIMIT 50`, "event_time"},
+		{`SELECT COALESCE(MAX(rowid),0) FROM events WHERE kind='TurnFailed'`, "idx_events_kind"},
 	} {
 		t.Run(test.index, func(t *testing.T) {
 			rows, err := database.ReadDB.Query("EXPLAIN QUERY PLAN " + test.query)
@@ -245,7 +246,7 @@ func TestFirstClassViewsAndProviderHealth(t *testing.T) {
 		}
 		for _, node := range []string{"mac", "boe-cn"} {
 			if err := transaction.AddHealth(model.Agent{Node: node, Runner: "codex", Provider: "model_hub", Model: "shared"},
-				model.ModelHealthSample{MaxWait: 60, SlowWaitCount: 1, Signals: model.HealthSignals{FairShare: 1, Queue: 2, Reconnect: 3}}, now); err != nil {
+				model.ModelHealthSample{SignalVersion: 1, MaxWait: 60, SlowWaitCount: 1, Signals: model.HealthSignals{FairShare: 1, Queue: 2, Reconnect: 3}}, now); err != nil {
 				return err
 			}
 		}
@@ -265,7 +266,7 @@ func TestFirstClassViewsAndProviderHealth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(state.Tasks) != 3 || len(state.Coordinators) != 1 || len(state.Workers) != 2 || len(state.Models) != 4 {
+	if len(state.Tasks) != 3 || len(state.Coordinators) != 1 || len(state.Workers) != 2 || len(state.Models) != 5 {
 		t.Fatal(state)
 	}
 	task := state.Tasks[0]
@@ -283,7 +284,7 @@ func TestFirstClassViewsAndProviderHealth(t *testing.T) {
 	for _, health := range state.Models {
 		switch health.Provider {
 		case "model_hub":
-			if health.Status != "degraded" || health.Turns != 2 || health.Errors != 0 || health.FairShare != 2 ||
+			if health.Status != "alert" || health.ErrorRate == nil || *health.ErrorRate != 100 || health.Turns != 2 || health.Errors != 0 || health.FairShare != 2 ||
 				health.Queue != 4 || health.Reconnect != 6 || health.SlowWaitCount != 2 || health.PeakWait != 60 {
 				t.Fatal(health)
 			}
@@ -292,7 +293,11 @@ func TestFirstClassViewsAndProviderHealth(t *testing.T) {
 				t.Fatal(health)
 			}
 		case "":
-			if health.Status != "alert" || health.Turns != 20 || health.HTTP != 10 || health.Timeouts != 12 {
+			if health.Status != "degraded" || health.ErrorRate == nil || *health.ErrorRate != 10 || health.Turns != 20 || health.HTTP != 10 || health.Timeouts != 12 {
+				t.Fatal(health)
+			}
+		case "test-provider":
+			if health.Status != "no_samples" || health.Turns != 0 || health.ErrorRate != nil {
 				t.Fatal(health)
 			}
 		default:

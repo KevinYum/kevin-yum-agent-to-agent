@@ -450,16 +450,16 @@ func TestCardsSingleWriterHashDebounceAndRotation(t *testing.T) {
 	if sends.Load() != 3 || unpins.Load() != 2 {
 		t.Fatal("uneditable card did not rotate")
 	}
-	for index := range 11 {
+	for index := range 16 {
 		cards.Request("debounce", "title", fmt.Sprint(index), now.Add(time.Duration(index)*time.Second))
 	}
-	cards.Debounce = 3 * time.Second
-	if !cards.due(cards.pending["debounce"], now.Add(10*time.Second)) {
+	cards.Debounce = 5 * time.Second
+	if !cards.due(cards.pending["debounce"], now.Add(15*time.Second)) {
 		t.Fatal("continuous changes starved maximum wait")
 	}
 	cards.Request("quiet", "title", "body", now)
-	if cards.due(cards.pending["quiet"], now.Add(2*time.Second)) || !cards.due(cards.pending["quiet"], now.Add(3*time.Second)) {
-		t.Fatal("debounce is not three seconds")
+	if cards.due(cards.pending["quiet"], now.Add(4*time.Second)) || !cards.due(cards.pending["quiet"], now.Add(5*time.Second)) {
+		t.Fatal("debounce is not five seconds")
 	}
 }
 

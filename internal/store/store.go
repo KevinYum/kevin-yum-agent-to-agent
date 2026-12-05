@@ -21,7 +21,7 @@ import (
 //go:embed migrations/*.sql
 var migrations embed.FS
 
-const SchemaVersion = 4
+const SchemaVersion = 5
 
 type Store struct {
 	WriteDB *sql.DB
@@ -413,14 +413,23 @@ WHERE due_at<=? AND remaining>0 AND rooms.status='active' ORDER BY due_at,id`, n
 }
 
 func (transaction *Tx) AddHealth(agent model.Agent, sample model.ModelHealthSample, now time.Time) error {
-	_, err := transaction.Exec(`INSERT INTO model_health(hour,node,runner,provider,model,turns,errors,interrupted,fair_share,queue,reconnect,http,timeout,max_wait,slow_wait_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	signals := sample.Signals
+	affected := sample.Error || signals.Quota > 0 || signals.FairShare > 0 || signals.Queue > 0 ||
+		signals.Reconnect > 0 || signals.HTTP > 0 || signals.Timeout > 0
+	_, err := transaction.Exec(`INSERT INTO model_health(hour,node,runner,provider,model,turns,errors,interrupted,fair_share,queue,reconnect,http,timeout,max_wait,slow_wait_count,quota,affected_turns,classified_turns) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(hour,node,runner,provider,model) DO UPDATE SET turns=turns+excluded.turns,errors=errors+excluded.errors,
 interrupted=interrupted+excluded.interrupted,fair_share=fair_share+excluded.fair_share,queue=queue+excluded.queue,
 reconnect=reconnect+excluded.reconnect,http=http+excluded.http,timeout=timeout+excluded.timeout,
+quota=quota+excluded.quota,affected_turns=affected_turns+excluded.affected_turns,classified_turns=classified_turns+excluded.classified_turns,
 max_wait=MAX(max_wait,excluded.max_wait),slow_wait_count=slow_wait_count+excluded.slow_wait_count`,
-		now.Unix()/3600*3600, agent.Node, agent.Runner, agent.Provider, agent.Model, boolInt(!sample.Interrupted),
+		now.Unix()/3600*3600, agent.Node, agent.Runner, agent.Provider, model.ModelName(agent.Model), boolInt(!sample.Interrupted),
 		boolInt(sample.Error && !sample.Interrupted), boolInt(sample.Interrupted), sample.Signals.FairShare,
-		sample.Signals.Queue, sample.Signals.Reconnect, sample.Signals.HTTP, sample.Signals.Timeout, sample.MaxWait, sample.SlowWaitCount)
+		sample.Signals.Queue, sample.Signals.Reconnect, sample.Signals.HTTP, sample.Signals.Timeout, sample.MaxWait, sample.SlowWaitCount,
+		signals.Quota, boolInt(affected && !sample.Interrupted), boolInt(sample.SignalVersion >= 1 && !sample.Interrupted))
+	if err == nil && affected && !sample.Interrupted {
+		_, err = transaction.Exec(`INSERT INTO meta(key,value) VALUES('health_error_revision','1')
+ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1`)
+	}
 	return err
 }
 

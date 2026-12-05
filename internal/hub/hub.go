@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
@@ -313,75 +312,4 @@ func (hub *Hub) reconnectWS(ctx context.Context, connect func(context.Context) e
 		delay = min(delay*2, 30*time.Second)
 	}
 	return nil
-}
-
-func (hub *Hub) snapshots(ctx context.Context) error {
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
-	hub.wakeSnapshots()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-		case <-hub.snapshotWake:
-		}
-		rooms, err := hub.Store.Rooms(ctx)
-		if err != nil {
-			slog.Warn("Snapshot rooms read failed", "error", err)
-			continue
-		}
-		turns, err := hub.Store.Turns(ctx, "WHERE phase IN ('Queued','Running')")
-		if err != nil {
-			slog.Warn("Snapshot turns read failed", "error", err)
-			continue
-		}
-		nodes := hub.Broker.States()
-		global := fmt.Sprintf("Hub PID %d | started %s | WS %t\n", os.Getpid(), feishu.FormatBeijingTime(hub.Started), hub.Feishu.Connected())
-		for _, name := range []string{"boe-cn", "mac"} {
-			if state, exists := nodes[name]; exists {
-				global += fmt.Sprintf("%s: %s | since %s\n", name, state.State, feishu.FormatBeijingTime(state.StateChangedAt))
-			}
-		}
-		var count, failures, fair, queue, reconnect, slow, httpErrors, timeouts int
-		var peak float64
-		err = hub.Store.ReadDB.QueryRowContext(ctx, `SELECT COALESCE(SUM(turns),0),COALESCE(SUM(errors),0),
-COALESCE(SUM(fair_share),0),COALESCE(SUM(queue),0),COALESCE(SUM(reconnect),0),COALESCE(SUM(slow_wait_count),0),COALESCE(MAX(max_wait),0),
-COALESCE(SUM(http),0),COALESCE(SUM(timeout),0)
-FROM model_health WHERE hour>=?`, time.Now().Add(-24*time.Hour).Unix()/3600*3600).Scan(&count, &failures, &fair, &queue, &reconnect, &slow, &peak, &httpErrors, &timeouts)
-		if err != nil {
-			slog.Warn("Snapshot health read failed", "error", err)
-			continue
-		}
-		health := "Model health: N/A\n"
-		if count > 0 {
-			health = fmt.Sprintf("Model health: turns %d | errors %d | HTTP errors %d | timeouts %d | fair-share %d | queue %d | reconnect %d | peak %.1fs | slow steps %d\n",
-				count, failures, httpErrors, timeouts, fair, queue, reconnect, peak, slow)
-		}
-		for _, room := range rooms {
-			if room.Status == "closed" {
-				continue
-			}
-			title, body := "A2A "+room.Slug, room.Slug+": "+room.Status+"\n"
-			var buttons []feishu.Button
-			if room.Kind == "concierge" {
-				title, body = "🌐 A2A 全局控制台", global+health
-				if hub.Config.ConsoleURL != "" {
-					buttons = append(buttons, feishu.Button{Text: "🖥️ 打开实时控制台", URL: hub.Config.ConsoleURL})
-				}
-				for _, item := range rooms {
-					if item.Status != "closed" {
-						body += item.Slug + ": " + item.Status + "\n"
-					}
-				}
-			}
-			for _, turn := range turns {
-				if room.Kind == "concierge" || turn.RoomID == room.RoomID {
-					body += fmt.Sprintf("%s/%s: %s (%s) | %s\n", turn.RoomID, turn.RoleID, turn.Phase,
-						turn.Reason, feishu.FormatBeijingTime(time.UnixMilli(turn.CreatedAt)))
-				}
-			}
-			hub.Cards.Request(room.RoomID, title, strings.TrimSpace(body), time.Now(), buttons...)
-		}
-	}
 }

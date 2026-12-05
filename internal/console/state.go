@@ -4,27 +4,31 @@ import (
 	"context"
 	"database/sql"
 	"os"
+	"sort"
 	"time"
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 )
 
 type Snapshot struct {
-	At           time.Time     `json:"at"`
-	Hub          HubState      `json:"hub"`
-	Nodes        []Node        `json:"nodes"`
-	Rooms        []Room        `json:"rooms"`
-	Health       Health        `json:"health"`
-	Events       []Event       `json:"events"`
-	Tasks        []Task        `json:"tasks"`
-	Coordinators []AgentView   `json:"coordinators"`
-	Workers      []AgentView   `json:"workers"`
-	Models       []ModelHealth `json:"models"`
+	At              time.Time     `json:"at"`
+	Hub             HubState      `json:"hub"`
+	Nodes           []Node        `json:"nodes"`
+	Rooms           []Room        `json:"rooms"`
+	Health          Health        `json:"health"`
+	Events          []Event       `json:"events"`
+	Tasks           []Task        `json:"tasks"`
+	Coordinators    []AgentView   `json:"coordinators"`
+	Workers         []AgentView   `json:"workers"`
+	Models          []ModelHealth `json:"models"`
+	FailureRevision int64         `json:"failure_revision"`
+	ErrorRevision   int64         `json:"error_revision"`
 }
 
 type Task struct {
 	RoomID           string `json:"room_id"`
 	Slug             string `json:"slug"`
+	Name             string `json:"name"`
 	Kind             string `json:"kind"`
 	Status           string `json:"status"`
 	Persistent       bool   `json:"persistent"`
@@ -37,6 +41,7 @@ type Task struct {
 type AgentView struct {
 	RoomID   string `json:"room_id"`
 	TaskSlug string `json:"task_slug"`
+	TaskName string `json:"task_name"`
 	Role
 }
 
@@ -45,7 +50,9 @@ type ModelHealth struct {
 	Provider string `json:"provider"`
 	Model    string `json:"model"`
 	Health
-	Status string `json:"status"`
+	Status     string   `json:"status"`
+	ErrorRate  *float64 `json:"error_rate"`
+	ErrorTurns int64    `json:"error_turns"`
 }
 
 type HubState struct {
@@ -66,6 +73,7 @@ type Node struct {
 type Room struct {
 	ID         string `json:"room_id"`
 	Slug       string `json:"slug"`
+	Name       string `json:"name"`
 	Kind       string `json:"kind"`
 	Status     string `json:"status"`
 	Persistent bool   `json:"persistent"`
@@ -93,16 +101,19 @@ type Turn struct {
 }
 
 type Health struct {
-	From          int64   `json:"from"`
-	Turns         int64   `json:"turns"`
-	Errors        int64   `json:"errors"`
-	HTTP          int64   `json:"http"`
-	Timeouts      int64   `json:"timeouts"`
-	FairShare     int64   `json:"fair_share"`
-	Queue         int64   `json:"queue"`
-	Reconnect     int64   `json:"reconnect"`
-	PeakWait      float64 `json:"peak_wait_seconds"`
-	SlowWaitCount int64   `json:"slow_wait_count"`
+	From            int64   `json:"from"`
+	Turns           int64   `json:"turns"`
+	Errors          int64   `json:"errors"`
+	HTTP            int64   `json:"http"`
+	Timeouts        int64   `json:"timeouts"`
+	FairShare       int64   `json:"fair_share"`
+	Queue           int64   `json:"queue"`
+	Reconnect       int64   `json:"reconnect"`
+	PeakWait        float64 `json:"peak_wait_seconds"`
+	SlowWaitCount   int64   `json:"slow_wait_count"`
+	Quota           int64   `json:"quota"`
+	AffectedTurns   int64   `json:"affected_turns"`
+	ClassifiedTurns int64   `json:"classified_turns"`
 }
 
 type Event struct {
@@ -134,6 +145,33 @@ func timestamp(value time.Time) *time.Time {
 	return &value
 }
 
+func (console *Console) Snapshot(ctx context.Context) (Snapshot, error) {
+	return console.snapshot(ctx)
+}
+
+func (health *ModelHealth) classify() {
+	health.Status, health.ErrorRate = "no_samples", nil
+	health.ErrorTurns = health.Errors
+	if health.Turns == 0 {
+		return
+	}
+	if health.Provider == "model_hub" {
+		health.ErrorTurns = health.AffectedTurns
+		if health.ClassifiedTurns < health.Turns {
+			health.Status = "incomplete"
+			return
+		}
+	}
+	rate := 100 * float64(health.ErrorTurns) / float64(health.Turns)
+	health.ErrorRate, health.Status = &rate, "healthy"
+	if rate >= 5 {
+		health.Status = "degraded"
+	}
+	if rate > 15 {
+		health.Status = "alert"
+	}
+}
+
 func (console *Console) snapshot(ctx context.Context) (Snapshot, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -152,9 +190,11 @@ func (console *Console) snapshot(ctx context.Context) (Snapshot, error) {
 	}
 	defer transaction.Rollback()
 	roomIndices := make(map[string]int)
-	err = readRows(ctx, transaction, "SELECT room_id,slug,kind,status,persistent FROM rooms ORDER BY room_id", func(rows *sql.Rows) error {
+	err = readRows(ctx, transaction, `SELECT room_id,slug,kind,status,persistent,
+COALESCE(NULLIF(trim((SELECT value FROM meta WHERE key='chat_name:'||room_id)),''),slug)
+FROM rooms ORDER BY room_id`, func(rows *sql.Rows) error {
 		room := Room{Roles: []Role{}}
-		if err := rows.Scan(&room.ID, &room.Slug, &room.Kind, &room.Status, &room.Persistent); err != nil {
+		if err := rows.Scan(&room.ID, &room.Slug, &room.Kind, &room.Status, &room.Persistent, &room.Name); err != nil {
 			return err
 		}
 		roomIndices[room.ID] = len(state.Rooms)
@@ -172,6 +212,7 @@ FROM agents ORDER BY room_id,role_id`, func(rows *sql.Rows) error {
 		if err := rows.Scan(&roomID, &role.ID, &role.Node, &role.Runner, &role.Model, &role.Provider, &role.SessionPrefix, &role.Enabled, &role.roleType); err != nil {
 			return err
 		}
+		role.Model = model.ModelName(role.Model)
 		if index, ok := roomIndices[roomID]; ok {
 			room := &state.Rooms[index]
 			roleIndices[[2]string{roomID, role.ID}] = len(room.Roles)
@@ -209,24 +250,21 @@ FROM turns WHERE phase IN ('Queued','Running') ORDER BY turns.created_at,turns.t
 	if err != nil {
 		return state, err
 	}
-	err = readRows(ctx, transaction, `SELECT runner,provider,model,COALESCE(SUM(turns),0),COALESCE(SUM(errors),0),
+	err = readRows(ctx, transaction, `SELECT runner,provider,COALESCE(NULLIF(trim(model),''),'default') AS model_name,COALESCE(SUM(turns),0),COALESCE(SUM(errors),0),
 COALESCE(SUM(http),0),COALESCE(SUM(timeout),0),COALESCE(SUM(fair_share),0),COALESCE(SUM(queue),0),
-COALESCE(SUM(reconnect),0),COALESCE(MAX(max_wait),0),COALESCE(SUM(slow_wait_count),0)
-FROM model_health WHERE hour>=? AND hour<=? GROUP BY runner,provider,model ORDER BY runner,provider,model`,
+COALESCE(SUM(reconnect),0),COALESCE(MAX(max_wait),0),COALESCE(SUM(slow_wait_count),0),
+SUM(quota),SUM(affected_turns),SUM(classified_turns)
+FROM model_health WHERE hour>=? AND hour<=? GROUP BY runner,provider,model_name ORDER BY runner,provider,model_name`,
 		func(rows *sql.Rows) error {
 			health := ModelHealth{Status: "healthy"}
 			if err := rows.Scan(&health.Runner, &health.Provider, &health.Model, &health.Turns,
 				&health.Errors, &health.HTTP, &health.Timeouts, &health.FairShare, &health.Queue,
-				&health.Reconnect, &health.PeakWait, &health.SlowWaitCount); err != nil {
+				&health.Reconnect, &health.PeakWait, &health.SlowWaitCount,
+				&health.Quota, &health.AffectedTurns, &health.ClassifiedTurns); err != nil {
 				return err
 			}
 			health.From = state.Health.From
-			if health.FairShare > 0 || health.Queue > 0 || health.Reconnect > 0 || health.SlowWaitCount > 0 || health.PeakWait > 45 {
-				health.Status = "degraded"
-			}
-			if health.Errors > 0 || health.HTTP > 0 || health.Timeouts > 0 {
-				health.Status = "alert"
-			}
+			health.classify()
 			state.Models = append(state.Models, health)
 			state.Health.Turns += health.Turns
 			state.Health.Errors += health.Errors
@@ -237,9 +275,43 @@ FROM model_health WHERE hour>=? AND hour<=? GROUP BY runner,provider,model ORDER
 			state.Health.Reconnect += health.Reconnect
 			state.Health.SlowWaitCount += health.SlowWaitCount
 			state.Health.PeakWait = max(state.Health.PeakWait, health.PeakWait)
+			state.Health.Quota += health.Quota
+			state.Health.AffectedTurns += health.AffectedTurns
+			state.Health.ClassifiedTurns += health.ClassifiedTurns
 			return nil
 		}, state.Health.From, now.Unix()/3600*3600)
 	if err != nil {
+		return state, err
+	}
+	models := make(map[[3]string]bool)
+	for _, health := range state.Models {
+		models[[3]string{health.Runner, health.Provider, health.Model}] = true
+	}
+	for _, room := range state.Rooms {
+		for _, role := range room.Roles {
+			key := [3]string{role.Runner, role.Provider, role.Model}
+			if !models[key] {
+				health := ModelHealth{Runner: role.Runner, Provider: role.Provider, Model: role.Model, Health: Health{From: state.Health.From}}
+				health.classify()
+				state.Models = append(state.Models, health)
+				models[key] = true
+			}
+		}
+	}
+	sort.Slice(state.Models, func(first, second int) bool {
+		left, right := state.Models[first], state.Models[second]
+		if left.Runner != right.Runner {
+			return left.Runner < right.Runner
+		}
+		if left.Provider != right.Provider {
+			return left.Provider < right.Provider
+		}
+		return left.Model < right.Model
+	})
+	if err := transaction.QueryRowContext(ctx, `SELECT COALESCE(MAX(rowid),0) FROM events WHERE kind='TurnFailed'`).Scan(&state.FailureRevision); err != nil {
+		return state, err
+	}
+	if err := transaction.QueryRowContext(ctx, `SELECT COALESCE((SELECT value FROM meta WHERE key='health_error_revision'),0)`).Scan(&state.ErrorRevision); err != nil {
 		return state, err
 	}
 	lastEvents := make(map[string]int64)
@@ -256,10 +328,10 @@ FROM model_health WHERE hour>=? AND hour<=? GROUP BY runner,provider,model ORDER
 		return state, err
 	}
 	for _, room := range state.Rooms {
-		task := Task{RoomID: room.ID, Slug: room.Slug, Kind: room.Kind, Status: room.Status,
+		task := Task{RoomID: room.ID, Slug: room.Slug, Name: room.Name, Kind: room.Kind, Status: room.Status,
 			Persistent: room.Persistent, LastEventAt: lastEvents[room.ID]}
 		for _, role := range room.Roles {
-			view := AgentView{RoomID: room.ID, TaskSlug: room.Slug, Role: role}
+			view := AgentView{RoomID: room.ID, TaskSlug: room.Slug, TaskName: room.Name, Role: role}
 			if role.roleType == "coordinator" {
 				task.CoordinatorModel = role.Model
 				state.Coordinators = append(state.Coordinators, view)

@@ -223,9 +223,10 @@ flowchart TB
 
 总控群（`kind=concierge`）维护唯一 1 张合二为一的置顶全局状态卡（普通任务群仅维护单群状态卡）：
 - **展示内容（全部使用绝对时间戳，不写会过期的“10 秒前”）**：
-  - Hub 状态（PID、启动时间、WS 状态）｜ 节点状态（`BOE-CN` / `Mac` Ready 或离线时间）｜ 活跃任务与在途 Turn 简表 ｜ 模型健康 1 行 ｜ `快照于 HH:MM:SS`。
+  - Hub / 节点状态 ｜ 以飞书真实群名分组的 coordinator / Workers（status、running 数、节点与模型）｜ 各模型 `error_rate / err/turns / http / timeout / max_wait(s)` ｜ 折叠 Recent Events ｜ Web 入口与预留刷新按钮 ｜ 底部快照时间。
 - **防限流与防失效工程规则**：
-  - **`Cards.Run` 单写者串行更新**，不叠加 singleflight；合并更新（3s 防抖 + **最大等待 10s 上限**防连续事件饿死），内容 SHA-256 不变不调 API；
+  - **`Cards.Run` 单写者串行更新**：离散状态/异常/错误率跨档事件立即 Request，**5s 防抖 / 最大等待 15s**；正常成功统计与事件滚动 **5m 合刷**；业务 JSON 的 SHA-256 不含底部快照时间，未变化零 PATCH（重启后同样适用），避免折叠面板频繁收起。
+  - 卡片和 Web 共用 `internal/console` 的只读 Snapshot；群名持久化缓存与统一错误率口径详见 README「只读实时 Web 控制台」。Schema 5 的 model_hub 分子按异常轮次取并集，不将缺失新诊断字段的历史样本当作 0%。
   - 全局 `x/time/rate` 令牌桶限流，429 按响应退避；**卡片更新失败绝不阻塞或回滚 Turn 结算与 OnIt 撤销**；
   - **14 天自动轮换**：记录 `pinned_card_created_at`，超过 13 天或 `patch` 返回不可编辑错误时，自动发新卡 → 置顶 → 取消旧卡置顶。
 
