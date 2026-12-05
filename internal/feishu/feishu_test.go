@@ -643,7 +643,7 @@ func TestRoleErrorCardIncludesActionableFailure(t *testing.T) {
 		header := card["header"].(map[string]any)
 		title := header["title"].(map[string]string)["content"]
 		body := card["body"].(map[string]any)["elements"].([]any)[0].(map[string]string)["content"]
-		if header["template"] != "red" || title != "ROLE_ERROR · "+role+" (Failed)" ||
+		if header["template"] != "red" || title != "🚨 异常告警 · "+role+" (Failed)" ||
 			!strings.Contains(body, "角色: "+role+"\n阶段: Failed") ||
 			!strings.Contains(body, "原因: turn_timeout") || !strings.Contains(body, "failed-turn") ||
 			!strings.Contains(body, "<at id=ou_owner></at>") ||
@@ -698,7 +698,8 @@ func TestSolvedOnlyForOneOffDoneAndResumeRemovesPrefix(t *testing.T) {
 	}{
 		{"NEED_INPUT", false, "Task"},
 		{"DONE_PAUSED", true, "Task"},
-		{"DONE_PAUSED", false, "[SOLVED] Task"},
+		{"DONE_PAUSED", false, "Task"},
+		{"SOLVED", false, "[SOLVED] Task"},
 		{"RESUME", false, "Task"},
 	} {
 		adapter.Store.Write(context.Background(), func(transaction *store.Tx) error {

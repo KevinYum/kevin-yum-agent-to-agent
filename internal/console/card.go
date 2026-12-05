@@ -104,16 +104,16 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 		rooms, hidden = PrioritizeRooms([]Room{selected}), 0
 	}
 	var summaryLines []string
+	counts := [4]int{}
+	for _, room := range displaySource {
+		if priority := room.Priority(); priority < len(counts) {
+			counts[priority]++
+		}
+	}
 	if refreshing {
 		summaryLines = append(summaryLines, "**⏳ 正在刷新全部状态…**")
 	}
 	if selected.Kind == "concierge" {
-		counts := [4]int{}
-		for _, room := range displaySource {
-			if priority := room.Priority(); priority < len(counts) {
-				counts[priority]++
-			}
-		}
 		summaryLines = append(summaryLines, fmt.Sprintf("🚨 error %d · 🙋 need_input %d · 🟢 active %d · ⏸️ paused %d",
 			counts[0], counts[1], counts[2], counts[3]))
 	} else {
@@ -171,7 +171,7 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 			header += " · " + rc
 		}
 		if len(activeLines) > 0 {
-			roomPanels = append(roomPanels, panel(header, room.Priority() < 3, []any{cardText(strings.Join(activeLines, "\n"))}))
+			roomPanels = append(roomPanels, panel(header, false, []any{cardText(strings.Join(activeLines, "\n"))}))
 		} else {
 			line := fmt.Sprintf("%s · **%s**", room.Label(), escaped(room.Name))
 			if rc := room.RoleCounts(); rc != "" {
@@ -186,7 +186,16 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 	if hidden > 0 {
 		roomPanels = append(roomPanels, cardText(fmt.Sprintf("另有 %d 个已完工/暂停任务，见 Web 控制台", hidden)))
 	}
-	elements = append(elements, panel("任务房间", true, roomPanels))
+	roomSummary := []string{}
+	for priority, label := range []string{"error", "need_input", "active"} {
+		if counts[priority] > 0 {
+			roomSummary = append(roomSummary, fmt.Sprintf("%d %s", counts[priority], label))
+		}
+	}
+	if len(roomSummary) == 0 {
+		roomSummary = append(roomSummary, "0 活跃")
+	}
+	elements = append(elements, panel("任务房间 · "+strings.Join(roomSummary, " · "), false, roomPanels))
 	modelLines := []string{}
 	for _, health := range models {
 		provider := health.Provider
@@ -220,7 +229,7 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 			map[string]any{"tag": "column", "width": "weighted", "weight": 1, "elements": []any{tabButton("24h（近24小时）", "24h")}},
 		},
 	}
-	elements = append(elements, panel(modelTitle, true, []any{modelTabs, cardText(strings.Join(modelLines, "\n\n"))}))
+	elements = append(elements, panel(modelTitle, false, []any{modelTabs, cardText(strings.Join(modelLines, "\n\n"))}))
 	eventLines := []string{}
 	names := make(map[string]string)
 	for _, room := range state.Rooms {

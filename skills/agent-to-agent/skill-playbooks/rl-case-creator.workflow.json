@@ -1,0 +1,204 @@
+{
+  "template": "rl-case-creator-batch",
+  "title": "采购 RL 3题并发出题流水线",
+  "nodes": [
+    {
+      "id": "plan",
+      "title": "批量预检与立项分工",
+      "role": "coordinator",
+      "depends_on": [],
+      "max_retries": 1,
+      "notify": "milestone",
+      "human_gate": false
+    },
+    {
+      "id": "case1_s12",
+      "title": "立项与题面初态",
+      "role": "worker-exec-1",
+      "depends_on": ["plan"],
+      "max_retries": 2,
+      "notify": "silent",
+      "human_gate": false
+    },
+    {
+      "id": "case2_s12",
+      "title": "立项与题面初态",
+      "role": "worker-exec-2",
+      "depends_on": ["plan"],
+      "max_retries": 2,
+      "notify": "silent",
+      "human_gate": false
+    },
+    {
+      "id": "case3_s12",
+      "title": "立项与题面初态",
+      "role": "worker-exec-3",
+      "depends_on": ["plan"],
+      "max_retries": 2,
+      "notify": "silent",
+      "human_gate": false
+    },
+    {
+      "id": "case1_s2r",
+      "title": "题面反泄题与QC",
+      "role": "worker-reviewer",
+      "depends_on": ["case1_s12"],
+      "max_retries": 1,
+      "notify": "silent",
+      "human_gate": false,
+      "max_bounces": 3,
+      "retry_to": ["case1_s12"]
+    },
+    {
+      "id": "case2_s2r",
+      "title": "题面反泄题与QC",
+      "role": "worker-reviewer",
+      "depends_on": ["case2_s12"],
+      "max_retries": 1,
+      "notify": "silent",
+      "human_gate": false,
+      "max_bounces": 3,
+      "retry_to": ["case2_s12"]
+    },
+    {
+      "id": "case3_s2r",
+      "title": "题面反泄题与QC",
+      "role": "worker-reviewer",
+      "depends_on": ["case3_s12"],
+      "max_retries": 1,
+      "notify": "silent",
+      "human_gate": false,
+      "max_bounces": 3,
+      "retry_to": ["case3_s12"]
+    },
+    {
+      "id": "case1_s3",
+      "title": "等权原子判据",
+      "role": "worker-exec-1",
+      "depends_on": ["case1_s2r"],
+      "max_retries": 2,
+      "notify": "silent",
+      "human_gate": false
+    },
+    {
+      "id": "case2_s3",
+      "title": "等权原子判据",
+      "role": "worker-exec-2",
+      "depends_on": ["case2_s2r"],
+      "max_retries": 2,
+      "notify": "silent",
+      "human_gate": false
+    },
+    {
+      "id": "case3_s3",
+      "title": "等权原子判据",
+      "role": "worker-exec-3",
+      "depends_on": ["case3_s2r"],
+      "max_retries": 2,
+      "notify": "silent",
+      "human_gate": false
+    },
+    {
+      "id": "case1_s3r",
+      "title": "判据改写与QC",
+      "role": "worker-reviewer",
+      "depends_on": ["case1_s3"],
+      "max_retries": 1,
+      "notify": "silent",
+      "human_gate": false,
+      "max_bounces": 3,
+      "retry_to": ["case1_s3"]
+    },
+    {
+      "id": "case2_s3r",
+      "title": "判据改写与QC",
+      "role": "worker-reviewer",
+      "depends_on": ["case2_s3"],
+      "max_retries": 1,
+      "notify": "silent",
+      "human_gate": false,
+      "max_bounces": 3,
+      "retry_to": ["case2_s3"]
+    },
+    {
+      "id": "case3_s3r",
+      "title": "判据改写与QC",
+      "role": "worker-reviewer",
+      "depends_on": ["case3_s3"],
+      "max_retries": 1,
+      "notify": "silent",
+      "human_gate": false,
+      "max_bounces": 3,
+      "retry_to": ["case3_s3"]
+    },
+    {
+      "id": "case1_s45",
+      "title": "双控打包与实测",
+      "role": "worker-exec-1",
+      "depends_on": ["case1_s3r"],
+      "max_retries": 2,
+      "notify": "silent",
+      "human_gate": false
+    },
+    {
+      "id": "case2_s45",
+      "title": "双控打包与实测",
+      "role": "worker-exec-2",
+      "depends_on": ["case2_s3r"],
+      "max_retries": 2,
+      "notify": "silent",
+      "human_gate": false
+    },
+    {
+      "id": "case3_s45",
+      "title": "双控打包与实测",
+      "role": "worker-exec-3",
+      "depends_on": ["case3_s3r"],
+      "max_retries": 2,
+      "notify": "silent",
+      "human_gate": false
+    },
+    {
+      "id": "case1_s5r",
+      "title": "卡片盲审与准出",
+      "role": "worker-reviewer",
+      "depends_on": ["case1_s45"],
+      "max_retries": 1,
+      "notify": "milestone",
+      "human_gate": false,
+      "max_bounces": 3,
+      "retry_to": ["case1_s45", "case1_s3"]
+    },
+    {
+      "id": "case2_s5r",
+      "title": "卡片盲审与准出",
+      "role": "worker-reviewer",
+      "depends_on": ["case2_s45"],
+      "max_retries": 1,
+      "notify": "milestone",
+      "human_gate": false,
+      "max_bounces": 3,
+      "retry_to": ["case2_s45", "case2_s3"]
+    },
+    {
+      "id": "case3_s5r",
+      "title": "卡片盲审与准出",
+      "role": "worker-reviewer",
+      "depends_on": ["case3_s45"],
+      "max_retries": 1,
+      "notify": "milestone",
+      "human_gate": false,
+      "max_bounces": 3,
+      "retry_to": ["case3_s45", "case3_s3"]
+    },
+    {
+      "id": "release",
+      "title": "汇总合入与验收",
+      "role": "coordinator",
+      "depends_on": ["case1_s5r", "case2_s5r", "case3_s5r"],
+      "max_retries": 0,
+      "notify": "milestone",
+      "human_gate": true
+    }
+  ]
+}

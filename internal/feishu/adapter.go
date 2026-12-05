@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/reconciler"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
@@ -23,6 +24,7 @@ import (
 )
 
 type Adapter struct {
+	AcceptSolved func(context.Context, string, string, string) error
 	Store        *store.Store
 	Bot          *Bot
 	Owner        string
@@ -40,7 +42,8 @@ type Adapter struct {
 
 func New(database *store.Store, bot *Bot, owner string, wake func()) *Adapter {
 	return &Adapter{Store: database, Bot: bot, Owner: owner, Wake: wake, FFmpeg: "ffmpeg",
-		catchup: make(chan struct{}, 1), inbound: make(chan struct{}, 1), outbound: make(chan struct{}, 1)}
+		AcceptSolved: (&reconciler.Reconciler{Store: database}).AcceptSolved,
+		catchup:      make(chan struct{}, 1), inbound: make(chan struct{}, 1), outbound: make(chan struct{}, 1)}
 }
 
 func (adapter *Adapter) Notify() {
@@ -85,6 +88,7 @@ func (adapter *Adapter) WS(appID, secret string) (*ws.Client, error) {
 
 func (adapter *Adapter) eventDispatcher() *dispatcher.EventDispatcher {
 	return dispatcher.NewEventDispatcher("", "").OnP2MessageReceiveV1(adapter.Handle).
+		OnP2MessageReactionCreatedV1(adapter.HandleReaction).
 		OnP2ChatUpdatedV1(adapter.HandleChatUpdated).OnP2CardActionTrigger(adapter.HandleCardAction)
 }
 
@@ -277,6 +281,9 @@ rooms:
 			}
 			page = result.PageToken
 		}
+	}
+	if err := adapter.CatchupSolved(ctx); err != nil {
+		failures = append(failures, err)
 	}
 	return errors.Join(failures...)
 }

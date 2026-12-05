@@ -37,6 +37,10 @@ func TestCLIAdminCommandsUseOnlyUnixSocket(t *testing.T) {
 	})}
 	go server.Serve(listener)
 	defer server.Close()
+	specPath := filepath.Join(root, "spec.json")
+	if err := os.WriteFile(specPath, []byte(`{"nodes":[{"id":"build","role":"worker"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	for _, test := range []struct {
 		args      []string
 		operation string
@@ -45,6 +49,15 @@ func TestCLIAdminCommandsUseOnlyUnixSocket(t *testing.T) {
 		{[]string{"hub", "restart", "--turn-id", "calling"}, "hub restart"},
 		{[]string{"room", "list"}, "room list"},
 		{[]string{"room", "create", "--room", "room", "--slug", "slug", "--chat-id", "chat", "--persistent"}, "room create"},
+		{[]string{"room", "create", "--room", "room", "--template", "quick-fix"}, "room create"},
+		{[]string{"workflow", "show", "--room", "room"}, "workflow show"},
+		{[]string{"workflow", "set", "--room", "room", "--template", "dev-ship"}, "workflow set"},
+		{[]string{"workflow", "set", "--room", "room", "--file", specPath}, "workflow set"},
+		{[]string{"workflow", "set", "--room", "room", "--spec", `{"nodes":[{"id":"build","role":"worker"}]}`}, "workflow set"},
+		{[]string{"workflow", "activate", "--room", "room", "--approve", "design"}, "workflow activate"},
+		{[]string{"workflow", "approve", "--room", "room", "--step", "design"}, "workflow approve"},
+		{[]string{"workflow", "retry", "--room", "room", "--step", "build", "--text", "fix"}, "workflow retry"},
+		{[]string{"workflow", "skip", "--room", "room", "--step", "build"}, "workflow skip"},
 		{[]string{"room", "pause", "--room", "room"}, "room pause"},
 		{[]string{"room", "resume", "--room", "room"}, "room resume"},
 		{[]string{"room", "close", "--room", "room"}, "room close"},
@@ -64,6 +77,20 @@ func TestCLIAdminCommandsUseOnlyUnixSocket(t *testing.T) {
 			if command.Operation != test.operation {
 				t.Fatal(command)
 			}
+			if strings.HasPrefix(command.Operation, "workflow ") {
+				if command.Agent.Node != "" {
+					t.Fatal("workflow step collided with host node", command)
+				}
+				if command.Operation == "workflow activate" && command.Approve != "design" {
+					t.Fatal(command)
+				}
+				if command.Operation == "workflow retry" && (command.Step != "build" || command.Text != "fix") {
+					t.Fatal(command)
+				}
+				if command.Operation == "workflow set" && command.Template == "" && (!json.Valid(command.Spec) || command.Path != "") {
+					t.Fatal("file not transferred as JSON spec", command)
+				}
+			}
 			if command.Operation == "hub restart" && command.TurnID != "calling" {
 				t.Fatal(command)
 			}
@@ -75,6 +102,24 @@ func TestCLIAdminCommandsUseOnlyUnixSocket(t *testing.T) {
 	t.Setenv("A2A_ADMIN_SOCKET", socket)
 	t.Setenv("A2A_ROOM_ID", "env-room")
 	t.Setenv("A2A_TURN_ID", "env-turn")
+	for _, selector := range [][]string{{"--turn-id", "target-turn"}, {"--role", "worker-coder"}} {
+		args := append([]string{"turn", "cancel", "--text", "hung"}, selector...)
+		if err := runCtl(context.Background(), args); err != nil {
+			t.Fatal(err)
+		}
+		command := <-received
+		if command.Operation != "turn cancel" || command.Room.RoomID != "env-room" || command.Text != "hung" ||
+			(selector[0] == "--role" && (command.TurnID != "" || command.Agent.RoleID != "worker-coder")) ||
+			(selector[0] == "--turn-id" && (command.TurnID != "target-turn" || command.Agent.RoleID != "")) {
+			t.Fatal("caller environment became cancellation target", command)
+		}
+	}
+	for _, args := range [][]string{{"turn", "cancel"}, {"turn", "cancel", "--turn-id", "target", "--role", "worker"},
+		{"turn", "cancel", "--room", "", "--turn-id", "target"}} {
+		if err := runCtl(context.Background(), args); err == nil {
+			t.Fatal("invalid cancellation selectors accepted", args)
+		}
+	}
 	for _, test := range []struct {
 		args                    []string
 		runner, model, provider string

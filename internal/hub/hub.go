@@ -127,6 +127,7 @@ func Open(ctx context.Context, config Config) (*Hub, error) {
 	control.AdminSocket = config.AdminSocket
 	adapter := feishu.New(database, bot, config.OwnerOpenID, control.Wake)
 	adapter.MediaDir = filepath.Join(config.Root, "media")
+	adapter.AcceptSolved = control.AcceptSolved
 	hub := &Hub{Config: config, Store: database, Broker: transport, Reconciler: control,
 		Feishu: adapter, Cards: feishu.NewCards(database, bot), Artifacts: &artifact.ArtifactPublisher{Root: config.Root},
 		Started: time.Now(), lock: lock, snapshotWake: make(chan struct{}, 1)}

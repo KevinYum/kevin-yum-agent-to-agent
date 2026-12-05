@@ -1,16 +1,20 @@
 package feishu
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/workflow"
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
@@ -111,6 +115,18 @@ func (bot *Bot) send(ctx context.Context, chatID, dedup string, card any) (strin
 	return result.MessageID, err
 }
 
+func (bot *Bot) UploadImage(ctx context.Context, pngBytes []byte) (string, error) {
+	var result struct {
+		ImageKey string `json:"image_key"`
+	}
+	body := larkcore.NewFormdata().AddField("image_type", "message").AddFileWithName("image", "dag.png", bytes.NewReader(pngBytes))
+	_, err := bot.request(ctx, "POST", "/im/v1/images", nil, body, &result)
+	if err == nil && result.ImageKey == "" {
+		err = errors.New("missing image key")
+	}
+	return result.ImageKey, err
+}
+
 func (bot *Bot) identity(ctx context.Context) (string, error) {
 	bot.identityMu.Lock()
 	defer bot.identityMu.Unlock()
@@ -162,7 +178,14 @@ func FormatBeijingTime(at time.Time) string {
 }
 
 func Card(title, text, color string, buttons ...Button) map[string]any {
+	return CardWithImage(title, text, color, "", buttons...)
+}
+
+func CardWithImage(title, text, color, imgKey string, buttons ...Button) map[string]any {
 	elements := []any{map[string]string{"tag": "markdown", "content": text}}
+	if imgKey != "" {
+		elements = append([]any{map[string]any{"tag": "img", "img_key": imgKey, "mode": "fit_horizontal", "preview": true}}, elements...)
+	}
 	for _, button := range buttons {
 		elements = append(elements, map[string]any{
 			"tag": "button", "type": "primary",
@@ -173,7 +196,26 @@ func Card(title, text, color string, buttons ...Button) map[string]any {
 	}
 	return map[string]any{
 		"schema": "2.0",
+		"config": map[string]any{"update_multi": true, "summary": map[string]string{"content": CardSummary(title, text)}},
 		"header": map[string]any{"title": map[string]string{"tag": "plain_text", "content": title}, "template": color},
 		"body":   map[string]any{"elements": elements},
 	}
+}
+
+var mentions = regexp.MustCompile(`(?s)<at\b[^>]*>.*?</at>`)
+var markdownLinks = regexp.MustCompile(`!?\[([^\]]*)\]\([^)]*\)`)
+var markdownSyntax = strings.NewReplacer("**", "", "*", "", "`", "", "#", "", "_", "", "~~", "", ">", "")
+
+func summaryText(value string) string {
+	value = mentions.ReplaceAllString(value, "")
+	value = markdownLinks.ReplaceAllString(value, "$1")
+	return strings.Join(strings.Fields(markdownSyntax.Replace(value)), " ")
+}
+
+func CardSummary(title, text string) string {
+	summary := summaryText(title) + "：" + summaryText(text)
+	if len([]rune(summary)) > 60 {
+		return workflow.Truncate(summary, 59) + "…"
+	}
+	return summary
 }

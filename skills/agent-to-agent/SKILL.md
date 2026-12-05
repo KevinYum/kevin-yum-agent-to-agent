@@ -12,7 +12,7 @@ description: Coordinate multi-role engineering tasks and persistent Devbox conci
 ## 一、核心架构与角色模型（统一 `1 Coordinator + 0..N Workers`）
 
 1. **Go v2 控制面与执行面解耦（SQLite WAL + 直连 WSS）**
-   - **`a2a hub`**（BOE-CN 唯一控制面）：原生 `oapi-sdk-go/v3` 飞书长连接、SQLite WAL 状态机（单一写连接）、WSS Node Broker（证书 SHA-256 pinning + 每节点 Bearer Token）、Outbox/Pinned Card 调度，以及内置零依赖**只读实时 Web 控制台**（`Tasks / Coordinators / Workers / Models` 四大一等视图 + Nodes 在线灯 + 2s SSE 推流 + 最近事件流）。总控群置顶卡「🌐 A2A 全局控制台」原生附带「🖥️ 打开实时控制台」按钮。**所有 `a2a hub` 重启/切流统一由总控群（`concierge`）统筹执行**：子任务群调用 `a2a ctl hub restart --text "<原因>"` 时，Hub 自动拦截直重启并转发 `[HUB_RESTART_REQUEST]` 给总控群，由总控盘点所有活跃任务后统一平滑重启。
+   - **`a2a hub`**（BOE-CN 唯一控制面）：原生 `oapi-sdk-go/v3` 飞书长连接、SQLite WAL 状态机（单一写连接）、WSS Node Broker（证书 SHA-256 pinning + 每节点 Bearer Token）、Outbox/Pinned Card 调度，以及内置零依赖**只读实时 Web 控制台**（`Tasks / Coordinators / Workers / Models` 四大一等视图 + Nodes 在线灯 + 2s SSE 推流 + 最近事件流）。总控群置顶卡「🌐 全局控制台」原生附带「🖥️ 打开实时控制台」按钮。**所有 `a2a hub` 重启/切流统一由总控群（`concierge`）统筹执行**：子任务群调用 `a2a ctl hub restart --text "<原因>"` 时，Hub 自动拦截直重启并转发 `[HUB_RESTART_REQUEST]` 给总控群，由总控盘点所有活跃任务后统一平滑重启。
    - **`a2a node`**（BOE-CN 与 Mac 各一个无状态执行守护）：本地 `run_journal`、进程组隔离与超时硬清理；Hub 重启/升级绝不中断正在运行的 Worker/Coordinator Turn。
    - **`a2a-guardian`**（纯 Go stdlib 守护进程）：监控 Hub 存活与进程恢复，异常超限时经飞书自定义机器人 Webhook 发红卡告警。
    - **`local` / Agent App 直驱不丢失**：不需要通过飞书总控群时，当前 Agent App 可直接调用 `a2a ctl`（对在线或 `offline: true` Hub 执行 `room create` / `role attach` / `dispatch` / `say`），或继续使用仓内保留的 Python v1 `--mode local` 文件总线脚本。
@@ -26,11 +26,11 @@ description: Coordinate multi-role engineering tasks and persistent Devbox conci
 3. **异常自愈、语音、抢占与模型健康**
    - **语音输入**：群内直接发语音条 → Hub 经 `ffmpeg` 转 16kHz PCM → 飞书 `speech_to_text` 转写并回显。
    - **零 debounce 抢占**：`agy` 人类轮次可被新人类消息立即抢占（基于 `stream-json` `step_index` 精确 ACK）；`/new`、`/pause`、`/stop`、`/close` 立即生效。
-   - **基础异常保护**：单轮墙钟超时（Coordinator 默认 15m、Worker 默认 30m，超时 `StopGroup` 清理整组）、失败附带 stderr 摘要、损坏/过期会话（`session/conversation/thread not found`）自动置 `ClearSession=true` 下轮自愈、`BudgetExceeded` 防无限互踢、剥离 `NEXT_TARGET` 后防空卡兜底。
+   - **基础异常保护**：Coordinator 单轮硬超时 15m；Worker 默认无固定硬超时（可用 `A2A_WORKER_TIMEOUT_SECONDS` 设置），默认 20m 软巡检（`A2A_WORKER_CHECK_INTERVAL`，`<=0` 关闭），确认卡死才 `a2a ctl turn cancel --room <id> --turn-id <id>` 或 `/cancel <role>`；DAG 节点停在失败等 `/retry`，不自动重启循环。失败附带 stderr 摘要、失效会话下轮自愈、`BudgetExceeded` 防无限互踢。
    - **模型健康监测（仅观测不自动切模型）**：按 `(runner, provider, model)` 同时记录 10m / 24h `turns / errors / http / timeout / max_wait(s)`，统一以 `error_rate` 展示；普通模型为 errors/turns，`model_hub` 为出现 errors 或 quota/insufficient/限流/排队/重连/HTTP/timeout 的去重非中断轮次/turns。旧 model_hub 样本缺失新版采集口径时标 N/A 与覆盖量，不伪装 0%；无样本配置显式显示 `0 turns (暂无样本)`，默认模型显示 `default`。
    - **控制台卡片**：群名优先读取真实飞书名缓存；Worker 与 coordinator 按任务群分组。模型默认 10m 分钟桶，可切 24h 小时桶；离散态/新异常/10m 错误率跨档触发 5s Debounce / 15s MaxWait，正常指标每 2m 合刷，无业务变化零 PATCH。Owner 可点刷新或切桶：已有 WS 需开启 `card.action.trigger` 回调；刷新先显示工作中态，再异步强制 PATCH。保留内网 Web 按钮，统一「最近刷新：… 北京时间」。
    - **展示优先级与配额**：房间 error > need_input > active > done/paused（不展示 P 前缀），同级最近活动优先；角色 Error > Running > Idle 后按最近活动排序。角色当前 Running 优先于历史 Failed，重试标 `Running（上轮失败重试中）` 而非 Error；组标题同时统计 error / running。NEED_INPUT 属于高优活跃，DONE_PAUSED 才是完成待验收。Hub 根配置 `display_limit` 默认 8，所有 error/need_input/active 永不截断，仅用余量展示 done/paused，省略数指向全量 Web。人工 `/pause` 清除旧等待 meta；只有活动重排不触发高频卡片更新。
-   - **待拍板与完结提醒**：`NEED_INPUT` / `DONE_PAUSED` / `ROLE_ERROR` 自动原生 `@owner`；非 persistent 群 `DONE_PAUSED` 前置 `[SOLVED]`，恢复 active 时自动移除。
+   - **待拍板与完结提醒**：`NEED_INPUT` / `DONE_PAUSED` / `ROLE_ERROR` 自动原生 `@owner`；完成绿卡仅待验收。群主点完成卡 👍/OK/DONE、发 `/solved` 或批准最终门，才标 `[SOLVED]`；新的人类工作消息自动移除，Agent 不可自验收。
 4. **群内快捷命令（零大模型秒回）**
    - 直接发文字 / 🎤 语音 → `coordinator`
    - `/worker <内容>` / `/worker-<名> <内容>` → 指定 Worker
@@ -51,6 +51,17 @@ description: Coordinate multi-role engineering tasks and persistent Devbox conci
 ## 三、标准操作命令
 
 ### 1. Go v2 生产命令（`a2a` 位于 `~/.local/bin/a2a`）
+
+工作流感知版本（Schema 6）默认给 task 创建 `dev-ship` 草稿；自由派单用 `--template none`，concierge 无 DAG。`a2a ctl workflow show|set|activate|approve|retry|skip --room <id>` 用 `--step` 指定步骤；`set` 仅草稿可用。人类批准门，Agent 严禁自批或借 `say "/approve"`、`say "/solved"` 自验收；门不暂停其他分支。挂载模板所需角色，Worker 默认静默，由 DAG 驱动下游，不用 `NEXT_TARGET`。任意工作流节点可发 `NODE_RETRY: <严格上游step> <原因>`；每节点 `max_bounces` 默认 3，独立于 CLI 重试，第四次转紫卡人工拍板，不标祖先失败。生产须独立部署验收，不得因文档更新自行切流。
+
+任务双置顶：静态 `📌 任务档案`（两行模板/角色 + 结构图）与动态 `📋 实时进度`（状态图 + 进度/命令两行）；无渲染能力时回退文字 DAG。采购出题等业务只放外部 JSON；[三路并发示例](skill-playbooks/rl-case-creator.workflow.json) 冷启动：
+
+```bash
+a2a ctl workflow set --room <id> --file skills/agent-to-agent/skill-playbooks/rl-case-creator.workflow.json
+python3 scripts/render_workflow_dag.py --spec skills/agent-to-agent/skill-playbooks/rl-case-creator.workflow.json --out /tmp/cases.png
+```
+
+先补充各节点任务 prompt、挂载对应角色/工作目录，再请求人类激活。JSON 可声明 `title` 和仅画边的 `retry_to`（须严格上游）；脚本输出 SVG/PNG，可选依赖 uv/resvg-py，Hub 渲染限时 5s 并缓存 image key。总控仍单卡，Concierge/Console/Runner 不随此改动。
 
 ```bash
 # 查看 Hub / 节点 / 房间状态（Coordinator 子进程内已自动注入 A2A_ADMIN_SOCKET 与 A2A_ROOM_ID）

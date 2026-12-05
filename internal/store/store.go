@@ -15,13 +15,13 @@ import (
 	"time"
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
-	_ "modernc.org/sqlite"
+	sqlite "modernc.org/sqlite"
 )
 
 //go:embed migrations/*.sql
 var migrations embed.FS
 
-const SchemaVersion = 5
+const SchemaVersion = 6
 
 type Store struct {
 	WriteDB *sql.DB
@@ -107,7 +107,15 @@ func (store *Store) Close() error {
 	return errors.Join(store.ReadDB.Close(), store.WriteDB.Close())
 }
 
-func (store *Store) Write(ctx context.Context, action func(*Tx) error) error {
+func (store *Store) Write(ctx context.Context, action func(*Tx) error) (err error) {
+	defer func() {
+		if err != nil && ctx.Err() != nil {
+			var sqliteErr *sqlite.Error
+			if errors.Is(err, sql.ErrTxDone) || (errors.As(err, &sqliteErr) && sqliteErr.Code() == 9) {
+				err = ctx.Err()
+			}
+		}
+	}()
 	transaction, err := store.WriteDB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -201,6 +209,9 @@ ON CONFLICT(message_id) DO NOTHING`, event.MessageID, event.RoomID, event.Sender
 	count, err := result.RowsAffected()
 	if err == nil && count != 0 {
 		_, err = transaction.Exec("UPDATE rooms SET last_seen_create_time=MAX(last_seen_create_time,?) WHERE room_id=?", event.CreatedAt, event.RoomID)
+		if err == nil {
+			err = transaction.newHumanWork(event)
+		}
 	}
 	return count != 0, err
 }
@@ -240,11 +251,11 @@ func (transaction *Tx) PutTurn(turn model.Turn) error {
 	if turn.Result != nil {
 		result = encode(turn.Result)
 	}
-	_, err := transaction.Exec(`INSERT INTO turns(turn_id,room_id,role_id,phase,reason,cause_id,parent_turn_id,session_epoch,trigger,preemptible,input_ids_json,prompt,created_at,request_json,result_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	_, err := transaction.Exec(`INSERT INTO turns(turn_id,room_id,role_id,phase,reason,cause_id,parent_turn_id,session_epoch,trigger,preemptible,input_ids_json,prompt,created_at,request_json,result_json,workflow_node_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(turn_id) DO UPDATE SET phase=excluded.phase,reason=excluded.reason,cause_id=excluded.cause_id,parent_turn_id=excluded.parent_turn_id,input_ids_json=excluded.input_ids_json,
 prompt=excluded.prompt,preemptible=excluded.preemptible,request_json=excluded.request_json,result_json=excluded.result_json`,
 		turn.TurnID, turn.RoomID, turn.RoleID, turn.Phase, turn.Reason, turn.CauseID, turn.ParentTurnID,
-		turn.SessionEpoch, turn.Trigger, turn.Preemptible, encode(turn.InputIDs), turn.Prompt, turn.CreatedAt, request, result)
+		turn.SessionEpoch, turn.Trigger, turn.Preemptible, encode(turn.InputIDs), turn.Prompt, turn.CreatedAt, request, result, turn.WorkflowNodeID)
 	return err
 }
 
@@ -252,7 +263,7 @@ func (transaction *Tx) Turns(where string, args ...any) ([]model.Turn, error) {
 	return scanTurns(transaction.Query(turnQuery+where+" ORDER BY created_at,rowid", args...))
 }
 
-const turnQuery = "SELECT turn_id,room_id,role_id,phase,reason,cause_id,parent_turn_id,session_epoch,trigger,preemptible,input_ids_json,prompt,created_at,request_json,result_json FROM turns "
+const turnQuery = "SELECT turn_id,room_id,role_id,phase,reason,cause_id,parent_turn_id,session_epoch,trigger,preemptible,input_ids_json,prompt,created_at,request_json,result_json,workflow_node_id FROM turns "
 
 func (store *Store) Turns(ctx context.Context, where string, args ...any) ([]model.Turn, error) {
 	return scanTurns(store.ReadDB.QueryContext(ctx, turnQuery+where+" ORDER BY created_at,rowid", args...))
@@ -270,7 +281,7 @@ func scanTurns(rows *sql.Rows, err error) ([]model.Turn, error) {
 		var request, result sql.NullString
 		if err = rows.Scan(&turn.TurnID, &turn.RoomID, &turn.RoleID, &turn.Phase, &turn.Reason, &turn.CauseID,
 			&turn.ParentTurnID, &turn.SessionEpoch, &turn.Trigger, &turn.Preemptible, &inputs, &turn.Prompt,
-			&turn.CreatedAt, &request, &result); err != nil {
+			&turn.CreatedAt, &request, &result, &turn.WorkflowNodeID); err != nil {
 			return nil, err
 		}
 		if err = json.Unmarshal([]byte(inputs), &turn.InputIDs); err != nil {
@@ -335,9 +346,16 @@ AND json_extract(request_json,'$.agent.workdir')=? AND json_extract(request_json
 }
 
 func (transaction *Tx) PutOutbox(item model.OutboxItem) error {
-	_, err := transaction.Exec(`INSERT INTO outbox(outbox_id,room_id,turn_id,kind,feishu_uuid,payload_json,state,attempts,next_retry_at) VALUES(?,?,?,?,?,?,?,?,?)
+	result, err := transaction.Exec(`INSERT INTO outbox(outbox_id,room_id,turn_id,kind,feishu_uuid,payload_json,state,attempts,next_retry_at,meta_json) VALUES(?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(feishu_uuid) DO NOTHING`, item.OutboxID, item.RoomID, item.TurnID, item.Kind,
-		item.FeishuUUID, string(item.Payload), item.State, item.Attempts, item.NextRetryAt)
+		item.FeishuUUID, string(item.Payload), item.State, item.Attempts, item.NextRetryAt, string(item.Meta))
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count > 0 {
+		err = transaction.completionEnqueued(item)
+	}
 	return err
 }
 
@@ -345,7 +363,7 @@ func (transaction *Tx) PendingOutbox(now int64) ([]model.OutboxItem, error) {
 	return scanOutbox(transaction.Query(outboxQuery, now))
 }
 
-const outboxQuery = `SELECT outbox_id,room_id,turn_id,kind,feishu_uuid,payload_json,state,attempts,next_retry_at
+const outboxQuery = `SELECT outbox_id,room_id,turn_id,kind,feishu_uuid,payload_json,state,attempts,next_retry_at,meta_json
 FROM outbox WHERE state IN ('pending','failed') AND next_retry_at<=? ORDER BY next_retry_at,rowid`
 
 func (store *Store) PendingOutbox(ctx context.Context, now int64) ([]model.OutboxItem, error) {
@@ -360,11 +378,12 @@ func scanOutbox(rows *sql.Rows, err error) ([]model.OutboxItem, error) {
 	var items []model.OutboxItem
 	for rows.Next() {
 		var item model.OutboxItem
-		var payload string
-		if err := rows.Scan(&item.OutboxID, &item.RoomID, &item.TurnID, &item.Kind, &item.FeishuUUID, &payload, &item.State, &item.Attempts, &item.NextRetryAt); err != nil {
+		var payload, meta string
+		if err := rows.Scan(&item.OutboxID, &item.RoomID, &item.TurnID, &item.Kind, &item.FeishuUUID, &payload, &item.State, &item.Attempts, &item.NextRetryAt, &meta); err != nil {
 			return nil, err
 		}
 		item.Payload = json.RawMessage(payload)
+		item.Meta = json.RawMessage(meta)
 		items = append(items, item)
 	}
 	return items, rows.Err()

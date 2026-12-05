@@ -81,6 +81,17 @@ func TestSolvedRenameUpdatesCachedDisplayName(t *testing.T) {
 	if err := adapter.SyncNames(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if name, _ := adapter.Store.Meta(ctx, "chat_name:room"); name != "真实任务群" {
+		t.Fatal("completion without human acceptance renamed the chat", name)
+	}
+	if err := adapter.Store.Write(ctx, func(transaction *store.Tx) error {
+		return transaction.SetMeta("room_state:room", "SOLVED")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := adapter.SyncNames(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if name, _ := adapter.Store.Meta(ctx, "chat_name:room"); name != "[SOLVED] 真实任务群" {
 		t.Fatal(name)
 	}
