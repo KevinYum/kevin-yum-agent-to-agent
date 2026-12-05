@@ -1023,12 +1023,19 @@ func (reconciler *Reconciler) mergeInputs(transaction *store.Tx, jobs *[]job) er
 		if err != nil {
 			return err
 		}
+		hasHuman := false
+		for _, event := range inputs {
+			if event.Source == "human" || event.Source == "voice" {
+				hasHuman = true
+				break
+			}
+		}
 		var queued *model.Turn
 		for _, turn := range turns {
 			if turn.RoomID != first.RoomID || turn.RoleID != first.TargetRole || turn.SessionEpoch != agent.SessionEpoch {
 				continue
 			}
-			if turn.Phase == model.Running && turn.Preemptible && agent.Runner == "agy" {
+			if hasHuman && turn.Phase == model.Running && turn.Preemptible && agent.Runner == "agy" {
 				if err := cancelTurn(transaction, turn, jobs); err != nil {
 					return err
 				}
