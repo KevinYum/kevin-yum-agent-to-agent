@@ -1,6 +1,7 @@
 package gptrouter
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -192,7 +193,7 @@ func TestLateFailureCannotStrandHalfOpenProbe(t *testing.T) {
 	}
 }
 
-func TestOneWayStickyFerryWithinTurnAndFreshTurnUsesModelHub(t *testing.T) {
+func TestStickyFerryDuringCooldownAndFreshTurnUsesModelHub(t *testing.T) {
 	control, _ := testController(t)
 	first := control.admitTurn("turn-1")
 	if !first.primary {
@@ -202,10 +203,10 @@ func TestOneWayStickyFerryWithinTurnAndFreshTurnUsesModelHub(t *testing.T) {
 	fallback := control.failover("turn-1")
 	control.finish(fallback, true, MetricTags{})
 
-	// Subsequent requests in the same turn stay one-way on Ferry even though ModelHub has capacity.
+	// Requests during cooldown stay on Ferry even though ModelHub has capacity.
 	second := control.admitTurn("turn-1")
 	if second.primary || second.reason != "sticky_ferry" {
-		t.Fatalf("expected one-way sticky_ferry for turn-1, got %+v", second)
+		t.Fatalf("expected sticky_ferry for turn-1, got %+v", second)
 	}
 	control.finish(second, true, MetricTags{})
 
@@ -220,5 +221,162 @@ func TestOneWayStickyFerryWithinTurnAndFreshTurnUsesModelHub(t *testing.T) {
 	control.releaseTurn("turn-1")
 	if _, exists := control.stickyFerry["turn-1"]; exists {
 		t.Fatal("sticky latch not cleaned up after releaseTurn")
+	}
+}
+
+// A long Turn used to remain on Ferry forever; one successful return now clears its latch.
+func TestStickyCooldownReturnIsSingleFlightAndClearsOnSuccess(t *testing.T) {
+	control, now := testController(t)
+	control.finish(control.failover("turn"), true, MetricTags{})
+	*now = now.Add(3*time.Minute - time.Nanosecond)
+	early := control.admitTurn("turn")
+	if early.primary || early.reason != "sticky_ferry" {
+		t.Fatal("returned before cooldown", early)
+	}
+	control.finish(early, true, MetricTags{})
+	*now = now.Add(time.Nanosecond)
+	returning := control.admitTurn("turn")
+	if !returning.primary || returning.reason != "primary_return" || returning.turnID != "turn" {
+		t.Fatal(returning)
+	}
+	var workers sync.WaitGroup
+	for range 20 {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			ticket := control.admitTurn("turn")
+			if ticket.primary || ticket.reason != "sticky_ferry" {
+				t.Error("parallel return escaped single-flight", ticket)
+			}
+			control.finish(ticket, true, MetricTags{})
+		}()
+	}
+	workers.Wait()
+	control.finish(returning, true, MetricTags{})
+	if _, exists := control.stickyFerry["turn"]; exists {
+		t.Fatal("successful return retained sticky entry")
+	}
+	ticket := control.admitTurn("turn")
+	if !ticket.primary || ticket.reason != "primary" {
+		t.Fatal(ticket)
+	}
+	control.finish(ticket, true, MetricTags{})
+	if status := control.snapshot(); status.InFlightModelHub != 0 || status.InFlightFerry != 0 {
+		t.Fatal(status)
+	}
+}
+
+// Expired Turn cooldown cannot bypass global open/half-open state or consume a full primary slot.
+func TestStickyReturnRequiresClosedBreakerAndCapacity(t *testing.T) {
+	for _, state := range []string{"open", "half_open", "full"} {
+		t.Run(state, func(t *testing.T) {
+			control, now := testController(t)
+			control.finish(control.failover("turn"), true, MetricTags{})
+			*now = now.Add(3 * time.Minute)
+			if state == "full" {
+				control.status.InFlightModelHub = control.status.EffectiveLimit
+			} else {
+				control.status.State = state
+			}
+			ticket := control.admitTurn("turn")
+			if ticket.primary || ticket.reason != "sticky_ferry" {
+				t.Fatal("return bypassed global state", ticket)
+			}
+			control.finish(ticket, true, MetricTags{})
+			control.status.State, control.status.InFlightModelHub = "closed", 0
+			ticket = control.admitTurn("turn")
+			if ticket.reason != "primary_return" {
+				t.Fatal("eligible return was stranded", ticket)
+			}
+			control.finish(ticket, true, MetricTags{})
+		})
+	}
+}
+
+// A failed return must back off once, whether failure is followed by failover or streaming already began.
+func TestStickyReturnFailureBackoffAndCap(t *testing.T) {
+	for _, failover := range []bool{false, true} {
+		t.Run(fmt.Sprint(failover), func(t *testing.T) {
+			control, now := testController(t)
+			control.finish(control.failover("turn"), true, MetricTags{})
+			for attempt, cooldown := range []time.Duration{6 * time.Minute, 12 * time.Minute, 12 * time.Minute} {
+				*now = control.stickyFerry["turn"].until
+				ticket := control.admitTurn("turn")
+				if ticket.reason != "primary_return" {
+					t.Fatal(ticket)
+				}
+				control.finish(ticket, false, MetricTags{})
+				if failover {
+					control.finish(control.failover("turn"), true, MetricTags{})
+				}
+				entry := control.stickyFerry["turn"]
+				if entry.attempts != attempt+1 || !entry.until.Equal(now.Add(cooldown)) || entry.returning {
+					t.Fatal("incorrect backoff", entry, cooldown)
+				}
+				early := control.admitTurn("turn")
+				if early.primary {
+					t.Fatal("failed return immediately retried")
+				}
+				control.finish(early, true, MetricTags{})
+			}
+		})
+	}
+}
+
+// Cancellation and late completion after release must not leave or recreate a stuck return latch.
+func TestStickyReturnCancellationAndRelease(t *testing.T) {
+	control, now := testController(t)
+	control.config.StickyCooldown = 80 * time.Millisecond
+	control.finish(control.failover("turn"), true, MetricTags{})
+	*now = now.Add(80 * time.Millisecond)
+	ticket := control.admitTurn("turn")
+	control.finish(ticket, false, MetricTags{Cancelled: true})
+	if entry := control.stickyFerry["turn"]; entry.returning || entry.attempts != 0 {
+		t.Fatal(entry)
+	}
+	ticket = control.admitTurn("turn")
+	if ticket.reason != "primary_return" {
+		t.Fatal(ticket)
+	}
+	control.releaseTurn("turn")
+	control.finish(ticket, false, MetricTags{})
+	if _, exists := control.stickyFerry["turn"]; exists {
+		t.Fatal("late failure resurrected a released Turn")
+	}
+}
+
+// Failover may invalidate a return before its late completion; backoff must happen only once.
+func TestStickyFailoverInvalidatesPendingReturn(t *testing.T) {
+	control, now := testController(t)
+	control.finish(control.failover("turn"), true, MetricTags{})
+	*now = now.Add(3 * time.Minute)
+	ticket := control.admitTurn("turn")
+	control.finish(control.failover("turn"), true, MetricTags{})
+	control.finish(ticket, false, MetricTags{})
+	entry := control.stickyFerry["turn"]
+	if entry.attempts != 1 || !entry.until.Equal(now.Add(6*time.Minute)) || entry.returning {
+		t.Fatal(entry)
+	}
+}
+
+// A late success from an invalidated return must not clear a newer return's single-flight lock.
+func TestStickyLateReturnCannotReleaseNewAttempt(t *testing.T) {
+	control, now := testController(t)
+	control.finish(control.failover("turn"), true, MetricTags{})
+	*now = now.Add(3 * time.Minute)
+	old := control.admitTurn("turn")
+	control.finish(control.failover("turn"), true, MetricTags{})
+	*now = control.stickyFerry["turn"].until
+	current := control.admitTurn("turn")
+	if current.reason != "primary_return" {
+		t.Fatal(current)
+	}
+	control.finish(old, true, MetricTags{})
+	if entry := control.stickyFerry["turn"]; entry == nil || !entry.returning {
+		t.Fatal("late success cleared the new return")
+	}
+	control.finish(current, false, MetricTags{})
+	if entry := control.stickyFerry["turn"]; entry.attempts != 2 || !entry.until.Equal(now.Add(12*time.Minute)) {
+		t.Fatal(entry)
 	}
 }

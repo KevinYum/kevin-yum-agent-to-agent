@@ -200,6 +200,8 @@ type ReplyMeta struct {
 	NextTargets   []string
 	HasNextTarget bool
 	SkipFeishu    bool
+	SendFeishu    bool
+	CardKind      string
 }
 
 func ParseReplyMeta(reply string) (ReplyMeta, string) {
@@ -221,6 +223,10 @@ func ParseReplyMeta(reply string) (ReplyMeta, string) {
 				continue
 			case "FEISHU_POST":
 				meta.SkipFeishu = strings.EqualFold(value, "SKIP")
+				meta.SendFeishu = strings.EqualFold(value, "SEND")
+				continue
+			case "CARD_KIND":
+				meta.CardKind = strings.ToLower(value)
 				continue
 			case "NODE_RETRY":
 				fields := strings.Fields(value)

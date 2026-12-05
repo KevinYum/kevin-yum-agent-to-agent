@@ -472,7 +472,7 @@ if [ "$A2A_ROLE_ID" = "coordinator" ]; then
   case "$*" in
     *"[WORKER_RESULT] role="*)
       printf '%s\n' "$*" > '` + config.Root + `/callback'
-      printf '%s\n' '{"event":"result","result":{"response":"汇总：已收到 Worker 结果。"}}'
+      printf '%s\n' '{"event":"result","result":{"response":"FEISHU_POST: SEND\n汇总：已收到 Worker 结果。"}}'
       ;;
     *) ` + initial + ` ;;
   esac

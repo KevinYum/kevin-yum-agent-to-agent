@@ -116,7 +116,7 @@ func TestSemanticCardsAndPreview(t *testing.T) {
 	}{
 		{"alert", "alert", "task", `{"tag":"ROLE_ERROR","role_id":"worker-1","phase":"Failed","reason":"exit","node_id":"build","attempt":1,"limit":3,"disposition":"自动重试中"}`, "", "🚨 异常告警 · worker-1 (Failed)", "red", true},
 		{"receipt", "status_card", "task", `"TASK_STATE: NEED_INPUT\nreceipt"`, "", "⚙️ 系统回执", "grey", false},
-		{"node-warning", "status_card", "task", `{"tag":"waiting_node","reason":"boe-cn is NotReady"}`, "", "⚠️ 节点状态告警", "orange", false},
+		{"legacy-node-status", "status_card", "task", `{"tag":"waiting_node","reason":"boe-cn is NotReady"}`, "", "⚙️ 系统回执", "grey", false},
 		{"gate", "reply", "task", `"CARD_TITLE: 方案\nbody"`, `{"card_kind":"gate"}`, "🙋 待你拍板 · 方案", "purple", true},
 		{"done", "reply", "task", `"body"`, `{"card_kind":"done","title":"验收"}`, "✅ 已完成 · 待验收 · 验收", "green", true},
 		{"milestone", "reply", "task", `"TASK_STATE: ACTIVE\nbody"`, "", "📊 进展同步", "turquoise", false},

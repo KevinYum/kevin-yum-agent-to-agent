@@ -41,6 +41,15 @@ type admission struct {
 	probe      bool
 	generation uint64
 	reason     string
+	turnID     string
+	returning  *stickyEntry
+}
+
+type stickyEntry struct {
+	until     time.Time
+	attempts  int
+	lastUsed  time.Time
+	returning bool
 }
 
 type controller struct {
@@ -54,13 +63,13 @@ type controller struct {
 	queueEvents      []time.Time
 	httpEvents       []time.Time
 	timeoutEvents    []time.Time
-	stickyFerry      map[string]time.Time
+	stickyFerry      map[string]*stickyEntry
 }
 
 func newController(config Config) *controller {
 	return &controller{config: config, status: RouterStatus{
 		State: "closed", MaxInFlight: config.MaxInFlight, EffectiveLimit: config.MaxInFlight,
-	}, stickyFerry: make(map[string]time.Time)}
+	}, stickyFerry: make(map[string]*stickyEntry)}
 }
 
 func (control *controller) snapshot() RouterStatus {
@@ -77,8 +86,8 @@ func (control *controller) pruneSticky(now time.Time) {
 	if len(control.stickyFerry) == 0 {
 		return
 	}
-	for id, at := range control.stickyFerry {
-		if now.Sub(at) > 6*time.Hour {
+	for id, entry := range control.stickyFerry {
+		if !entry.returning && now.Sub(entry.lastUsed) > 6*time.Hour {
 			delete(control.stickyFerry, id)
 		}
 	}
@@ -101,9 +110,21 @@ func (control *controller) admitTurn(turnID string) admission {
 	status := &control.status
 	result := admission{reason: "overflow", generation: control.generation}
 	if turnID != "" {
-		if _, latched := control.stickyFerry[turnID]; latched {
-			status.InFlightFerry++
-			result.reason = "sticky_ferry"
+		if entry, latched := control.stickyFerry[turnID]; latched {
+			entry.lastUsed = now
+			if now.Before(entry.until) || entry.returning || status.State != "closed" ||
+				status.InFlightModelHub >= status.EffectiveLimit {
+				status.InFlightFerry++
+				result.reason = "sticky_ferry"
+				return result
+			}
+			// Give each return its own identity so a late completion cannot release a newer attempt.
+			returning := *entry
+			returning.returning = true
+			control.stickyFerry[turnID] = &returning
+			result.primary, result.reason, result.turnID, result.returning = true, "primary_return", turnID, &returning
+			status.InFlightModelHub++
+			status.TotalPrimary++
 			return result
 		}
 	}
@@ -127,7 +148,7 @@ func (control *controller) admitTurn(turnID string) admission {
 			status.TotalOverflow++
 		}
 		if turnID != "" {
-			control.stickyFerry[turnID] = now
+			control.stickyFerry[turnID] = &stickyEntry{until: now.Add(control.config.StickyCooldown), lastUsed: now}
 		}
 	}
 	return result
@@ -140,9 +161,22 @@ func (control *controller) failover(turnID ...string) admission {
 	control.status.InFlightFerry++
 	control.status.TotalFailover++
 	if len(turnID) > 0 && turnID[0] != "" {
-		control.stickyFerry[turnID[0]] = now
+		if entry := control.stickyFerry[turnID[0]]; entry == nil {
+			control.stickyFerry[turnID[0]] = &stickyEntry{until: now.Add(control.config.StickyCooldown), lastUsed: now}
+		} else if entry.returning {
+			control.backoffSticky(entry, now)
+		}
 	}
 	return admission{reason: "failover"}
+}
+
+func (control *controller) backoffSticky(entry *stickyEntry, now time.Time) {
+	entry.attempts = min(entry.attempts+1, 32)
+	delay := control.config.StickyCooldown
+	for count := 0; count < entry.attempts && delay < 12*time.Minute; count++ {
+		delay = min(delay*2, 12*time.Minute)
+	}
+	entry.until, entry.lastUsed, entry.returning = now.Add(delay), now, false
 }
 
 func recent(events []time.Time, now time.Time, window time.Duration, add bool, capCount int) []time.Time {
@@ -182,6 +216,18 @@ func (control *controller) finish(ticket admission, ok bool, tags MetricTags) {
 	}
 	control.status.InFlightModelHub--
 	now := control.config.Now()
+	if ticket.returning != nil && control.stickyFerry[ticket.turnID] == ticket.returning && ticket.returning.returning {
+		switch {
+		case tags.Cancelled:
+			// Cancellation is not evidence of primary failure.
+			ticket.returning.returning = false
+		case ok:
+			delete(control.stickyFerry, ticket.turnID)
+		default:
+			// A subsequent failover sees returning=false and cannot back off twice.
+			control.backoffSticky(ticket.returning, now)
+		}
+	}
 	if tags.Cancelled {
 		if ticket.probe && control.status.State == "half_open" {
 			control.status.State = "open"

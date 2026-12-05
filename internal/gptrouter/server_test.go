@@ -393,7 +393,7 @@ func TestBreakerProbeAndRampOverHTTP(t *testing.T) {
 	clock.Add(120)
 	failing.Store(false)
 	probing.Store(true)
-	// Previously latched turn stays one-way on Ferry even after cooldown expires.
+	// The Turn cooldown and open breaker still prevent a return to ModelHub.
 	drain(t, callRouterTurn(t, router, context.Background(), "open-turn"))
 	if value := nextMetric(t, metrics); value.tags.Reason != "sticky_ferry" || value.provider != "ferry" {
 		t.Fatal(value)
@@ -426,6 +426,76 @@ func TestBreakerProbeAndRampOverHTTP(t *testing.T) {
 		if status := router.Status(); status.EffectiveLimit != limit {
 			t.Fatal(status)
 		}
+	}
+}
+
+// ReAct requests must return conservatively after cooldown, not remain sticky forever or fan out probes.
+func TestStickyPrimaryReturnOverHTTP(t *testing.T) {
+	var clock atomic.Int64
+	clock.Store(time.Now().UnixMilli())
+	var failing, block atomic.Bool
+	failing.Store(true)
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	router, metrics := routerFixture(t, func(writer http.ResponseWriter, request *http.Request) {
+		if failing.Load() {
+			writer.WriteHeader(500)
+			return
+		}
+		if block.Load() {
+			entered <- struct{}{}
+			select {
+			case <-release:
+			case <-request.Context().Done():
+				return
+			}
+		}
+		success(writer, request)
+	}, success, func(config *Config) {
+		config.Now = func() time.Time { return time.UnixMilli(clock.Load()) }
+		config.StickyCooldown = 80 * time.Millisecond
+	})
+	check := func(reason, provider string, ok bool) {
+		t.Helper()
+		value := nextMetric(t, metrics)
+		if value.tags.Reason != reason || value.provider != provider || value.ok != ok || value.turn != "turn-one" {
+			t.Fatal(value)
+		}
+	}
+	drain(t, callRouter(t, router, context.Background()))
+	check("primary", "model_hub", false)
+	check("failover", "ferry", true)
+	drain(t, callRouter(t, router, context.Background()))
+	check("sticky_ferry", "ferry", true)
+	clock.Add(80)
+	drain(t, callRouter(t, router, context.Background()))
+	check("primary_return", "model_hub", false)
+	check("failover", "ferry", true)
+	clock.Add(80)
+	drain(t, callRouter(t, router, context.Background()))
+	check("sticky_ferry", "ferry", true)
+	clock.Add(80)
+	failing.Store(false)
+	block.Store(true)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		drain(t, callRouter(t, router, context.Background()))
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("return did not reach ModelHub")
+	}
+	drain(t, callRouter(t, router, context.Background()))
+	check("sticky_ferry", "ferry", true)
+	block.Store(false)
+	close(release)
+	<-done
+	check("primary_return", "model_hub", true)
+	drain(t, callRouter(t, router, context.Background()))
+	check("primary", "model_hub", true)
+	if status := router.Status(); status.InFlightModelHub != 0 || status.InFlightFerry != 0 || status.TotalFailover != 2 {
+		t.Fatal(status)
 	}
 }
 

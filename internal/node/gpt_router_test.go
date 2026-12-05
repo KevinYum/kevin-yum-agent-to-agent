@@ -100,7 +100,7 @@ PY
 		}
 	}
 	if primaryOK != 0 || primaryErr != 1 || ferryOK != 3 {
-		t.Fatal("expected one-way sticky ferry after turn failover", snapshots)
+		t.Fatal("expected sticky ferry during turn failover cooldown", snapshots)
 	}
 	database, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "metrics.db"))
 	if err != nil {

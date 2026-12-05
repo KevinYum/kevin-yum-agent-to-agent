@@ -742,15 +742,16 @@ func TestReplyCardAndPinnedTimeUseBeijingZone(t *testing.T) {
 	}
 }
 
-func TestStatusCardUsesOrangeWarningStyle(t *testing.T) {
+// Legacy queued-node payloads must not revive the removed node warning style.
+func TestLegacyNodeStatusCardUsesSystemReceiptStyle(t *testing.T) {
 	raw, _ := json.Marshal("boe-cn is NotReady")
 	card := ReplyCardAt(raw, "status_card", "ou_owner", time.Time{})
 	header := card["header"].(map[string]any)
-	if header["template"] != "orange" {
-		t.Fatalf("template=%v want orange", header["template"])
+	if header["template"] != "grey" {
+		t.Fatalf("template=%v want grey", header["template"])
 	}
 	title := header["title"].(map[string]string)["content"]
-	if title != "⚠️ 节点状态告警" {
-		t.Fatalf("title=%q want ⚠️ 节点状态告警", title)
+	if title != "⚙️ 系统回执" {
+		t.Fatalf("title=%q want ⚙️ 系统回执", title)
 	}
 }

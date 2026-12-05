@@ -13,7 +13,8 @@ func refreshState() console.Snapshot {
 	return console.Snapshot{
 		Nodes: []console.Node{{Name: "mac", State: model.Ready}},
 		Rooms: []console.Room{{ID: "room", Name: "真实群", Status: "active",
-			Roles: []console.Role{{ID: "worker", Enabled: true}}}},
+			Progress: &model.ProgressSnapshot{UpdatedAt: 123, Summary: "progress"},
+			Roles:    []console.Role{{ID: "worker", Enabled: true}}}},
 		Models10m: []console.ModelHealth{{Model: "model", Status: "healthy", Health: console.Health{Turns: 100}}},
 	}
 }
@@ -30,8 +31,14 @@ func TestRefreshClassOneDiscreteTransitionsAndExceptions(t *testing.T) {
 		"running":     func(state *console.Snapshot) { state.Rooms[0].Roles[0].Turns = []console.Turn{{Phase: "Running"}} },
 		"failed":      func(state *console.Snapshot) { state.FailureRevision++ },
 		"model-error": func(state *console.Snapshot) { state.ErrorRevision++ },
-		"band-5":      func(state *console.Snapshot) { state.Models10m[0].Status = "degraded" },
-		"band-15":     func(state *console.Snapshot) { state.Models10m[0].Status = "alert" },
+		"progress": func(state *console.Snapshot) {
+			state.Rooms[0].Progress.UpdatedAt++
+		},
+		"progress-same-ms": func(state *console.Snapshot) {
+			state.Rooms[0].Progress.Summary = "new progress"
+		},
+		"band-5":  func(state *console.Snapshot) { state.Models10m[0].Status = "degraded" },
+		"band-15": func(state *console.Snapshot) { state.Models10m[0].Status = "alert" },
 	}
 	now := time.Now()
 	for name, change := range changes {

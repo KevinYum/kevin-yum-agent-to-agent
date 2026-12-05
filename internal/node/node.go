@@ -67,6 +67,7 @@ type Node struct {
 	failures        chan error
 	workers         sync.WaitGroup
 	health          healthBuffer
+	reconnectLog    reconnectLog
 }
 
 func Open(name, directory string) (*Node, error) {
@@ -422,7 +423,9 @@ func (node *Node) Run(ctx context.Context) error {
 			return ctx.Err()
 		default:
 		}
-		_ = node.connect(ctx, address.String())
+		if err := node.connect(ctx, address.String()); err != nil && ctx.Err() == nil {
+			node.reconnectLog.failed(time.Now(), node.Name, err)
+		}
 		timer := time.NewTimer(node.Reconnect)
 		select {
 		case err := <-node.failures:
@@ -614,6 +617,7 @@ func (node *Node) connect(root context.Context, address string) error {
 					node.fail(err)
 					return err
 				}
+				node.reconnectLog.recovered(node.Name)
 				var capabilities model.NodeHello
 				if json.Unmarshal(envelope.Payload, &capabilities) == nil {
 					upgradeSupported = upgradeSupported || (node.BinDir != "" && slices.Contains(capabilities.Caps, model.UpgradeV1))

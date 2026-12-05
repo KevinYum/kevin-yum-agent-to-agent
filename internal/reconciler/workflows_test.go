@@ -114,6 +114,9 @@ func (harness *workflowHarness) tick() {
 	harness.test.Helper()
 	harness.write(func(transaction *store.Tx) error {
 		var jobs []job
+		if err := harness.control.controls(transaction, &jobs); err != nil {
+			return err
+		}
 		return harness.control.reconcile(transaction, map[string]model.NodeStatus{"mac": {State: model.Ready}}, &jobs)
 	})
 }
