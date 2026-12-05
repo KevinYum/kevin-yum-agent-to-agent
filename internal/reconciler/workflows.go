@@ -521,7 +521,47 @@ func (reconciler *Reconciler) settleWorkflowTurn(transaction *store.Tx, turn mod
 			}
 		}
 	}
-	return saveWorkflow(transaction, wf)
+	if err := saveWorkflow(transaction, wf); err != nil {
+		return err
+	}
+	if state.Status == model.NodeDone {
+		return ensureFinalGateCompletionReceipt(transaction, wf, turn)
+	}
+	return nil
+}
+
+func soleWaitingFinalGate(wf model.Workflow) (model.WorkflowNode, bool) {
+	if wf.Archived || wf.Spec.Checkpoint || wf.State.PendingRevision != nil ||
+		workflow.DeriveStatus(wf.Spec, wf.State) != model.WorkflowWaitingGate {
+		return model.WorkflowNode{}, false
+	}
+	var gate model.WorkflowNode
+	for _, node := range wf.Spec.Nodes {
+		state := wf.State.Nodes[node.ID]
+		if workflow.Complete(state) {
+			continue
+		}
+		if gate.ID != "" || state.Status != model.NodeWaitingGate || !node.HumanGate {
+			return model.WorkflowNode{}, false
+		}
+		gate = node
+	}
+	return gate, gate.ID != ""
+}
+
+func ensureFinalGateCompletionReceipt(transaction *store.Tx, wf model.Workflow, turn model.Turn) error {
+	gate, ok := soleWaitingFinalGate(wf)
+	if !ok {
+		return nil
+	}
+	solve, err := transaction.SolveState(wf.RoomID)
+	// PutOutbox records SolveState atomically, so this also deduplicates unsent cards.
+	if err != nil || solve.Solved || solve.OutboxID != "" {
+		return err
+	}
+	// The finishing branch may already have its own milestone reply.
+	turn.TurnID += ":final_gate"
+	return workflowCard(transaction, turn, "done", gate.Title, wf.State.Nodes[gate.ID].LastSummary)
 }
 
 func workflowCompletionSummary(wf model.Workflow) string {

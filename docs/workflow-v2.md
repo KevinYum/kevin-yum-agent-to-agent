@@ -45,7 +45,7 @@ a2a ctl workflow revise --room demo --discard
 
 - Done、Running、Failed、Skipped 或有 ActiveTurnID 的节点必须保留原定义；waiting_gate 的定义与结果也保留。只调整 Pending 节点，可新增、改写、换依赖或删除。整图仍须满足 128 节点、无环、有效引用与严格上游 retry_to 规则。
 - 提案只暂停被改动、删除及其下游中当前 Pending 的节点；无关分支继续。紫色预览卡含候选 DAG 和增改删摘要；置顶仍展示已确认的图，进度卡注明待确认修订。
-- `/approve` 优先处理待确认修订，并重新检查最新执行状态；如指定 `--step`，必须与提案的 `--approve-gate` 相同。候选图、节点状态、版本号和可选 `--approve-gate` 在同一事务生效；指定门必须仍处于 waiting_gate。已经开始或结束的节点若被提案改动，拒绝确认并保留原图。修订生效先作废旧验收回执；同时放行非 checkpoint 阶段的最终门时直接完成验收，不重复发绿卡。
+- `/approve` 优先处理待确认修订，并重新检查最新执行状态；如指定 `--step`，必须与提案的 `--approve-gate` 相同。候选图、节点状态、版本号和可选 `--approve-gate` 在同一事务生效；指定门必须仍处于 waiting_gate。已经开始或结束的节点若被提案改动，拒绝确认并保留原图。修订生效先作废旧验收回执；同时放行非 checkpoint 阶段的最终门时直接完成验收，不重复发绿卡。若最终门仍在等待，等其他分支全部完成后仅补发一张新的验收绿卡，不自动放行；旧卡失效，新卡可用 👍 或 `/solved` 验收。
 - 未变节点的状态与 ActiveTurnID 原样保留，版本增加不影响原运行任务交回结果。确认后两张置顶卡直接替换为新图，不叠加旧版本。提案待确认期间不完成阶段、不验收、不进入下一阶段；取消提案即释放暂停。
 - Revision/PendingRevision 保存在 `state_json`，提案与历史分别记录到 `workflow_rev:<room>:<wf>`、`workflow_rev_history:<room>:<wf>`；确认或取消后清除提案记录，历史只保留最近 20 条，确认追加 `WorkflowRevised` 事件。保持 Schema 8，无新迁移。
 

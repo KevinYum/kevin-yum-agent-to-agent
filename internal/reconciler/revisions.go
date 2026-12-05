@@ -139,6 +139,9 @@ func finishRevision(transaction *store.Tx, wf model.Workflow, approvedGate bool)
 	if err := transaction.PutWorkflow(wf); err != nil {
 		return err
 	}
+	if !done {
+		return ensureFinalGateCompletionReceipt(transaction, wf, model.Turn{RoomID: wf.RoomID, TurnID: uuid.NewString()})
+	}
 	if done && approvedGate && !wf.Spec.Checkpoint {
 		return acceptSolved(transaction, wf.RoomID, "", "approve")
 	}
