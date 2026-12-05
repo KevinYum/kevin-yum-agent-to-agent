@@ -137,11 +137,6 @@ function render(state) {
     const panel = element('article', 'panel');
     const header = element('div', 'spread');
     header.append(element('h3', '', task.slug), pill(task.status, task.status === 'active' ? 'good' : task.status === 'paused' ? 'warn' : ''));
-    if (task.workflow) {
-      const workflow = task.workflow;
-      header.append(pill(workflow.template + ' ' + workflow.done + '/' + workflow.total + ' · ' + workflow.status,
-        workflow.status === 'done' ? 'good' : workflow.status === 'failed' || workflow.status === 'waiting_gate' ? 'warn' : ''));
-    }
     const fields = element('div', 'fields');
     fields.append(field('COORDINATOR MODEL', task.coordinator_model), field('WORKERS', task.worker_count),
       field('ACTIVE TURNS', task.active_turns), field('LAST EVENT', task.last_event_at ? date(task.last_event_at * 1000) : 'N/A'));

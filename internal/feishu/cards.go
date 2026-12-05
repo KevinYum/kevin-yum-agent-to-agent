@@ -51,7 +51,11 @@ func NewCards(database *store.Store, bot *Bot) *Cards {
 		Debounce: 3 * time.Second, MaxWait: 10 * time.Second, pending: make(map[string]cardUpdate), wake: make(chan struct{}, 1)}
 }
 
-func (cards *Cards) Request(roomID, title, body, color string, now time.Time, buttons ...Button) {
+func (cards *Cards) Request(roomID, title, body string, now time.Time, buttons ...Button) {
+	cards.RequestWithColor(roomID, title, body, "blue", now, buttons...)
+}
+
+func (cards *Cards) RequestWithColor(roomID, title, body, color string, now time.Time, buttons ...Button) {
 	cards.mu.Lock()
 	defer cards.mu.Unlock()
 	update := cards.pending[roomID]
@@ -102,7 +106,7 @@ func (cards *Cards) Run(ctx context.Context) {
 		}
 		cards.mu.Unlock()
 		for id, update := range batch {
-			err := cards.Update(ctx, id, update.title, update.body, update.color, time.Now(), update.buttons...)
+			err := cards.UpdateWithColor(ctx, id, update.title, update.body, update.color, time.Now(), update.buttons...)
 			cards.mu.Lock()
 			current := cards.pending[id]
 			if err != nil {
@@ -137,7 +141,11 @@ func (cards *Cards) call(ctx context.Context, method, path string, body any) err
 	return err
 }
 
-func (cards *Cards) Update(ctx context.Context, roomID, title, body, color string, now time.Time, buttons ...Button) error {
+func (cards *Cards) Update(ctx context.Context, roomID, title, body string, now time.Time, buttons ...Button) error {
+	return cards.UpdateWithColor(ctx, roomID, title, body, "blue", now, buttons...)
+}
+
+func (cards *Cards) UpdateWithColor(ctx context.Context, roomID, title, body, color string, now time.Time, buttons ...Button) error {
 	var receipt cardReceipt
 	room, err := cards.Store.Room(ctx, roomID)
 	if err != nil {
@@ -240,7 +248,7 @@ func (cards *Cards) Update(ctx context.Context, roomID, title, body, color strin
 		}
 	}
 	if receipt.Hash != hash {
-		return cards.Update(ctx, roomID, title, body, color, now, buttons...)
+		return cards.UpdateWithColor(ctx, roomID, title, body, color, now, buttons...)
 	}
 	return nil
 }

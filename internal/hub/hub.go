@@ -368,7 +368,7 @@ FROM model_health WHERE hour>=?`, time.Now().Add(-24*time.Hour).Unix()/3600*3600
 			hasWorkflow := false
 			var buttons []feishu.Button
 			if room.Kind == "concierge" {
-				title, body = "🌐 全局控制台", global+health
+				title, body = "🌐 A2A 全局控制台", global+health
 				if hub.Config.ConsoleURL != "" {
 					buttons = append(buttons, feishu.Button{Text: "🖥️ 打开实时控制台", URL: hub.Config.ConsoleURL})
 				}
@@ -397,7 +397,7 @@ FROM model_health WHERE hour>=?`, time.Now().Add(-24*time.Hour).Unix()/3600*3600
 						turn.Reason, feishu.FormatBeijingTime(time.UnixMilli(turn.CreatedAt)))
 				}
 			}
-			hub.Cards.Request(room.RoomID, title, strings.TrimSpace(body), color, time.Now(), buttons...)
+			hub.Cards.RequestWithColor(room.RoomID, title, strings.TrimSpace(body), color, time.Now(), buttons...)
 		}
 	}
 }

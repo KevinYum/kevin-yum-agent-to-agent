@@ -58,6 +58,10 @@ if [ ! -f "$TMPDIR/first-failure" ]; then
   printf 'trial transient error\\n' >&2
   exit 1
 fi
+if [ -f "$TMPDIR/hang-worker" ]; then
+  touch "$TMPDIR/worker-started"
+  while :; do sleep 1; done
+fi
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "-o" ]; then shift; output="$1"; fi
   shift
@@ -151,11 +155,35 @@ printf '%s\\n' '{"type":"thread.started","thread_id":"trial-codex"}' '{"type":"t
         ctl("workflow", "approve", "--room", "trial", "--step", "verify")
         final = ctl("workflow", "show", "--room", "trial")
         assert final["status"] == "done", final
+        for selector in ("--turn-id", "--role"):
+            (ROOT / "hang-worker").touch()
+            ctl("workflow", "retry", "--room", "trial", "--step", "implement")
+            running = wait_step("implement", "running")
+            deadline = time.monotonic() + 20
+            while not (ROOT / "worker-started").exists():
+                if time.monotonic() > deadline:
+                    raise RuntimeError("fake long-running Worker did not start")
+                time.sleep(0.1)
+            target = running["state"]["nodes"]["implement"]["active_turn_id"] if selector == "--turn-id" else "worker-coder"
+            ctl("turn", "cancel", "--room", "trial", selector, target, "--text", "trial confirmed hang")
+            stopped = wait_step("implement", "failed")
+            assert "cancelled by operator/auditor" in stopped["state"]["nodes"]["implement"]["last_error"], stopped
+            assert stopped["state"]["nodes"]["implement"]["attempts"] == 0, stopped
+            time.sleep(0.2)
+            assert ctl("workflow", "show", "--room", "trial")["state"]["nodes"]["implement"]["status"] == "failed"
+            (ROOT / "hang-worker").unlink()
+            (ROOT / "worker-started").unlink()
+            ctl("workflow", "retry", "--room", "trial", "--step", "implement")
+            wait_step("verify", "waiting_gate")
+            ctl("workflow", "approve", "--room", "trial", "--step", "verify")
+        final = ctl("workflow", "show", "--room", "trial")
+        assert final["status"] == "done", final
         print(json.dumps({
             "status": "PASS",
             "flow": "draft -> design gate -> Codex failure/retry -> verify gate -> done -> explicit retry -> verify gate -> done",
             "workflow": final["status"],
             "implementation_total_attempts": final["state"]["nodes"]["implement"]["total_attempts"],
+            "explicit_cancel": "PASS: running Codex cancelled by turn-id and role; no auto-restart; /retry recovered both",
             "network": "private loopback only; Feishu offline",
         }, ensure_ascii=False))
     finally:

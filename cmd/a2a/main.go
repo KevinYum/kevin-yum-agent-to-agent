@@ -46,7 +46,7 @@ func run() error {
 	case "ctl":
 		err = runCtl(ctx, os.Args[2:])
 	case "--help", "-h":
-		fmt.Println("a2a hub --config PATH\na2a node --hub-url URL --node-id mac|boe-cn --token TOKEN --state-dir PATH [--cert-sha256 SHA256]\na2a ctl [--socket PATH] hub|room|role|workflow|say|dispatch|timer|artifact|migrate-v1|feishu-probe")
+		fmt.Println("a2a hub --config PATH\na2a node --hub-url URL --node-id mac|boe-cn --token TOKEN --state-dir PATH [--cert-sha256 SHA256]\na2a ctl [--socket PATH] hub|room|role|workflow|turn|say|dispatch|timer|artifact|migrate-v1|feishu-probe")
 	default:
 		err = errors.New("unknown subcommand")
 	}
@@ -151,7 +151,7 @@ func runCtl(ctx context.Context, args []string) error {
 	operation := args[0]
 	args = args[1:]
 	switch operation {
-	case "hub", "room", "role", "timer", "artifact", "workflow":
+	case "hub", "room", "role", "timer", "artifact", "workflow", "turn":
 		if len(args) == 0 {
 			return errors.New("missing action")
 		}
@@ -161,6 +161,10 @@ func runCtl(ctx context.Context, args []string) error {
 		return probe(ctx, args)
 	}
 	command := hub.Command{Operation: operation}
+	defaultRole, defaultTurn := "coordinator", os.Getenv("A2A_TURN_ID")
+	if operation == "turn cancel" {
+		defaultRole, defaultTurn = "", ""
+	}
 	flags := flag.NewFlagSet(operation, flag.ContinueOnError)
 	flags.StringVar(&command.Template, "template", "", "dev-ship, batch-case, quick-fix or none")
 	flags.StringVar(&command.Step, "step", "", "Workflow step ID")
@@ -172,7 +176,7 @@ func runCtl(ctx context.Context, args []string) error {
 	flags.StringVar(&command.Room.ChatID, "chat-id", "", "Existing Feishu chat ID")
 	flags.StringVar(&command.Room.Kind, "kind", "task", "task or concierge")
 	flags.BoolVar(&command.Room.Persistent, "persistent", false, "Protect room from close")
-	flags.StringVar(&command.Agent.RoleID, "role", "coordinator", "Role ID")
+	flags.StringVar(&command.Agent.RoleID, "role", defaultRole, "Role ID")
 	flags.StringVar(&command.Agent.Node, "node", "", "Node name")
 	flags.StringVar(&command.Agent.Runner, "runner", "", "agy, codex or claude")
 	flags.StringVar(&command.Agent.Model, "model", "", "Model")
@@ -180,7 +184,7 @@ func runCtl(ctx context.Context, args []string) error {
 	flags.StringVar(&command.Agent.Workdir, "workdir", "", "Node-local working directory")
 	flags.StringVar(&command.Agent.Playbook, "playbook", "", "Role playbook")
 	flags.BoolVar(&command.Agent.Readonly, "readonly", false, "Allow shared workdir")
-	flags.StringVar(&command.TurnID, "turn-id", os.Getenv("A2A_TURN_ID"), "Calling turn for dispatch or deferred restart")
+	flags.StringVar(&command.TurnID, "turn-id", defaultTurn, "Calling turn, or target turn for turn cancel")
 	flags.StringVar(&command.MessageID, "message-id", "", "Stable retry ID for say")
 	flags.StringVar(&command.Text, "text", "", "Message or timer prompt")
 	flags.StringVar(&command.Path, "path", "", "Artifact or v1 tasks path")
@@ -193,6 +197,9 @@ func runCtl(ctx context.Context, args []string) error {
 	root := flags.String("state-dir", "tasks", "Local artifact cache directory")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if operation == "turn cancel" && (command.Room.RoomID == "" || (command.TurnID == "") == (command.Agent.RoleID == "")) {
+		return errors.New("turn cancel requires --room and exactly one of --turn-id or --role")
 	}
 	if command.Path == "" && len(flags.Args()) == 1 {
 		command.Path = flags.Args()[0]

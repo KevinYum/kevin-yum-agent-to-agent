@@ -535,7 +535,7 @@ func TestCoordinatorGuideAndMultipleNextTargets(t *testing.T) {
 	for range 2 {
 		child := nextStart(t, peer)
 		seen[child.Agent.RoleID] = true
-		if child.TimeoutSeconds != 1800 || child.Prompt != "" || child.AdminSocket != "" {
+		if child.TimeoutSeconds != 0 || child.Prompt != "" || child.AdminSocket != "" {
 			t.Fatal(child)
 		}
 	}

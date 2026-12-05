@@ -102,6 +102,24 @@ func TestCLIAdminCommandsUseOnlyUnixSocket(t *testing.T) {
 	t.Setenv("A2A_ADMIN_SOCKET", socket)
 	t.Setenv("A2A_ROOM_ID", "env-room")
 	t.Setenv("A2A_TURN_ID", "env-turn")
+	for _, selector := range [][]string{{"--turn-id", "target-turn"}, {"--role", "worker-coder"}} {
+		args := append([]string{"turn", "cancel", "--text", "hung"}, selector...)
+		if err := runCtl(context.Background(), args); err != nil {
+			t.Fatal(err)
+		}
+		command := <-received
+		if command.Operation != "turn cancel" || command.Room.RoomID != "env-room" || command.Text != "hung" ||
+			(selector[0] == "--role" && (command.TurnID != "" || command.Agent.RoleID != "worker-coder")) ||
+			(selector[0] == "--turn-id" && (command.TurnID != "target-turn" || command.Agent.RoleID != "")) {
+			t.Fatal("caller environment became cancellation target", command)
+		}
+	}
+	for _, args := range [][]string{{"turn", "cancel"}, {"turn", "cancel", "--turn-id", "target", "--role", "worker"},
+		{"turn", "cancel", "--room", "", "--turn-id", "target"}} {
+		if err := runCtl(context.Background(), args); err == nil {
+			t.Fatal("invalid cancellation selectors accepted", args)
+		}
+	}
 	for _, test := range []struct {
 		args                    []string
 		runner, model, provider string

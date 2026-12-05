@@ -84,7 +84,7 @@ a2a ctl artifact publish --room "$A2A_ROOM_ID" --file report.md
 
 子进程接收 `A2A_ADMIN_SOCKET / A2A_ROOM_ID / A2A_ROLE_ID / A2A_TURN_ID`，不继承节点令牌与飞书密钥。Unix socket 必须在执行节点可访问。`dispatch` 从当前 Turn 继承 CauseID / ParentTurnID；外部调用无 Turn 时建立新 CauseID，不允许 Coordinator 自派发。Coordinator 首次会话带精简操作引导，自由聊天回复中的独立 `NEXT_TARGET: @worker-dev` 行会被剥离并派发（支持多个目标），控制行之外无正文时发送确认卡。
 
-Coordinator / Worker 单轮硬超时分别为 900 / 1800 秒，超时清理进程组并上报 `turn_timeout`；主动取消仍为 `Interrupted / cancelled`。恢复会话失效时清空会话，下一轮重新建立、不当轮自动重试。自由派单 Worker 的终态通过 `[WORKER_RESULT] role=… phase=… reason=…` 回传 Coordinator；暂停房间保留待处理回调，关闭房间不再启动新轮次。失败红卡携带角色、阶段、Turn 与 stderr 末行摘要，Coordinator 失败时提示重试或 `/new`。
+Coordinator 单轮硬超时为 900 秒；Worker 无固定硬超时，默认每 20 分钟软巡检（`A2A_WORKER_CHECK_INTERVAL`，`<=0` 关闭），优先唤醒 worker-auditor，否则 Coordinator。巡检只检查进展，确认卡死才用 `a2a ctl turn cancel --room <id> --turn-id <id>`（或 `--role <role>`、群内 `/cancel <role>`）显式取消；DAG 节点停在失败，需 `/retry` 或 `/skip`，不会自动循环重启。详见 [工作流执行与恢复](docs/workflow-v2.md)。恢复会话失效时清空会话，下一轮重新建立、不当轮自动重试。自由派单 Worker 的终态通过 `[WORKER_RESULT] role=… phase=… reason=…` 回传 Coordinator；暂停房间保留待处理回调，关闭房间不再启动新轮次。失败红卡携带角色、阶段、Turn 与 stderr 末行摘要，Coordinator 失败时提示重试或 `/new`。
 
 ### 标准任务工作流（RFC-002 v2.1）
 

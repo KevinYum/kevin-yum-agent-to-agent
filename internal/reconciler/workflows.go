@@ -139,6 +139,7 @@ func WorkflowControl(transaction *store.Tx, roomID, action, step, reason string)
 			}
 			if err == nil {
 				blocked, err := transaction.Turns(`WHERE room_id=? AND role_id=? AND session_epoch=? AND phase='Interrupted'
+AND reason!='operator_cancelled' AND reason NOT GLOB 'operator_cancelled: *'
 AND (reason='Unknown' OR json_extract(result_json,'$.input_evidence')='Unknown')`, roomID, node.Role, agent.SessionEpoch)
 				if err != nil {
 					return "", err
@@ -420,7 +421,10 @@ func (reconciler *Reconciler) settleWorkflowTurn(transaction *store.Tx, turn mod
 			return err
 		}
 	default:
-		if result.InputEvidence == "Unknown" {
+		if operatorCancelled(result.Reason) {
+			state.Status = model.NodeFailed
+			state.LastError = result.Reason + "; cancelled by operator/auditor; use /retry " + node.ID + " or /skip " + node.ID
+		} else if result.InputEvidence == "Unknown" {
 			state.Status = model.NodeFailed
 			state.LastError = result.Reason + " (unknown execution; run /new then /retry " + node.ID + ")"
 			if err := notice(transaction, turn.RoomID, turn.TurnID, "alert", "error", map[string]string{

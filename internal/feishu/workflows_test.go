@@ -88,7 +88,7 @@ func TestWorkflowOutboxAndPinnedColorSizeThroughTransport(t *testing.T) {
 	cards.Limiter = rate.NewLimiter(rate.Inf, 1)
 	now := time.Now()
 	for _, color := range []string{"blue", "purple", "purple"} {
-		if err := cards.Update(ctx, "room", "📋 任务看板 · test", "same", color, now); err != nil {
+		if err := cards.UpdateWithColor(ctx, "room", "📋 任务看板 · test", "same", color, now); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -99,18 +99,18 @@ func TestWorkflowOutboxAndPinnedColorSizeThroughTransport(t *testing.T) {
 	if raw = <-received; !strings.Contains(raw, `"template":"purple"`) {
 		t.Fatal(raw)
 	}
-	cards.Request("room", "title", "body", "blue", now)
+	cards.RequestWithColor("room", "title", "body", "blue", now)
 	cards.mu.Lock()
 	update := cards.pending["room"]
 	update.dirty = false
 	cards.pending["room"] = update
 	cards.mu.Unlock()
-	cards.Request("room", "title", "body", "red", now.Add(time.Second))
+	cards.RequestWithColor("room", "title", "body", "red", now.Add(time.Second))
 	if !cards.pending["room"].dirty || cards.pending["room"].color != "red" {
 		t.Fatal("color equality ignored")
 	}
 	large := "任务看板 · active (1/32)\n**状态**：active\n✅ 1 已完成\n🔄 build\n🙋 review\n❌ failed\n" + strings.Repeat("<&字", 20000)
-	if err := cards.Update(ctx, "room", "📋 任务看板 · test", large, "red", now); err != nil {
+	if err := cards.UpdateWithColor(ctx, "room", "📋 任务看板 · test", large, "red", now); err != nil {
 		t.Fatal(err)
 	}
 	raw = <-received

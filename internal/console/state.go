@@ -3,12 +3,10 @@ package console
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"os"
 	"time"
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
-	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/workflow"
 )
 
 type Snapshot struct {
@@ -25,23 +23,15 @@ type Snapshot struct {
 }
 
 type Task struct {
-	Workflow         *WorkflowSummary `json:"workflow,omitempty"`
-	RoomID           string           `json:"room_id"`
-	Slug             string           `json:"slug"`
-	Kind             string           `json:"kind"`
-	Status           string           `json:"status"`
-	Persistent       bool             `json:"persistent"`
-	CoordinatorModel string           `json:"coordinator_model"`
-	WorkerCount      int              `json:"worker_count"`
-	ActiveTurns      int              `json:"active_turns"`
-	LastEventAt      int64            `json:"last_event_at"`
-}
-
-type WorkflowSummary struct {
-	Template string               `json:"template"`
-	Status   model.WorkflowStatus `json:"status"`
-	Done     int                  `json:"done"`
-	Total    int                  `json:"total"`
+	RoomID           string `json:"room_id"`
+	Slug             string `json:"slug"`
+	Kind             string `json:"kind"`
+	Status           string `json:"status"`
+	Persistent       bool   `json:"persistent"`
+	CoordinatorModel string `json:"coordinator_model"`
+	WorkerCount      int    `json:"worker_count"`
+	ActiveTurns      int    `json:"active_turns"`
+	LastEventAt      int64  `json:"last_event_at"`
 }
 
 type AgentView struct {
@@ -265,29 +255,9 @@ FROM model_health WHERE hour>=? AND hour<=? GROUP BY runner,provider,model ORDER
 	if err != nil {
 		return state, err
 	}
-	workflows := make(map[string]*WorkflowSummary)
-	err = readRows(ctx, transaction, "SELECT room_id,template,spec_json,state_json FROM workflows", func(rows *sql.Rows) error {
-		var wf model.Workflow
-		var spec, execution string
-		if err := rows.Scan(&wf.RoomID, &wf.Template, &spec, &execution); err != nil {
-			return err
-		}
-		if err := json.Unmarshal([]byte(spec), &wf.Spec); err != nil {
-			return err
-		}
-		if err := json.Unmarshal([]byte(execution), &wf.State); err != nil {
-			return err
-		}
-		done, total := workflow.Progress(wf)
-		workflows[wf.RoomID] = &WorkflowSummary{Template: wf.Template, Status: workflow.DeriveStatus(wf.Spec, wf.State), Done: done, Total: total}
-		return nil
-	})
-	if err != nil {
-		return state, err
-	}
 	for _, room := range state.Rooms {
 		task := Task{RoomID: room.ID, Slug: room.Slug, Kind: room.Kind, Status: room.Status,
-			Persistent: room.Persistent, LastEventAt: lastEvents[room.ID], Workflow: workflows[room.ID]}
+			Persistent: room.Persistent, LastEventAt: lastEvents[room.ID]}
 		for _, role := range room.Roles {
 			view := AgentView{RoomID: room.ID, TaskSlug: room.Slug, Role: role}
 			if role.roleType == "coordinator" {

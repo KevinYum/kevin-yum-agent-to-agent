@@ -38,15 +38,16 @@ type job struct {
 }
 
 type Reconciler struct {
-	Store        *store.Store
-	Broker       *broker.Broker
-	OwnerOpenID  string
-	AdminSocket  string
-	Budget       int
-	RestartReady chan struct{}
-	requests     chan request
-	wake         chan struct{}
-	stopped      chan struct{}
+	Store               *store.Store
+	Broker              *broker.Broker
+	OwnerOpenID         string
+	AdminSocket         string
+	Budget              int
+	WorkerCheckInterval time.Duration
+	RestartReady        chan struct{}
+	requests            chan request
+	wake                chan struct{}
+	stopped             chan struct{}
 }
 
 func defaultBudget() int {
@@ -60,7 +61,8 @@ func defaultBudget() int {
 
 func New(database *store.Store, transport *broker.Broker, owner string) *Reconciler {
 	reconciler := &Reconciler{Store: database, Broker: transport, OwnerOpenID: owner, Budget: defaultBudget(),
-		RestartReady: make(chan struct{}, 1), requests: make(chan request, 128), wake: make(chan struct{}, 1), stopped: make(chan struct{})}
+		WorkerCheckInterval: defaultWorkerCheckInterval(),
+		RestartReady:        make(chan struct{}, 1), requests: make(chan request, 128), wake: make(chan struct{}, 1), stopped: make(chan struct{})}
 	transport.Handle = reconciler.Handle
 	transport.Changed = reconciler.Wake
 	return reconciler
@@ -98,6 +100,10 @@ func (reconciler *Reconciler) Ingest(ctx context.Context, event model.InboxEvent
 
 func (reconciler *Reconciler) Dispatch(ctx context.Context, turn model.Turn) error {
 	return reconciler.call(ctx, request{kind: "dispatch", turn: turn})
+}
+
+func (reconciler *Reconciler) Cancel(ctx context.Context, roomID, turnID, roleID, reason string) error {
+	return reconciler.call(ctx, request{kind: "cancel", turn: model.Turn{RoomID: roomID, TurnID: turnID, RoleID: roleID, Reason: reason}})
 }
 
 func (reconciler *Reconciler) Tick(ctx context.Context) error {
@@ -271,6 +277,8 @@ func (reconciler *Reconciler) apply(transaction *store.Tx, input request, jobs *
 		}
 	case "dispatch":
 		return reconciler.dispatch(transaction, input.turn)
+	case "cancel":
+		return reconciler.cancelRequestedTurn(transaction, input.turn, jobs)
 	case "restart":
 		if input.turn.TurnID == "" {
 			return transaction.SetMeta("pending_restart", "ready")
@@ -562,6 +570,13 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 	if turn.Result != nil {
 		return nil
 	}
+	cancelReason, err := transaction.Meta("turn_cancel_reason:" + turn.TurnID)
+	if err != nil {
+		return err
+	}
+	if err := clearWorkerMarkers(transaction, turn.TurnID); err != nil {
+		return err
+	}
 	agent, err := transaction.Agent(turn.RoomID, turn.RoleID)
 	if err != nil {
 		return err
@@ -569,6 +584,9 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 	if result.SessionEpoch != agent.SessionEpoch {
 		stale := model.Result{TurnID: turn.TurnID, SessionEpoch: turn.SessionEpoch,
 			Phase: model.Interrupted, Reason: "stale_epoch", InputEvidence: "Exact"}
+		if cancelReason != "" {
+			stale.Reason = operatorCancelReason(cancelReason)
+		}
 		if _, err := transaction.Settle(stale); err != nil {
 			return err
 		}
@@ -583,7 +601,10 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 			return errors.New("invalid committed input cursor")
 		}
 	}
-	unknown := result.Phase == model.Interrupted && result.InputEvidence == "Unknown"
+	if result.Phase == model.Interrupted && cancelReason != "" {
+		result.Reason = operatorCancelReason(cancelReason)
+	}
+	unknown := result.Phase == model.Interrupted && result.InputEvidence == "Unknown" && !operatorCancelled(result.Reason)
 	result.Health.Error = result.Phase == model.Failed
 	result.Health.Interrupted = result.Phase == model.Interrupted
 	changed, err := transaction.Settle(result)
@@ -615,7 +636,7 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 	if err := transaction.InputState(result.CommittedInputIDs, "committed", turn.TurnID); err != nil {
 		return err
 	}
-	if result.Phase != model.Interrupted {
+	if result.Phase != model.Interrupted || operatorCancelled(result.Reason) {
 		if err := transaction.InputState(turn.InputIDs, "superseded", turn.TurnID); err != nil {
 			return err
 		}
@@ -773,6 +794,9 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 	if err := reconciler.reconcileWorkflows(transaction, jobs); err != nil {
 		return err
 	}
+	if err := reconciler.checkLongRunningWorkers(transaction, time.Now()); err != nil {
+		return err
+	}
 	turns, err := transaction.Turns("WHERE phase='Queued'")
 	if err != nil {
 		return err
@@ -816,9 +840,11 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 				turn.Phase, turn.Reason = model.Running, "dispatching"
 				turn.Request = &model.Start{TurnID: turn.TurnID, SessionEpoch: turn.SessionEpoch,
 					Agent: agent, Prompt: turn.Prompt, InputIDs: turn.InputIDs,
-					TimeoutSeconds: 1800}
-				if agent.RoleType == "coordinator" {
+					TimeoutSeconds: 0}
+				if agent.RoleType == "coordinator" || strings.HasPrefix(turn.CauseID, "long_check:") {
 					turn.Request.AdminSocket = reconciler.AdminSocket
+				}
+				if agent.RoleType == "coordinator" {
 					turn.Request.TimeoutSeconds = 900
 					if agent.SessionID == "" {
 						turn.Request.Prompt = coordinatorGuide + "\n\n" + turn.Prompt
@@ -848,7 +874,7 @@ const coordinatorGuide = `你是唯一向用户发声的角色；收到指令先
 [WORKFLOW_NODE] 验收需打回时用 NODE_RETRY: <上游step> <原因>；工作流轮次不要使用 NEXT_TARGET 或自行派单。
 fork worker 用 a2a ctl role attach --role worker-<name> --workdir <dir>；异步派单用 a2a ctl dispatch --role worker-<name> --text "..."，或回复末尾独立行 NEXT_TARGET: @worker-<name>。
 独立子任务群用 a2a ctl room create --room-id t_<id> --slug "<name>" --workdir <dir>。
-自由派单 Worker 完工或失败后，Hub 会自动以 [WORKER_RESULT] 唤醒你汇总回复用户。
+自由派单 Worker 完工或失败后以 [WORKER_RESULT] 唤醒你；[LONG_RUNNING_TURN] 只检查进展，确认卡死才用 a2a ctl turn cancel --room <room> --turn-id <turn>，不可因耗时长盲杀。
 长报告用 a2a ctl artifact publish --room "$A2A_ROOM_ID" --file <md> 发布飞书云文档；Hub 重启一律由总控群统一统筹，子任务群调用 a2a ctl hub restart --text "<原因>" 将自动转交总控群处理。`
 
 func (reconciler *Reconciler) mergeInputs(transaction *store.Tx, jobs *[]job) error {

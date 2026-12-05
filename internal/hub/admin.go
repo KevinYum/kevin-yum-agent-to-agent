@@ -302,6 +302,9 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 		return hub.MigrateV1(ctx, command.Path)
 	case "workflow show", "workflow set", "workflow activate", "workflow approve", "workflow retry", "workflow skip":
 		return hub.workflowCommand(ctx, command)
+	case "turn cancel":
+		err := hub.Reconciler.Cancel(ctx, command.Room.RoomID, command.TurnID, command.Agent.RoleID, command.Text)
+		return map[string]bool{"ok": err == nil}, err
 	default:
 		return nil, fmt.Errorf("unknown operation %q", command.Operation)
 	}

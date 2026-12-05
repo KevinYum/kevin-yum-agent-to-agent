@@ -36,9 +36,22 @@ a2a ctl workflow skip --room demo --step implement
 - 自动派发最多 1000 轮，同一 CauseID 达限明确失败并红卡告警。缺角色不失败，显示 `waiting_role`，挂载后继续。
 - 工作流轮次不走 `NEXT_TARGET` 或旧 `[WORKER_RESULT]` 回调；自由聊天与 DAG 队列隔离，不因 `TASK_STATE` 暂停工作流房间。临时人类 Coordinator 轮次附 `[WORKFLOW_STATE]`。
 
+### 长轮次巡检与显式取消
+
+Worker 无固定墙钟超时，Coordinator 仍为 900 秒。Hub 默认每 20 分钟软阈值检查运行中的 Worker；环境变量 `A2A_WORKER_CHECK_INTERVAL` 用 Go duration（例如 `30m`），`<=0` 关闭，非法值回退默认值。实际触发随 Hub 的事件/分钟 tick，不保证精确到秒。
+
+计时始于 `TurnStarted`（缺事件时回退创建时间）。仅 active 房间参与，取消中的轮次不巡检；同一时间桶最多一次，已有排队/运行中的巡检不叠加。优先唤醒同房间启用的 `worker-auditor`（不自检），否则 Coordinator。`[LONG_RUNNING_TURN]` 是独立 timer 轮次，不绑定 DAG；只要求检查日志/产物/进程是否仍有进展，绝不按耗时自动杀进程。
+
+```bash
+a2a ctl turn cancel --room demo --turn-id <turn> --text "确认无进展且进程卡死"
+a2a ctl turn cancel --room demo --role worker-coder
+```
+
+`--turn-id` 与 `--role` 二选一；按角色优先选择运行轮次，否则最早排队轮次，拒绝关闭房间和无活跃轮次。取消命令不会把环境变量 `A2A_TURN_ID` 中的调用者当成目标。群内等价命令 `/cancel <role> [原因]` 返回灰色回执。排队轮次本地终止；运行轮次发送取消并等待 Node 终态确认。显式取消的 DAG 节点失败且不自动重启、不扣尝试次数，用 `/retry <step>` 或 `/skip <step>` 恢复；Node 已确认终止的显式取消即使输入证据为 Unknown 也可直接重试。普通 `Interrupted/Unknown` 仍要求 `/new`。`/pause` 与 `/new` 的已知中断仍回到 Pending，不当作显式取消。
+
 ## 看板与卡片
 
-任务置顶 `📋 任务看板 · <slug>` 实时显示 DAG、排队/运行、重试次数、依赖与手动暂停；超过 10 个节点折叠已完成项，序列化超过 24 KB 自动转紧凑看板。总控保留 `🌐 全局控制台` 与实时控制台按钮。Web Tasks 展示模板、完成数和工作流状态。
+任务置顶 `📋 任务看板 · <slug>` 实时显示 DAG、排队/运行、重试次数、依赖与手动暂停；超过 10 个节点折叠已完成项，序列化超过 24 KB 自动转紧凑看板。总控保留 `🌐 A2A 全局控制台` 与实时控制台按钮。Web Console、Runner 与总控置顶展示由并行分支维护，本分支不修改其基线。
 
 回复指令行 `CARD_TITLE:`（最多 24 字）、`TASK_STATE:`、`NODE_RETRY:`、`NEXT_TARGET:` 不出现在正文。异常红、系统回执灰、待拍板紫、完成待验收绿、进展青、总控/Coordinator 默认蓝；Worker 默认静默，仅更新置顶卡。所有卡片带去 Markdown/@ 的 60 字内会话摘要，完成终门只发一次绿卡，批准时只发灰色回执。
 
@@ -54,4 +67,4 @@ bash scripts/ci.sh
 python3 scripts/workflow_trial.py
 ```
 
-试验固定使用 `/tmp/a2a-wf-trial`，拒绝覆盖已有目录，构建当前分支二进制，启动私有 loopback Hub/Node 与假 agy/Codex，走设计门、自动重试、验收、显式重试，最后停止试验进程并清理目录。全程 `offline: true`，不连接飞书。
+试验固定使用 `/tmp/a2a-wf-trial`，拒绝覆盖已有目录，构建当前分支二进制，启动私有 loopback Hub/Node 与假 agy/Codex，走设计门、自动重试、验收、显式重试，以及按 turn-id / role 取消模拟卡死的 Codex、验证不自动重启再手动恢复，最后停止试验进程并清理目录。全程 `offline: true`，不连接飞书。

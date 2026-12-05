@@ -17,34 +17,7 @@ import (
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
-	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/workflow"
 )
-
-func TestWorkflowTaskSummary(t *testing.T) {
-	view, database := setup(t, "")
-	spec, _ := workflow.Template("dev-ship")
-	wf, _ := workflow.New("paused", spec)
-	wf.State.Activated = true
-	wf.State.Nodes["design"].Status = model.NodeDone
-	if err := database.Write(context.Background(), func(transaction *store.Tx) error {
-		return transaction.PutWorkflow(wf)
-	}); err != nil {
-		t.Fatal(err)
-	}
-	snapshot, err := view.snapshot(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, task := range snapshot.Tasks {
-		if task.RoomID == "paused" {
-			if task.Workflow == nil || task.Workflow.Done != 1 || task.Workflow.Total != 3 || task.Workflow.Status != model.WorkflowActive || task.Workflow.Template != "dev-ship" {
-				t.Fatal(task)
-			}
-		} else if task.Workflow != nil {
-			t.Fatal(task)
-		}
-	}
-}
 
 func setup(t *testing.T, secret string) (*Console, *store.Store) {
 	t.Helper()
