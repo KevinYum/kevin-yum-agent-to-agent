@@ -348,8 +348,8 @@ func TestRetryRunningPrecedesHistoricalFailureAndMixedCounts(t *testing.T) {
 				t.Fatal("priority prefix leaked", text)
 			}
 		}
-		if test.running > 0 && !strings.Contains(text, "重试中") {
-			t.Fatal("retry annotation missing")
+		if test.running > 0 && strings.Contains(text, "重试中") {
+			t.Fatal("normal running role must not show misleading retry tag", text)
 		}
 	}
 }

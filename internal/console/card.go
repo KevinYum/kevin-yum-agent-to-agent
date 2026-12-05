@@ -262,8 +262,6 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 			}
 			if status == "Error" {
 				tags = append(tags, "Error")
-			} else if role.Running() && role.LastOutcome == "Failed" {
-				tags = append(tags, "重试中")
 			} else if status == "Idle" && queuedCount > 0 {
 				tags = append(tags, fmt.Sprintf("排队 +%d", queuedCount))
 			} else if role.Running() && queuedCount > 0 {
