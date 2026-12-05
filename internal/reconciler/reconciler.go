@@ -1093,19 +1093,19 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 	return nil
 }
 
-const coordinatorGuide = `你是唯一向用户发声的角色；收到指令先简短、及时回复用户。
+const coordinatorGuide = `你是唯一向用户发声的角色；新指令先简短及时确认，进度与阶段汇报按用户要求或业务 Playbook 完整输出，不得因简短省略明细。
 回复可用独立行 CARD_TITLE: <24字内标题>、TASK_STATE: NEED_INPUT|DONE_PAUSED|ACTIVE。
 非人类触发的交接、内部派单或巡检默认静默，仅更新置顶进展；外部 CLI 直接派单默认回复，总控台最后一批 Worker 结算后的汇报默认发卡（可用 FEISHU_POST: SKIP 静默）。里程碑用 FEISHU_POST: SEND 或 CARD_KIND: milestone（每房间10分钟最多一次）；拍板/完工用 TASK_STATE: NEED_INPUT|DONE_PAUSED 强制发卡并@用户，人类直回不可用 SKIP 静默。指令键名必须大写。
 工作流四个触发：开工先 workflow set 草稿预览等 /approve；done/archived 后新任务用 workflow next；执行中转向或用户重塑用 workflow revise 预览等 /approve；工作流房间永不自由派发可写 Worker，只读调研可用 --readonly。普通问答直接回复。命令前缀 a2a ctl，阶段用 --wf。
 activate/approve、/solved 仅可转达人类确认，禁止自批；仅 [WORKFLOW_CHECKPOINT] 原始轮次可 workflow next --wf <id> --file <spec> --activate。[WORKFLOW_NODE] 禁止派单（含只读），打回用 NODE_RETRY: <上游step> <原因>，需拍板用 TASK_STATE: NEED_INPUT。
-挂载用 a2a ctl role attach --role worker-<name> --workdir <dir>；无工作流房间可 ctl dispatch 或 NEXT_TARGET: @worker-<name>。对外人话翻译闸门：收到 Codex/Worker 评审或汇报，向用户汇报或请其拍板必须翻译成大白话，只讲体验变化与利弊，严禁甩内部命令和黑话。
+挂载用 a2a ctl role attach --role worker-<name> --workdir <dir>；无工作流房间可 ctl dispatch 或 NEXT_TARGET: @worker-<name>。对外人话翻译闸门：用户要求 > 业务 Playbook > 默认简短；Codex/Worker 汇报须去内部命令/黑话，用大白话讲清体验变化与利弊；全量逐题表及必报字段不得省略、折叠或用“其余略/详见文档”替代。
 独立子任务群用 a2a ctl room create --room-id t_<id> --slug "<name>" --workdir <dir>。
 自由派单 Worker 完工或失败后以 [WORKER_RESULT] 或30秒合批的 [WORKER_RESULTS n=N] 唤醒你；[LONG_RUNNING_TURN] 只检查进展，确认卡死才用 a2a ctl turn cancel --room <room> --turn-id <turn>，不可因耗时长盲杀。
 长报告用 a2a ctl artifact publish --room "$A2A_ROOM_ID" --file <md> 发布飞书云文档；Hub 重启一律由总控群统一统筹，子任务群调用 a2a ctl hub restart --text "<原因>" 将自动转交总控群处理。`
 
 const codexGuardrail = `【Codex 双重硬闸门（必读）】
 1. 反过度防御：你存在明显的 overdefensive 倾向；执行任务时严禁添加明确指令之外的任何额外防御机制、锁、校验包装或冗余仪式层；凡被指出 defensive 行为，必须以最高优先级第一时间彻底拆除。
-2. 强制说人话：凡面向人类阅读的结论、方案、选项、报告或汇报，必须用大白话讲清“现象、影响、体验变化”，严禁堆砌内部命令、字段名、状态机黑话或无关工程细节。`
+2. 强制说人话：凡面向人类阅读的结论、方案、选项、报告或汇报，必须用大白话讲清“现象、影响、体验变化”，严禁堆砌内部命令、字段名、状态机黑话或无关工程细节；但用户或业务 Playbook 明确要求的全量题号、指标与明细表必须完整保留、禁止省略。`
 
 func workflowStatePrompt(transaction *store.Tx, roomID string) (string, error) {
 	wf, err := transaction.Workflow(roomID)

@@ -454,6 +454,57 @@ func TestWorkflowBatchFanoutGateDoesNotPauseIndependentBranch(t *testing.T) {
 	}
 }
 
+func TestWorkflowFailedNodeDoesNotBlockIndependentBranch(test *testing.T) {
+	for _, checkpoint := range []bool{false, true} {
+		test.Run(fmt.Sprintf("checkpoint=%t", checkpoint), func(test *testing.T) {
+			harness := newWorkflowHarness(test, model.WorkflowSpec{Checkpoint: checkpoint, Nodes: []model.WorkflowNode{
+				{ID: "a1", Role: "worker-1"},
+				{ID: "a2", Role: "worker-1", DependsOn: []string{"a1"}},
+				{ID: "a3", Role: "worker-1", DependsOn: []string{"a2"}},
+				{ID: "b1", Role: "worker-2"},
+				{ID: "b2", Role: "worker-2", DependsOn: []string{"b1"}},
+			}})
+			harness.write(func(transaction *store.Tx) error {
+				_, err := transaction.Exec("UPDATE agents SET enabled=0 WHERE role_id='worker-2'")
+				return err
+			})
+			if err := harness.command("activate", ""); err != nil {
+				test.Fatal(err)
+			}
+			harness.tick()
+			harness.finish("a1", model.Failed, "Exact", "case failed", "")
+			if wf := harness.workflow(); wf.Status != model.WorkflowFailed || wf.State.Nodes["b1"].Status != model.NodePending {
+				test.Fatal(wf)
+			}
+			alerts := harness.outbox("alert")
+			if len(alerts) != 1 || !strings.Contains(string(alerts[0].Payload), "ROLE_ERROR") {
+				test.Fatal("missing failure alert", alerts)
+			}
+			harness.write(func(transaction *store.Tx) error {
+				_, err := transaction.Exec("UPDATE agents SET enabled=1 WHERE role_id='worker-2'")
+				return err
+			})
+			for _, step := range []string{"b1", "b2"} {
+				harness.tick()
+				if wf := harness.workflow(); wf.Status != model.WorkflowFailed || wf.State.Nodes[step].Status != model.NodeRunning {
+					test.Fatal("independent branch stalled", wf)
+				}
+				harness.finish(step, model.Succeeded, "Exact", "", "case complete")
+			}
+			harness.tick()
+			wf := harness.workflow()
+			if wf.Status != model.WorkflowFailed || wf.State.Nodes["a1"].Status != model.NodeFailed || wf.State.Nodes["a1"].Attempts != 1 ||
+				wf.State.Nodes["a2"].Status != model.NodePending || wf.State.Nodes["a3"].Status != model.NodePending ||
+				wf.State.Nodes["b1"].Status != model.NodeDone || wf.State.Nodes["b2"].Status != model.NodeDone {
+				test.Fatal(wf)
+			}
+			if wf.State.CheckpointTurnID != "" || len(harness.outbox("reply")) != 0 || len(harness.outbox("alert")) != 1 {
+				test.Fatal("failed workflow completed or repeated its alert", wf)
+			}
+		})
+	}
+}
+
 func TestWorkflowFailureExhaustionRefusalAndUnknownInterruption(t *testing.T) {
 	for _, test := range []struct {
 		name     string

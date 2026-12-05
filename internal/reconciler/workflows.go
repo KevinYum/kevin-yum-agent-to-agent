@@ -282,7 +282,7 @@ func (reconciler *Reconciler) reconcileWorkflows(transaction *store.Tx, jobs *[]
 				}
 			}
 		}
-		if !wf.State.Activated || (status != model.WorkflowActive && status != model.WorkflowWaitingGate) || room.Status != "active" {
+		if !wf.State.Activated || (status != model.WorkflowActive && status != model.WorkflowWaitingGate && status != model.WorkflowFailed) || room.Status != "active" {
 			continue
 		}
 		order, err := workflow.TopoOrder(wf.Spec)

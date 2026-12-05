@@ -81,17 +81,17 @@ func TestExternalSpecAndRetryToValidation(t *testing.T) {
 	if err := json.Unmarshal(data, &spec); err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateSpec(&spec); err != nil || MaxParallel(spec) != 3 || len(spec.Nodes) != 35 {
+	if err := ValidateSpec(&spec); err != nil || MaxParallel(spec) != 3 || len(spec.Nodes) != 41 {
 		t.Fatal(spec, err)
 	}
 	if _, err := Template(spec.Template); err == nil {
 		t.Fatal("domain template hardcoded into Go")
 	}
-	for _, target := range []string{"missing", "case1_s2r", "case2_s12"} {
+	for _, target := range []string{"missing", "c_1_s2r", "c_2_s12"} {
 		copySpec := spec
 		copySpec.Nodes = append([]model.WorkflowNode(nil), spec.Nodes...)
 		for index := range copySpec.Nodes {
-			if copySpec.Nodes[index].ID == "case1_s2r" {
+			if copySpec.Nodes[index].ID == "c_1_s2r" {
 				copySpec.Nodes[index].RetryTo = []string{target}
 			}
 		}

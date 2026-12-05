@@ -63,11 +63,12 @@ a2a ctl workflow revise --room demo --discard
 
 所有 `runner=codex` 的角色（含 Coordinator、Worker、Reviewer）都收到两条要求：不增加明确指令之外的防御机制、锁、校验包装或冗余仪式层，被指出后立即拆除；面向人类的结论、方案与汇报必须讲清现象、影响和体验变化，不堆内部命令、字段和状态机黑话。agy/claude 不注入 Codex 专属提醒。Python v1 正式决策前缀同步两条要求。
 
-Coordinator 收到 Codex/Worker 汇报后，必须核实并翻译成大白话再向用户汇报或请用户选择，只讲体验变化与利弊，不能直接转发技术黑话。
+Coordinator 收到新指令先简短及时确认；收到 Codex/Worker 汇报后，必须核实并用大白话讲清体验变化与利弊，不能直接转发技术黑话。汇报优先级为「用户要求 > 业务 Playbook > 默认简短」；全量题号、指标、逐题表与必报字段不得省略、折叠或用“其余略/详见文档”替代。
 
 ## 执行与恢复
 
 - 派发不消耗尝试次数；仅成功/失败终态增加 `attempts` 和 `total_attempts`。普通 CLI 失败可自动重试，即使 Codex/Claude 的 `InputEvidence=Unknown`；明确 `claude_safeguard_refusal` 不自动重试。
+- 节点最终失败后保持 Failed，其直接和传递下游仍等待；无关就绪分支继续调度，不新增重试。工作流整体仍为 Failed，告警与置顶标红保留，不误发完成或阶段推进通知。
 - `Interrupted/Unknown` 失败且阻塞当前角色 epoch，先 `/new` 再 `/retry`。已知取消、暂停、换会话及本地 superseded 不扣尝试次数。
 - 任意当前工作流节点（含 worker-reviewer）可写 `NODE_RETRY: <严格上游节点> [原因]`。成功打回清零当前尝试次数，保留累计次数、跳过的下游和发起节点的 `bounces`。每个审阅节点独立计数，与 CLI `max_retries` 无关。默认前三次自动打回，第四次停在待确认并发紫色 @owner 卡，不把祖先标为失败；可 `/retry <target>` 人工重跑，或 `/approve <review>` 放行。非法目标或繁忙子树同样停在待确认，不消耗 bounce 额度。
 - 自动派发最多 1000 轮，同一 CauseID 达限明确失败并红卡告警。缺角色不失败，显示 `waiting_role`，挂载后继续。
@@ -140,7 +141,7 @@ a2a ctl workflow activate --room cases
 
 独立脚本接受 WorkflowSpec 或 `workflow show` 导出的完整 JSON，输出同名 SVG 与 PNG；依赖可选的 uv/resvg-py，不增加 Go 依赖。
 
-零第三方依赖的 `python3 scripts/gen_rl_workflow.py --cases 56,NM06 --mode release --lanes 2 --out /tmp/rl-workflow.json` 生成 K 路互斥写域的标准 DAG。release 每题 11 节点（含 Coordinator 的 S2/S3 decide 核验）加首尾 2 节点；同 lane 后题等待前题 S5R，避免阻塞回退。explore 每题 5 节点加首尾 2 节点，必须用户授权，保留 Auditor 与 S4 硬门，不能用于正式准出。21 题 explore 为单阶段 107 节点；21 题 release 自动分成 112/123 节点两阶段，保留每阶段 K 路并发。`--split-stages auto|none` 默认 auto，`--max-nodes-per-stage 128`；超限 none 明确拒绝。多阶段 stdout 为 `stages:[{workflow_id,spec}]`，`--out batch.json` 写 `batch-stage-1.json` 等，目录输出 `stage-1.json` 等。
+零第三方依赖的 `python3 scripts/gen_rl_workflow.py --cases 56,NM06 --mode release --lanes 2 --reviewers 2 --auditors 2 --out /tmp/rl-workflow.json` 生成逐题独立 DAG。所有题入口只依赖 plan，节点用 c_<小写题号>；执行者挂载轻量 lane 控制目录，每题独立 worktree/分支，审阅冻结快照时可切做另一题。Reviewer/Auditor 各默认 2 席，各自逐题写域，另设独立周期巡检与串行 Shipper。release 每题 13 节点，explore 每题 5 节点；rework 的 `--entry s2|s3|s4|s5` 分别每题 13/10/7/4 节点，均加首尾 2 节点。非 rework 仅可 entry=s2。release/rework 每题 S5R 后直接 ship_decide → ship；`--ship-gate per-case` 默认逐题请批，preapproved 在 plan 请人类预授权后逐题自动放行。batch_summary 仅全量对账，不是单题交付门禁。explore 必须授权，保留 Auditor/S4，绝不合入或入题池。容量按 `(max_nodes - 2) // nodes_per_case` 动态计算；21 题 explore 单阶段 107 节点，release 均衡分成 93/93/93 节点三阶段，保留每阶段 K 路。`--split-stages auto|none` 默认 auto，`--max-nodes-per-stage 128`；超限 none 明确拒绝。多阶段 stdout 为 `stages:[{workflow_id,spec}]`，`--out batch.json` 写 `batch-stage-1.json` 等，目录输出 `stage-1.json` 等。
 
 ## 顺序多阶段（Schema 8）
 
