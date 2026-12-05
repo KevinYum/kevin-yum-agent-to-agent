@@ -26,26 +26,46 @@ func panel(title string, expanded bool, elements []any) map[string]any {
 		"padding": "8px", "border": map[string]string{"color": "grey", "corner_radius": "4px"}}
 }
 
-func ModelMetrics(health ModelHealth) string {
-	rate := "N/A"
-	if health.ErrorRate != nil {
-		rate = fmt.Sprintf("%.1f%%", *health.ErrorRate)
-	}
-	if health.Turns == 0 {
-		return "error_rate N/A · 0 turns (暂无样本)"
-	}
-	numerator := fmt.Sprint(health.ErrorTurns)
-	if health.ErrorRate == nil {
-		numerator = "N/A"
-	}
-	summary := fmt.Sprintf("error_rate **%s** · err/turns %s/%d · http %d · timeout %d · max_wait(s) %.1f",
-		rate, numerator, health.Turns, health.HTTP, health.Timeouts, health.PeakWait)
-	if health.Provider == "model_hub" {
-		summary += fmt.Sprintf("\n(errors %d · quota %d · fair_share %d · queue %d · reconnect %d；异常轮次去重)",
-			health.Errors, health.Quota, health.FairShare, health.Queue, health.Reconnect)
-		if health.ClassifiedTurns < health.Turns {
-			summary += fmt.Sprintf("\n旧采集口径不足：完整采集 %d/%d；不可将未采集信号视为 0%%", health.ClassifiedTurns, health.Turns)
+func modelLabel(health ModelHealth) string {
+	name := strings.TrimSpace(health.Model)
+	if name == "" || name == "default" {
+		if health.Runner != "" {
+			return health.Runner
 		}
+		return "default"
+	}
+	if health.Provider == "model_hub" {
+		return name + " (model_hub)"
+	}
+	return name
+}
+
+func ModelMetrics(health ModelHealth) string {
+	if health.Turns == 0 {
+		return "— (0/0)"
+	}
+	if health.ErrorRate == nil {
+		return fmt.Sprintf("N/A (缺诊断 %d/%d)", health.ClassifiedTurns, health.Turns)
+	}
+	summary := fmt.Sprintf("**%.1f%%** (%d/%d)", *health.ErrorRate, health.ErrorTurns, health.Turns)
+	var signals []string
+	for _, item := range []struct {
+		name  string
+		count int64
+	}{
+		{"fair_share", health.FairShare},
+		{"queue", health.Queue},
+		{"http", health.HTTP},
+		{"timeout", health.Timeouts},
+		{"quota", health.Quota},
+		{"reconnect", health.Reconnect},
+	} {
+		if item.count > 0 {
+			signals = append(signals, fmt.Sprintf("%s %d", item.name, item.count))
+		}
+	}
+	if len(signals) > 0 {
+		summary += " · " + strings.Join(signals, " · ")
 	}
 	return summary
 }
@@ -114,10 +134,10 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 		summaryLines = append(summaryLines, "**⏳ 正在刷新全部状态…**")
 	}
 	if selected.Kind == "concierge" {
-		summaryLines = append(summaryLines, fmt.Sprintf("🚨 error %d · 🙋 need_input %d · 🟢 active %d · ⏸️ paused %d",
+		summaryLines = append(summaryLines, fmt.Sprintf("🚨 %d · 🙋 %d · 🟢 %d · ⏸️ %d",
 			counts[0], counts[1], counts[2], counts[3]))
 	} else {
-		line := fmt.Sprintf("**%s** · %s", escaped(selected.Name), selected.Label())
+		line := fmt.Sprintf("%s **%s**", selected.Icon(), escaped(selected.Name))
 		if rc := selected.RoleCounts(); rc != "" {
 			line += " · " + rc
 		}
@@ -166,14 +186,14 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 			activeLines = append(activeLines, fmt.Sprintf("**%s** · %s · %s",
 				escaped(role.ID), status, escaped(role.Model)))
 		}
-		header := fmt.Sprintf("%s · %s", room.Name, room.Label())
+		header := fmt.Sprintf("%s %s", room.Icon(), room.Name)
 		if rc := room.RoleCounts(); rc != "" {
 			header += " · " + rc
 		}
 		if len(activeLines) > 0 {
 			roomPanels = append(roomPanels, panel(header, false, []any{cardText(strings.Join(activeLines, "\n"))}))
 		} else {
-			line := fmt.Sprintf("%s · **%s**", room.Label(), escaped(room.Name))
+			line := fmt.Sprintf("%s **%s**", room.Icon(), escaped(room.Name))
 			if rc := room.RoleCounts(); rc != "" {
 				line += " · " + rc
 			}
@@ -187,9 +207,9 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 		roomPanels = append(roomPanels, cardText(fmt.Sprintf("另有 %d 个已完工/暂停任务，见 Web 控制台", hidden)))
 	}
 	roomSummary := []string{}
-	for priority, label := range []string{"error", "need_input", "active"} {
+	for priority, icon := range []string{"🚨", "🙋", "🟢"} {
 		if counts[priority] > 0 {
-			roomSummary = append(roomSummary, fmt.Sprintf("%d %s", counts[priority], label))
+			roomSummary = append(roomSummary, fmt.Sprintf("%s %d", icon, counts[priority]))
 		}
 	}
 	if len(roomSummary) == 0 {
@@ -198,17 +218,11 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 	elements = append(elements, panel("任务房间 · "+strings.Join(roomSummary, " · "), false, roomPanels))
 	modelLines := []string{}
 	for _, health := range models {
-		provider := health.Provider
-		if provider == "" {
-			provider = "default"
-		}
-		modelLines = append(modelLines, fmt.Sprintf("**%s** · %s/%s\n%s", escaped(health.Model),
-			escaped(health.Runner), escaped(provider), ModelMetrics(health)))
+		modelLines = append(modelLines, fmt.Sprintf("**%s** · %s", escaped(modelLabel(health)), ModelMetrics(health)))
 	}
 	if len(modelLines) == 0 {
-		modelLines = append(modelLines, "0 turns (暂无样本)")
+		modelLines = append(modelLines, "— (0/0)")
 	}
-	modelLines = append(modelLines, "<font color='grey'>口径：已结算轮次 error_rate（model_hub 含限流/超时/额度去重信号，不含主动中断）</font>")
 	tabButton := func(label, target string) map[string]any {
 		active := bucket == target
 		style := "default"
@@ -229,7 +243,7 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 			map[string]any{"tag": "column", "width": "weighted", "weight": 1, "elements": []any{tabButton("24h（近24小时）", "24h")}},
 		},
 	}
-	elements = append(elements, panel(modelTitle, false, []any{modelTabs, cardText(strings.Join(modelLines, "\n\n"))}))
+	elements = append(elements, panel(modelTitle, false, []any{modelTabs, cardText(strings.Join(modelLines, "\n"))}))
 	eventLines := []string{}
 	names := make(map[string]string)
 	for _, room := range state.Rooms {

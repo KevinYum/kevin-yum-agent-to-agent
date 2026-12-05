@@ -54,7 +54,7 @@ VALUES(?,'mac','claude',?,1,0,0,0,0,0,0,0,0,0)`, time.Now().Unix()/3600*3600, na
 		}
 		if health.Provider == "test-provider" {
 			foundEmpty++
-			if health.Turns != 0 || !strings.Contains(ModelMetrics(health), "0 turns (暂无样本)") {
+			if health.Turns != 0 || ModelMetrics(health) != "— (0/0)" {
 				t.Fatal("configured model lost", health)
 			}
 		}
@@ -80,9 +80,14 @@ func TestErrorRateBandsAndIncompleteModelHubCoverage(t *testing.T) {
 	}
 	health := ModelHealth{Provider: "model_hub", Health: Health{Turns: 20, ClassifiedTurns: 10}}
 	health.classify()
-	if health.ErrorRate != nil || health.Status != "incomplete" || !strings.Contains(ModelMetrics(health), "采集口径不足") ||
-		!strings.Contains(ModelMetrics(health), "err/turns N/A/20") {
+	if health.ErrorRate != nil || health.Status != "incomplete" || !strings.Contains(ModelMetrics(health), "缺诊断 10/20") {
 		t.Fatal("legacy missing signals represented as zero error rate", health)
+	}
+	// Fair-share / queue signals count uniformly as error_rate for ALL providers, without max_wait clutter.
+	queued := ModelHealth{Provider: "ferry", Model: "ferry-gpt-6-astra-ap", Health: Health{Turns: 10, AffectedTurns: 2, ClassifiedTurns: 10, FairShare: 2, PeakWait: 99}}
+	queued.classify()
+	if queued.ErrorRate == nil || *queued.ErrorRate != 20 || strings.Contains(ModelMetrics(queued), "max_wait") || !strings.Contains(ModelMetrics(queued), "fair_share 2") {
+		t.Fatal("fair_share not counted or max_wait leaked", queued, ModelMetrics(queued))
 	}
 }
 
@@ -105,13 +110,13 @@ func TestCardGroupsRolesByRealRoomNameAndOmitsVolatileFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, required := range []string{"collapsible_panel", "真实任务群 · 🟢 active · 1 running",
-		"worker-active", "error_rate", "open_url", "console_refresh"} {
+	for _, required := range []string{"collapsible_panel", "🟢 真实任务群 · 1 running",
+		"worker-active", "open_url", "console_refresh"} {
 		if !strings.Contains(string(first), required) {
 			t.Fatal("missing card field", required)
 		}
 	}
-	for _, forbidden := range []string{"slow", "拥挤", "快模型", "慢", "session-pref", "room-closed", "<test>", "worker-idle", "worker-disabled", "Hub PID", "display_limit"} {
+	for _, forbidden := range []string{"slow", "拥挤", "快模型", "慢", "session-pref", "room-closed", "<test>", "worker-idle", "worker-disabled", "Hub PID", "display_limit", "max_wait", "🟢 active", "🙋 need_input", "⏸️ paused"} {
 		if strings.Contains(string(first), forbidden) {
 			t.Fatal("unexpected content", forbidden)
 		}

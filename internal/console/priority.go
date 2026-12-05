@@ -112,6 +112,23 @@ func (room Room) Priority() int {
 	}
 }
 
+func (room Room) Icon() string {
+	switch room.State() {
+	case "error":
+		return "🚨"
+	case "need_input":
+		return "🙋"
+	case "active":
+		return "🟢"
+	case "done":
+		return "✅"
+	case "paused":
+		return "⏸️"
+	default:
+		return ""
+	}
+}
+
 func (room Room) Label() string {
 	switch room.State() {
 	case "error":

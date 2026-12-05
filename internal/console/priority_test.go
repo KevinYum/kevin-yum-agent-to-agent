@@ -270,7 +270,7 @@ func TestCardLimitFooterAndWebRetainsFullSnapshot(t *testing.T) {
 		t.Fatal("missing elastic footer", string(card))
 	}
 	local, _ := json.Marshal(RenderCard(state, "paused", "http://console.test"))
-	if !strings.Contains(string(local), "**room-paused** · ⏸️ paused") || strings.Contains(string(local), "另有") {
+	if !strings.Contains(string(local), "⏸️ **room-paused**") || strings.Contains(string(local), "另有") {
 		t.Fatal("local room hidden by global quota", string(local))
 	}
 	view.config.DisplayLimit = 0
@@ -304,17 +304,17 @@ func TestCardRendersEveryActiveRoomBeyondDefaultQuota(t *testing.T) {
 	}
 	errGroup := groups[0].(map[string]any)
 	if errGroup["tag"] != "collapsible_panel" || errGroup["expanded"] != false ||
-		!strings.HasPrefix(errGroup["header"].(map[string]any)["title"].(map[string]string)["content"], "真实群名-00 · 🚨 error · 1 error") {
+		!strings.HasPrefix(errGroup["header"].(map[string]any)["title"].(map[string]string)["content"], "🚨 真实群名-00 · 1 error") {
 		t.Fatal("error room panel wrong", errGroup)
 	}
 	// Need-input rooms (both explicit NEED_INPUT and idle-waiting task rooms) precede active running room.
-	if groups[1].(map[string]any)["tag"] != "markdown" || !strings.Contains(groups[1].(map[string]any)["content"].(string), "🙋 need_input") {
+	if groups[1].(map[string]any)["tag"] != "markdown" || !strings.Contains(groups[1].(map[string]any)["content"].(string), "🙋 **真实群名-") {
 		t.Fatal("need_input compact line wrong", groups[1])
 	}
 	// Active running room (index 2 in fixture) comes after all need_input rooms (1 error + 10 need_input = index 11).
 	runGroup := groups[11].(map[string]any)
 	if runGroup["tag"] != "collapsible_panel" || runGroup["expanded"] != false ||
-		!strings.HasPrefix(runGroup["header"].(map[string]any)["title"].(map[string]string)["content"], "真实群名-02 · 🟢 active · 1 running") {
+		!strings.HasPrefix(runGroup["header"].(map[string]any)["title"].(map[string]string)["content"], "🟢 真实群名-02 · 1 running") {
 		t.Fatal("active running panel wrong", runGroup)
 	}
 	if groups[12].(map[string]any)["content"] != "另有 1 个已完工/暂停任务，见 Web 控制台" {
@@ -340,12 +340,12 @@ func TestCollapsedRoomHeaderSummarizesPriorityWithoutCountingHiddenConcierge(t *
 			{ID: "active", Kind: "task", Status: "paused", RoomState: "NEED_INPUT",
 				Roles: []Role{{Enabled: true, Turns: []Turn{{Phase: "Running"}}}}},
 			{ID: "paused", Status: "paused"},
-		}, "任务房间 · 1 need_input · 1 active"},
+		}, "任务房间 · 🙋 1 · 🟢 1"},
 		{"error", []Room{
 			{ID: "error", Status: "active", Roles: []Role{{Enabled: true, LastOutcome: "Failed"}}},
 			{ID: "waiting", Status: "active", RoomState: "NEED_INPUT"},
 			{ID: "active", Status: "active", ActiveTimers: 1},
-		}, "任务房间 · 1 error · 1 need_input · 1 active"},
+		}, "任务房间 · 🚨 1 · 🙋 1 · 🟢 1"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			state := Snapshot{DisplayLimit: 1, Rooms: append([]Room{concierge}, test.rooms...)}

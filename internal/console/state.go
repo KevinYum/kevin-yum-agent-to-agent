@@ -166,16 +166,14 @@ func (console *Console) Snapshot(ctx context.Context) (Snapshot, error) {
 
 func (health *ModelHealth) classify() {
 	health.Status, health.ErrorRate = "no_samples", nil
-	health.ErrorTurns = health.Errors
+	health.ErrorTurns = max(health.Errors, health.AffectedTurns)
 	if health.Turns == 0 {
 		return
 	}
-	if health.Provider == "model_hub" {
+	if health.Provider == "model_hub" && health.ClassifiedTurns < health.Turns {
 		health.ErrorTurns = health.AffectedTurns
-		if health.ClassifiedTurns < health.Turns {
-			health.Status = "incomplete"
-			return
-		}
+		health.Status = "incomplete"
+		return
 	}
 	rate := 100 * float64(health.ErrorTurns) / float64(health.Turns)
 	health.ErrorRate, health.Status = &rate, "healthy"
