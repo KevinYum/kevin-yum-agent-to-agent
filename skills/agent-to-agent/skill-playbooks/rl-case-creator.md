@@ -11,9 +11,9 @@
 | 角色 | 默认部署 | 独占写域 | 只读域与责任边界 |
 | --- | --- | --- | --- |
 | coordinator | boe-cn / agy / gemini-4-neon-high | decisions.md、任务级 state.md、汇总报告 | 全部 worktrees/、review/、audit/ 只读；轻调度、秒回用户、签发决策、抽核证据、统一对外汇报，不亲跑长时 QC |
-| worker-exec-1..K | boe-cn / codex / model_hub / gpt-6-astra | 各自原生 worktree、reports/exec-N/（含各 lane 的 state.md） | 其他 lane、review/、audit/、原 Skill 只读；实施 S1/S2/S3/S4/S5，严禁自审 |
+| worker-exec-1..K | boe-cn / codex / model_hub / gpt-6-astra | 各自原生 worktree、reports/exec-N/（含各 lane 的 state.md） | 其他 lane、review/、audit/、原 Skill 只读；实施 S1/S2/S3/S4/S5，严禁自审、严禁以指标/刷分为导向或 Reward Hacking |
 | worker-reviewer | boe-cn / agy / gemini-4-neon-high | review/round-N/：报告、rewrites/、rewrites-sha256.json、QC JSON、档案增量草案 | 全部 worktrees/、decisions.md 只读；负责 S2R/S3R/S5R，单次最多 2–3 题，逐题逐文件给回执 |
-| worker-auditor | boe-cn / agy / gemini-4-neon-high | audit/ | 全部 worktrees/、review/、decisions.md 只读；常驻双向审 Worker 代码与 Coordinator 派单，不替代 Reviewer 签字 |
+| worker-auditor | boe-cn / agy / gemini-4-neon-high | audit/ | 全部 worktrees/、review/、decisions.md 只读；常驻大模型双向实质审查，可用最终指标作问题探针下钻诊断，严禁脚本式报进度、不替代 Reviewer 签字、严禁诱导钻牛角尖或 Reward Hacking |
 
 任务级 state.md 只由 Coordinator 写；各 Worker 只写本 lane 状态，禁止共享 reports/ 文件并写。Reviewer 是 valid-deduction-catalog.md / lite-weaknesses.md 增量草案的唯一起草者，先写 review/，经用户确认后由授权所有者落盘，不直接修改原 Skill。
 
@@ -29,10 +29,10 @@ a2a ctl role attach --room <id> --role worker-exec-1 --node boe-cn --runner code
 a2a ctl role attach --room <id> --role worker-reviewer --node boe-cn --runner agy --model gemini-4-neon-high --workdir <review-dir>
 a2a ctl role attach --room <id> --role worker-auditor --node boe-cn --runner agy --model gemini-4-neon-high --workdir <audit-dir>
 a2a ctl dispatch --room <id> --role worker-reviewer --text "<题号、只读快照、阶段与证据清单>"
-a2a ctl timer set --room <id> --role worker-auditor --interval 15m --count 32 --text "只读核查 Worker diff、Coordinator 新决策、磁盘与长跑进展；风险仅回 Coordinator"
+a2a ctl timer set --room <id> --role worker-auditor --at <RFC3339> --interval 15m --count 32 --text "【LLM实质巡检·禁止脚本式报进度】严禁只用脚本汇总进度敷衍；必须由大模型实质审查真实推进中的题面/初态/判据/轨迹/diff是否真正正确。以最终指标（如分差拉不开、弱模型异常高分、强模型异常失分）作问题探针，挑出指标不佳题目下钻诊断：究竟是题目设计过于简单、业务深度不够，还是出题/评测未严格遵循 rl-case-creator（漏项、误杀、环境边界等）。同步核查 Worker diff、Coordinator decisions.md 与清理残留；严禁钻牛角尖、严禁诱导或放行 Reward Hacking。仅将实质诊断与风险单向回 Coordinator（附精确路径与分级）。"
 ```
 
-巡检次数按任务时长续订，不因探索模式停岗。发现长轮次先查日志、产物、进程是否有进展，确认卡死才由 Coordinator 调用 `a2a ctl turn cancel`。Auditor 发现风险单向回 Coordinator，不向 Worker 派单、不互聊、不直接刷屏用户。
+巡检次数按任务时长续订，不因探索模式停岗。每次周期巡检必须由大模型直接读产物做实质内容与质量审查，严禁用简单脚本拼装进度表敷衍交差。发现长轮次先查日志、产物、进程是否有进展，确认卡死才由 Coordinator 调用 `a2a ctl turn cancel`。Auditor 发现风险单向回 Coordinator，不向 Worker 派单、不互聊、不直接刷屏用户。
 
 ## 2. 双轨与门禁交接
 
@@ -134,13 +134,26 @@ a2a ctl workflow show --room <id>
 
 ## 4. Auditor 双向监督
 
+### 实质巡检与双层指标分工（硬红线）
+
+- **彻底杜绝「脚本式报进度」假巡检**：严禁 Auditor/QA 用简单脚本汇总进度表或复述状态来敷衍巡检；每次周期巡检都必须由**大模型（LLM）直接阅读真实产物**（题面、初态、判据、模型轨迹、代码 diff、decisions.md），做实质性内容与质量审查，核查推进中的产出是否真正正确。
+- **双层分工——Worker 不以指标导向，Auditor 以最终指标作问题探针**：
+  - 执行 Worker（`worker-exec-*`）仍严禁以指标/刷分为导向、严禁任何形式的 Reward Hacking；
+  - 周期 Auditor **必须把最终指标（如强弱分差拉不开、弱模型异常高分、强模型异常失分/倒挂）作为问题探针**，主动挑出指标表现不佳的题目，下钻检查其真实题面、初态、判据、模型轨迹与 diff，明确区分并指出根因：
+    1. **题目设计过简**：业务链路太直白、决策深度不足，导致强弱模型拉不开差距；
+    2. **未严格遵循 `rl-case-creator` Skill**：存在需求漏项、判据误杀/过松、环境边界未处理、未锁版或双控不合规等执行偏差。
+- **守住防偏航红线**：指标探针只用于发现真实业务深度缺口与合规缺陷，**严禁钻牛角尖、严禁借提分之名建议塞入文字陷阱/人为复杂化，严禁诱导或放行任何形式的 Reward Hacking**，始终严守 Golden Rule（零判据条数/比例/例数配额）。
+
+### 双向审计重点
+
 每次重大派单、切轨、扩并行、加难方法改变后，在下一巡检检查 decisions.md 增量；发现违规立即向 Coordinator 报 P0/P1/P2，由 Coordinator 当轮撤销纠偏。审计重点：
 
 1. Golden Rule 数量/比例锚点、独立判断被合并、删题面合理要求；既查代码也查 Coordinator 指令。
 2. AF-01–AF-08、泄题、防御误杀、未锁定审定稿就跑测；代码快检不替代 S2R/S3R/S5R。
 3. 同版本双控与实测、零漏评、不用旧答卷或跳过已完成槽伪装第二卷。
 4. 写域越界、上游只读红线、题包根污染（归因与参考链应在 task-view/）、占位证据。
-5. 磁盘垃圾、长跑是否真卡死、全局锁引起的并发退化和无收益审批包装；不按纯耗时强杀。
+5. 指标探针下钻诊断：围绕低 Δ、弱模型高分、强模型失分/倒挂的题目，核实是题目过简还是未遵循 Skill（如漏项/误杀/环境边界），给出不钻牛角尖、不 Reward Hacking 的实质诊断。
+6. 磁盘垃圾、长跑是否真卡死、全局锁引起的并发退化和无收益审批包装；不按纯耗时强杀。
 
 ## 5. 环境修复与清理适配
 
