@@ -736,3 +736,16 @@ func TestReplyCardAndPinnedTimeUseBeijingZone(t *testing.T) {
 		t.Fatalf("footer=%q missing %q", footer, expected)
 	}
 }
+
+func TestStatusCardUsesOrangeWarningStyle(t *testing.T) {
+	raw, _ := json.Marshal("boe-cn is NotReady")
+	card := ReplyCardAt(raw, "status_card", "ou_owner", time.Time{})
+	header := card["header"].(map[string]any)
+	if header["template"] != "orange" {
+		t.Fatalf("template=%v want orange", header["template"])
+	}
+	title := header["title"].(map[string]string)["content"]
+	if title != "⚠️ 节点状态告警" {
+		t.Fatalf("title=%q want ⚠️ 节点状态告警", title)
+	}
+}

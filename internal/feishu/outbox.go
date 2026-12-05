@@ -66,6 +66,12 @@ func ReplyCardAt(payload json.RawMessage, kind, owner string, at time.Time) map[
 	if state == "NEED_INPUT" {
 		color = "purple"
 	}
+	if kind == "status_card" {
+		color = "orange"
+		if title == "A2A" || title == "" {
+			title = "⚠️ 节点状态告警"
+		}
+	}
 	if kind == "alert" {
 		color = "red"
 		if title == "A2A" || title == "" {
