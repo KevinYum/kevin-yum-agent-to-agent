@@ -136,18 +136,16 @@ func buildReplyCard(payload json.RawMessage, kind string, context CardContext) (
 		title, color = "📨 跨群消息", "wathet"
 	case kind == "status_card" || cardKind == "system":
 		title, color = "⚙️ 系统回执", "grey"
-	case cardKind == "milestone":
+	case state == "NEED_INPUT" || cardKind == "gate":
+		title, color, mention = "🙋 待你拍板", "purple", true
+	case state == "DONE_PAUSED" || cardKind == "done":
+		title, color, mention = "✅ 已完成 · 待验收", "green", true
+	case state == "ACTIVE" || cardKind == "milestone":
 		title, color = "📊 进展同步", "turquoise"
 	case cardKind == "patrol":
 		title, color = "⏱️ 定时巡检", "turquoise"
 	case cardKind == "worker_report":
 		title, color = "📦 Worker 上报", "blue"
-	case state == "NEED_INPUT" || cardKind == "gate":
-		title, color, mention = "🙋 待你拍板", "purple", true
-	case state == "DONE_PAUSED" || cardKind == "done":
-		title, color, mention = "✅ 已完成 · 待验收", "green", true
-	case state == "ACTIVE":
-		title, color = "📊 进展同步", "turquoise"
 	}
 	if short != "" {
 		title += " · " + string([]rune(short)[:min(len([]rune(short)), 24)])
