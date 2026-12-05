@@ -37,27 +37,60 @@ func panel(title string, expanded bool, elements []any) map[string]any {
 }
 
 func modelLabel(health ModelHealth) string {
+	runner := health.Runner
+	switch runner {
+	case "agy":
+		runner = "AGY"
+	case "claude":
+		runner = "Claude"
+	case "codex":
+		runner = "Codex"
+	}
+	provider := health.Provider
+	switch provider {
+	case "ferry":
+		provider = "Ferry"
+	case "model_hub":
+		provider = "ModelHub"
+	case "default":
+		provider = ""
+	}
+	prefix := runner
+	if provider != "" {
+		if prefix != "" {
+			prefix += " (" + provider + ")"
+		} else {
+			prefix = provider
+		}
+	}
 	name := strings.TrimSpace(health.Model)
+	if health.Provider == "ferry" {
+		name = strings.TrimPrefix(name, "ferry-")
+	}
 	if name == "" || name == "default" {
-		if health.Runner != "" {
-			return health.Runner
+		if prefix != "" {
+			return prefix
 		}
 		return "default"
 	}
-	if health.Provider == "model_hub" {
-		return name + " (model_hub)"
+	if prefix == "" {
+		return name
 	}
-	return name
+	return prefix + " · " + name
 }
 
 func ModelMetrics(health ModelHealth) string {
 	if health.Turns == 0 {
-		return "— (0/0)"
+		return "暂无样本 (0)"
 	}
 	if health.ErrorRate == nil {
-		return fmt.Sprintf("N/A (缺诊断 %d/%d)", health.ClassifiedTurns, health.Turns)
+		if health.Errors > 0 {
+			rate := 100 * float64(health.Errors) / float64(health.Turns)
+			return fmt.Sprintf("错误率 **%.1f%%** (%d/%d · 缺排队探针)", rate, health.Errors, health.Turns)
+		}
+		return fmt.Sprintf("错误率 N/A (0/%d · 缺排队探针)", health.Turns)
 	}
-	summary := fmt.Sprintf("**%.1f%%** (%d/%d)", *health.ErrorRate, health.ErrorTurns, health.Turns)
+	summary := fmt.Sprintf("错误率 **%.1f%%** (%d/%d)", *health.ErrorRate, health.ErrorTurns, health.Turns)
 	var signals []string
 	for _, item := range []struct {
 		name  string
