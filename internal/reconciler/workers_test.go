@@ -396,3 +396,48 @@ func TestWorkerInspectionAndCancelThroughBroker(t *testing.T) {
 		}
 	}
 }
+
+func TestLongRunningAuditorStillDeliversOneWorkerResult(t *testing.T) {
+	t.Setenv("A2A_WORKER_CHECK_INTERVAL", "1m")
+	test := setup(t, 1000)
+	if err := test.database.Write(test.ctx, func(tx *store.Tx) error {
+		return tx.PutAgent(model.Agent{RoomID: "room", RoleID: "worker-auditor", RoleType: "worker",
+			Node: "mac", Runner: "agy", Workdir: "/work/auditor", Enabled: true})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	peer := test.peer(t, model.NodeHello{})
+	test.dispatch(t, "long-worker", "worker-one", "cause")
+	worker := nextStart(t, peer)
+	if err := test.database.Write(test.ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec("UPDATE events SET created_at=? WHERE turn_id=? AND kind='TurnStarted'", time.Now().Add(-2*time.Minute).Unix(), worker.TurnID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := test.reconciler.Tick(test.ctx); err != nil {
+		t.Fatal(err)
+	}
+	inspector := nextStart(t, peer)
+	if inspector.Agent.RoleID != "worker-auditor" {
+		t.Fatal(inspector)
+	}
+	for range 2 {
+		test.finish(t, inspector, model.Succeeded, "Exact", nil)
+	}
+	callback := nextStart(t, peer)
+	if callback.Agent.RoleID != "coordinator" || !strings.Contains(callback.Prompt, "[WORKER_RESULT] role=worker-auditor") {
+		t.Fatal(callback)
+	}
+	turns, err := test.database.Turns(test.ctx, "WHERE cause_id=?", "long_check:"+worker.TurnID)
+	if err != nil || len(turns) != 2 || turns[0].Trigger != "timer" ||
+		turns[1].Trigger != "dispatch_result" || turns[1].ParentTurnID != inspector.TurnID {
+		t.Fatal("long_check callback duplicated or lost", turns, err)
+	}
+	test.finish(t, callback, model.Succeeded, "Exact", nil)
+	var meta string
+	if err := test.database.ReadDB.QueryRow("SELECT meta_json FROM outbox WHERE kind='reply' AND turn_id=?", callback.TurnID).Scan(&meta); err != nil ||
+		!strings.Contains(meta, `"card_kind":"patrol"`) {
+		t.Fatal("auditor callback lost patrol classification", meta, err)
+	}
+}

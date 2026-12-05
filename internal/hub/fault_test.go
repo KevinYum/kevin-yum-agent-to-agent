@@ -664,6 +664,13 @@ func TestSayToCoordinatorIgnoresInheritedCallingTurn(t *testing.T) {
 				Scan(&target, &source); err != nil || target != "coordinator" || source != "cli" {
 				t.Fatal("say bypassed normal ingest", target, source, err)
 			}
+			var relays int
+			if err := control.Store.ReadDB.QueryRow("SELECT COUNT(*) FROM outbox WHERE room_id=? AND kind='status_card' AND meta_json LIKE '%\"card_kind\":\"relay\"%'", room).Scan(&relays); err != nil {
+				t.Fatal(err)
+			}
+			if room == "other" && relays == 0 || room == "room" && relays != 0 {
+				t.Fatal("cross-room relay notice changed", room, relays)
+			}
 		}
 	}
 	id, err := control.Execute(ctx, Command{Operation: "say", Room: model.Room{RoomID: "room"},
@@ -674,6 +681,56 @@ func TestSayToCoordinatorIgnoresInheritedCallingTurn(t *testing.T) {
 	children, err := control.Store.Turns(ctx, "WHERE turn_id=?", id)
 	if err != nil || len(children) != 1 || children[0].ParentTurnID != parents[0].TurnID || children[0].Trigger != "dispatch" {
 		t.Fatal("explicit worker say lost dispatch semantics", children, err)
+	}
+}
+
+// Worker say previously bypassed dispatch guards and created a second coordinator turn.
+func TestWorkerSayRejectedWhileExternalSayStillWorks(t *testing.T) {
+	config := faultConfig(t)
+	seed(t, config)
+	control, err := Open(context.Background(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer control.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- control.Reconciler.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	if err := control.Store.Write(ctx, func(tx *store.Tx) error {
+		return tx.PutTurn(model.Turn{TurnID: "worker-parent", RoomID: "room", RoleID: "worker", Phase: model.Running, Trigger: "dispatch"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range []string{"", "coordinator", "worker"} {
+		command := Command{Operation: "say", Room: model.Room{RoomID: "room"}, Agent: model.Agent{RoleID: role},
+			TurnID: "worker-parent", MessageID: "worker-say-" + role, Text: "duplicate report"}
+		if _, err := control.Execute(ctx, command); err == nil ||
+			err.Error() != "workers cannot call say; finish your turn and Hub will automatically deliver [WORKER_RESULT] to coordinator" {
+			t.Fatal("worker say accepted", role, err)
+		}
+		for _, table := range []string{"inbox_events", "outbox", "turns"} {
+			var count int
+			column := "turn_id"
+			if table == "inbox_events" {
+				column = "message_id"
+			}
+			if err := control.Store.ReadDB.QueryRow("SELECT COUNT(*) FROM "+table+" WHERE "+column+"=?", command.MessageID).Scan(&count); err != nil || count != 0 {
+				t.Fatal("rejected say left side effects", table, count, err)
+			}
+		}
+		command.TurnID, command.MessageID = "", "external-say-"+role
+		if _, err := control.Execute(ctx, command); err != nil {
+			t.Fatal("external say rejected", role, err)
+		}
+		var target string
+		want := role
+		if want == "" {
+			want = "coordinator"
+		}
+		if err := control.Store.ReadDB.QueryRow("SELECT target_role FROM inbox_events WHERE message_id=?", command.MessageID).Scan(&target); err != nil || target != want {
+			t.Fatal("external say lost normal ingest", target, err)
+		}
 	}
 }
 

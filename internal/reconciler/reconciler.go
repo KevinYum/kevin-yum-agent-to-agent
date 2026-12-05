@@ -286,24 +286,27 @@ func replyNotice(transaction *store.Tx, turn model.Turn, reply string) error {
 		switch turn.Trigger {
 		case "timer":
 			metaMap["card_kind"] = "patrol"
-		case "dispatch_result":
+		case "dispatch", "dispatch_result":
 			kind, fallbackTitle := "worker_report", workerRoleFromPrompt(turn.Prompt)
+			var parent model.Turn
 			if turn.ParentTurnID != "" {
-				if parent, err := transaction.Turn(turn.ParentTurnID); err == nil {
-					if parent.Trigger == "timer" {
-						kind = "patrol"
-					}
-					if parent.RoleID != "" {
-						fallbackTitle = parent.RoleID
-					}
-					if parent.WorkflowNodeID != "" {
-						if wf, wfErr := transaction.Workflow(turn.RoomID); wfErr == nil {
-							for _, node := range wf.Spec.Nodes {
-								if node.ID == parent.WorkflowNodeID && node.Title != "" {
-									fallbackTitle = node.Title
-									break
-								}
-							}
+				parent, _ = transaction.Turn(turn.ParentTurnID)
+			}
+			if turn.Trigger == "dispatch" && (parent.TurnID == "" || parent.RoleID == "coordinator") {
+				break
+			}
+			if parent.Trigger == "timer" {
+				kind = "patrol"
+			}
+			if parent.RoleID != "" {
+				fallbackTitle = parent.RoleID
+			}
+			if parent.WorkflowNodeID != "" {
+				if wf, wfErr := transaction.Workflow(turn.RoomID); wfErr == nil {
+					for _, node := range wf.Spec.Nodes {
+						if node.ID == parent.WorkflowNodeID && node.Title != "" {
+							fallbackTitle = node.Title
+							break
 						}
 					}
 				}
@@ -625,6 +628,9 @@ func (reconciler *Reconciler) dispatch(transaction *store.Tx, turn model.Turn) e
 		if err != nil {
 			return fmt.Errorf("dispatch parent turn: %w", err)
 		}
+		if parent.RoleID != "coordinator" {
+			return errors.New("workers cannot call dispatch; finish your turn and Hub will automatically deliver [WORKER_RESULT] to coordinator")
+		}
 		if parent.RoomID != turn.RoomID {
 			return errors.New("dispatch must stay in the originating room")
 		}
@@ -791,6 +797,7 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 				return err
 			}
 			var dispatched []string
+			hasTargetError := false
 			for _, role := range targets {
 				target, err := transaction.Agent(turn.RoomID, role)
 				if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -798,6 +805,7 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 				}
 				if err != nil || !target.Enabled || target.RoleType == "coordinator" || room.Status != "active" {
 					reply += fmt.Sprintf("\n未派发给 %s：目标必须是已启用 Worker，且房间处于 active 状态。", role)
+					hasTargetError = true
 					continue
 				}
 				child := model.Turn{TurnID: uuid.NewString(), RoomID: turn.RoomID, RoleID: role,
@@ -811,6 +819,11 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 				} else if !errors.Is(err, sql.ErrNoRows) {
 					return err
 				}
+			}
+			canSkip := meta.SkipFeishu && (turn.Trigger == "dispatch_result" || turn.Trigger == "dispatch" || turn.Trigger == "timer") &&
+				meta.State != "NEED_INPUT" && meta.State != "DONE_PAUSED" && !hasTargetError && len(turn.InputIDs) == 0
+			if canSkip {
+				return nil
 			}
 			if _, visible := ReplyState(reply); visible == "" {
 				confirmation := "已收到。"
@@ -1002,6 +1015,7 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 
 const coordinatorGuide = `你是唯一向用户发声的角色；收到指令先简短、及时回复用户。
 回复可用独立行 CARD_TITLE: <24字内标题>、TASK_STATE: NEED_INPUT|DONE_PAUSED|ACTIVE。
+内部 Worker 交接或巡检无需通知用户时用 FEISHU_POST: SKIP；仅静默本轮普通回复，不影响状态与派单，待拍板和完成待验收仍发卡。
 工作流由 DAG 自动调度；用 a2a ctl workflow show|list|set|next|archive|retry|skip 管理（--wf 阶段）。工作流节点禁止 ctl dispatch；用 NODE_RETRY 打回上游。activate/approve、/solved 仅可转达人类确认，禁止自批；仅收到 [WORKFLOW_CHECKPOINT] 的原始轮次可 workflow next --wf <id> --file <spec> --activate 推进下一阶段，禁止自批门禁。
 [WORKFLOW_NODE] 验收需打回时用 NODE_RETRY: <上游step> <原因>；工作流轮次不要使用 NEXT_TARGET 或自行派单。
 fork worker 用 a2a ctl role attach --role worker-<name> --workdir <dir>；异步派单用 a2a ctl dispatch --role worker-<name> --text "..."，或回复末尾独立行 NEXT_TARGET: @worker-<name>。

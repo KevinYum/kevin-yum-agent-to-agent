@@ -577,7 +577,7 @@ func TestCoordinatorGuideAndMultipleNextTargets(t *testing.T) {
 	test.ingest(t, "human", "do the work")
 	start := nextStart(t, peer)
 	if start.TimeoutSeconds != 900 || start.AdminSocket != "/hub/admin.sock" ||
-		start.Prompt != coordinatorGuide+"\n\ndo the work" || len(strings.Split(coordinatorGuide, "\n")) > 8 {
+		start.Prompt != coordinatorGuide+"\n\ndo the work" || len(strings.Split(coordinatorGuide, "\n")) > 9 {
 		t.Fatal(start)
 	}
 	result := model.Result{TurnID: start.TurnID, Phase: model.Succeeded, InputEvidence: "Exact",

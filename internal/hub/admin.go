@@ -240,6 +240,23 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 			ParentTurnID: command.TurnID, Trigger: "dispatch", Prompt: command.Text})
 	case "room pause", "room resume", "room close", "say":
 		text := command.Text
+		if command.Operation == "say" && command.TurnID != "" {
+			if err := hub.Store.Write(ctx, func(transaction *store.Tx) error {
+				caller, err := transaction.Turn(command.TurnID)
+				if errors.Is(err, sql.ErrNoRows) {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if caller.RoleID != "coordinator" {
+					return errors.New("workers cannot call say; finish your turn and Hub will automatically deliver [WORKER_RESULT] to coordinator")
+				}
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+		}
 		if command.Operation != "say" {
 			text = "/" + strings.TrimPrefix(command.Operation, "room ")
 		}
