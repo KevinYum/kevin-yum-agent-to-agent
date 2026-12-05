@@ -140,6 +140,19 @@ func ModelMetrics(health ModelHealth) string {
 	return summary
 }
 
+func formatTimerInterval(seconds int64) string {
+	if seconds <= 0 {
+		return ""
+	}
+	if seconds%3600 == 0 {
+		return fmt.Sprintf("%dh", seconds/3600)
+	}
+	if seconds%60 == 0 {
+		return fmt.Sprintf("%dm", seconds/60)
+	}
+	return fmt.Sprintf("%ds", seconds)
+}
+
 func RenderCard(state Snapshot, roomID, consoleURL string) map[string]any {
 	return RenderCardView(state, roomID, consoleURL, "10m", false)
 }
@@ -232,18 +245,29 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 		var activeLines []string
 		for _, role := range room.Roles {
 			status := role.State()
-			if status == "Idle" && !role.Queued() {
+			if status == "Idle" && !role.Queued() && !role.Scheduled() {
 				continue
 			}
-			tag := ""
+			var tags []string
 			if status == "Error" {
-				tag = "Error · "
+				tags = append(tags, "Error")
 			} else if role.Running() && role.LastOutcome == "Failed" {
-				tag = "重试中 · "
+				tags = append(tags, "重试中")
 			} else if status == "Idle" && role.Queued() {
-				tag = "Queued · "
+				tags = append(tags, "Queued")
 			} else if role.Running() && role.Queued() {
-				tag = "Running/Queued · "
+				tags = append(tags, "Running/Queued")
+			}
+			if role.Scheduled() {
+				if iv := formatTimerInterval(role.TimerInterval); iv != "" {
+					tags = append(tags, "定时 "+iv)
+				} else {
+					tags = append(tags, "定时")
+				}
+			}
+			tag := ""
+			if len(tags) > 0 {
+				tag = strings.Join(tags, " · ") + " · "
 			}
 			activeLines = append(activeLines, fmt.Sprintf("<font color='grey'>　└ %s · %s%s</font>",
 				escaped(role.ID), tag, escaped(FormatModelLabel(role.Runner, role.Provider, role.Model))))

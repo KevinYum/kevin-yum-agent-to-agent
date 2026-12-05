@@ -114,6 +114,8 @@ type Role struct {
 	Provider       string `json:"provider"`
 	SessionPrefix  string `json:"session_prefix"`
 	Enabled        bool   `json:"enabled"`
+	ActiveTimers   int    `json:"active_timers,omitempty"`
+	TimerInterval  int64  `json:"timer_interval,omitempty"`
 	Turns          []Turn `json:"turns"`
 	roleType       string
 }
@@ -315,14 +317,19 @@ FROM turns WHERE phase IN ('Queued','Running') ORDER BY turns.created_at,turns.t
 	if err != nil {
 		return state, err
 	}
-	err = readRows(ctx, transaction, `SELECT room_id, COUNT(*) FROM timers WHERE remaining > 0 GROUP BY room_id`, func(rows *sql.Rows) error {
-		var roomID string
+	err = readRows(ctx, transaction, `SELECT room_id, role_id, COUNT(*), COALESCE(MIN(NULLIF(interval,0)),0) FROM timers WHERE remaining > 0 GROUP BY room_id, role_id`, func(rows *sql.Rows) error {
+		var roomID, roleID string
 		var count int
-		if err := rows.Scan(&roomID, &count); err != nil {
+		var interval int64
+		if err := rows.Scan(&roomID, &roleID, &count, &interval); err != nil {
 			return err
 		}
 		if roomIndex, ok := roomIndices[roomID]; ok {
-			state.Rooms[roomIndex].ActiveTimers = count
+			state.Rooms[roomIndex].ActiveTimers += count
+			if roleIndex, ok := roleIndices[[2]string{roomID, roleID}]; ok {
+				state.Rooms[roomIndex].Roles[roleIndex].ActiveTimers = count
+				state.Rooms[roomIndex].Roles[roleIndex].TimerInterval = interval
+			}
 		}
 		return nil
 	})

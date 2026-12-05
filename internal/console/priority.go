@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"strings"
 )
 
 const DefaultDisplayLimit = 8
@@ -42,6 +43,10 @@ func (role Role) Queued() bool {
 		}
 	}
 	return false
+}
+
+func (role Role) Scheduled() bool {
+	return role.Enabled && role.ActiveTimers > 0
 }
 
 func (role Role) Active() bool {
@@ -147,23 +152,31 @@ func (room Room) Label() string {
 }
 
 func (room Room) RoleCounts() string {
-	errors, running := 0, 0
+	errors, running, scheduled := 0, 0, 0
 	for _, role := range room.Roles {
 		switch role.State() {
 		case "Error":
 			errors++
 		case "Running":
 			running++
+		default:
+			if role.Scheduled() {
+				scheduled++
+			}
 		}
 	}
-	if errors > 0 && running > 0 {
-		return fmt.Sprintf("%d error · %d running", errors, running)
-	}
+	var parts []string
 	if errors > 0 {
-		return fmt.Sprintf("%d error", errors)
+		parts = append(parts, fmt.Sprintf("%d error", errors))
 	}
 	if running > 0 {
-		return fmt.Sprintf("%d running", running)
+		parts = append(parts, fmt.Sprintf("%d running", running))
+	}
+	if scheduled > 0 {
+		parts = append(parts, fmt.Sprintf("%d 定时", scheduled))
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, " · ")
 	}
 	if room.ActiveTimers > 0 {
 		return "定时巡检中"
@@ -171,9 +184,22 @@ func (room Room) RoleCounts() string {
 	return ""
 }
 
+func roleOrder(role Role) int {
+	switch role.State() {
+	case "Error":
+		return 0
+	case "Running":
+		return 1
+	default:
+		if role.Scheduled() {
+			return 2
+		}
+		return 3
+	}
+}
+
 func PrioritizeRooms(rooms []Room) []Room {
 	ordered := append([]Room{}, rooms...)
-	rolePriority := map[string]int{"Error": 0, "Running": 1, "Idle": 2}
 	for index := range ordered {
 		room := &ordered[index]
 		room.Roles = append([]Role{}, room.Roles...)
@@ -181,7 +207,7 @@ func PrioritizeRooms(rooms []Room) []Room {
 			room.Roles[roleIndex].DisplayState = room.Roles[roleIndex].State()
 		}
 		slices.SortFunc(room.Roles, func(left, right Role) int {
-			if order := cmp.Compare(rolePriority[left.State()], rolePriority[right.State()]); order != 0 {
+			if order := cmp.Compare(roleOrder(left), roleOrder(right)); order != 0 {
 				return order
 			}
 			if order := cmp.Compare(right.LastActivityAt, left.LastActivityAt); order != 0 {

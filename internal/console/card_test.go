@@ -149,6 +149,7 @@ func TestCardGroupsRolesByRealRoomNameAndOmitsVolatileFields(t *testing.T) {
 	state.Rooms[1].Status = "active"
 	state.Rooms[1].Roles = []Role{
 		{ID: "worker-active", Node: "boe-cn", Model: "default", Runner: "agy", Enabled: true, Turns: []Turn{{Phase: "Running"}}},
+		{ID: "worker-patrol", Node: "boe-cn", Model: "gemini-4-neon-high", Runner: "agy", Enabled: true, ActiveTimers: 1, TimerInterval: 900},
 		{ID: "worker-idle", Node: "boe-cn", Model: "default", Runner: "agy", Enabled: true},
 	}
 	card := RenderCard(state, "active", "http://console.test")
@@ -156,8 +157,8 @@ func TestCardGroupsRolesByRealRoomNameAndOmitsVolatileFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, required := range []string{"collapsible_panel", "down-small-ccm_outlined", "🟢 **真实任务群** · 1 running",
-		"worker-active", "open_url", "console_refresh"} {
+	for _, required := range []string{"collapsible_panel", "down-small-ccm_outlined", "🟢 **真实任务群** · 1 running · 1 定时",
+		"worker-active", "worker-patrol · 定时 15m · Gemini (gemini-4-neon-high)", "open_url", "console_refresh"} {
 		if !strings.Contains(string(first), required) {
 			t.Fatal("missing card field", required)
 		}
