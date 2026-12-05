@@ -126,10 +126,10 @@ function agentPanel(agent) {
   return panel;
 }
 function roomLabel(state) {
-  return {error:'🚨 error', need_input:'🙋 need_input', active:'🟢 active', done:'✅ done', paused:'⏸️ paused', closed:'closed'}[state] || state;
+  return {error:'🚨 error', need_input:'🙋 need_input', active:'🟢 active', idle:'🟡 idle', done:'✅ done', paused:'⏸️ paused', closed:'closed'}[state] || state;
 }
 function roomTone(state) {
-  return state === 'error' ? 'bad' : state === 'need_input' ? 'warn' : state === 'active' ? 'good' : '';
+  return state === 'error' ? 'bad' : (state === 'need_input' || state === 'idle') ? 'warn' : state === 'active' ? 'good' : '';
 }
 function render(state) {
   snapshot = state;

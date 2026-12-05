@@ -25,11 +25,11 @@ func discreteFingerprint(state console.Snapshot) [32]byte {
 	rooms := slices.Clone(state.Rooms)
 	slices.SortFunc(rooms, func(left, right console.Room) int { return cmp.Compare(left.ID, right.ID) })
 	for _, room := range rooms {
-		fields = append(fields, []any{room.ID, room.Name, room.Status, room.RoomState, room.State()})
+		fields = append(fields, []any{room.ID, room.Name, room.Status, room.RoomState, room.State(), room.ActiveTimers})
 		roles := slices.Clone(room.Roles)
 		slices.SortFunc(roles, func(left, right console.Role) int { return cmp.Compare(left.ID, right.ID) })
 		for _, role := range roles {
-			fields = append(fields, []any{room.ID, role.ID, role.Node, role.Runner, role.Provider, role.Model, role.Enabled, role.State(), role.LastOutcome == "Failed"})
+			fields = append(fields, []any{room.ID, role.ID, role.Node, role.Runner, role.Provider, role.Model, role.Enabled, role.State(), role.Queued(), role.LastOutcome == "Failed"})
 		}
 	}
 	for _, health := range state.Models10m {

@@ -54,10 +54,22 @@ func RenderCard(state Snapshot, roomID, consoleURL string) map[string]any {
 	return RenderCardView(state, roomID, consoleURL, "10m", false)
 }
 
+func conciergeHasActiveWorker(room Room) bool {
+	for _, role := range room.Roles {
+		if role.ID == "coordinator" {
+			continue
+		}
+		if role.State() == "Error" || role.Active() {
+			return true
+		}
+	}
+	return false
+}
+
 func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshing bool) map[string]any {
-	models, health, modelTitle := state.Models10m, state.Health, "模型 · 最近 10 分钟"
+	models, modelTitle := state.Models10m, "模型 · 最近 10 分钟"
 	if bucket == "24h" {
-		models, health, modelTitle = state.Models24h, state.Health24h, "模型 · 最近 24h（小时桶）"
+		models, modelTitle = state.Models24h, "模型 · 最近 24h（小时桶）"
 	} else {
 		bucket = "10m"
 	}
@@ -72,42 +84,64 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 	if selected.Kind == "concierge" {
 		title = "🌐 A2A 全局控制台"
 	}
-	running := 0
-	for _, node := range state.Nodes {
-		running += node.ActiveTurns
-	}
-	summary := fmt.Sprintf("**%s** · %s\n**%d running** · turns %d · errors %d\nHub PID %d · WS %t",
-		escaped(selected.Name), selected.Label(), running, health.Turns, health.Errors, state.Hub.PID, state.Hub.WSConnected)
-	summary += " · " + bucket
-	if refreshing {
-		summary = "**⏳ 正在刷新全部状态…**\n" + summary
-	}
-	if !state.Hub.StartedAt.IsZero() {
-		summary += " · started " + state.Hub.StartedAt.In(time.FixedZone("CST", 8*3600)).Format("01-02 15:04")
-	}
-	for _, node := range state.Nodes {
-		summary += fmt.Sprintf("\n%s · %s · %d running", escaped(node.Name), node.State, node.ActiveTurns)
-		if node.StateChangedAt != nil {
-			summary += " · since " + node.StateChangedAt.In(time.FixedZone("CST", 8*3600)).Format("01-02 15:04")
-		}
-	}
 	limit := state.DisplayLimit
 	if limit <= 0 {
 		limit = DefaultDisplayLimit
 	}
-	rooms, hidden := VisibleRooms(state.Rooms, limit)
+	var displaySource []Room
 	if selected.Kind == "concierge" {
-		counts := [4]int{}
 		for _, room := range state.Rooms {
+			if room.Kind == "concierge" && !conciergeHasActiveWorker(room) {
+				continue
+			}
+			displaySource = append(displaySource, room)
+		}
+	} else {
+		displaySource = []Room{selected}
+	}
+	rooms, hidden := VisibleRooms(displaySource, limit)
+	if selected.Kind != "concierge" {
+		rooms, hidden = PrioritizeRooms([]Room{selected}), 0
+	}
+	var summaryLines []string
+	if refreshing {
+		summaryLines = append(summaryLines, "**⏳ 正在刷新全部状态…**")
+	}
+	if selected.Kind == "concierge" {
+		counts := [5]int{}
+		for _, room := range displaySource {
 			if priority := room.Priority(); priority < len(counts) {
 				counts[priority]++
 			}
 		}
-		summary += fmt.Sprintf("\n🚨 error %d · 🙋 need_input %d · 🟢 active %d · ✅ done / ⏸️ paused %d\ndisplay_limit %d · 活跃项全部展示",
-			counts[0], counts[1], counts[2], counts[3], limit)
+		summaryLines = append(summaryLines, fmt.Sprintf("🚨 error %d · 🙋 need_input %d · 🟢 active %d · 🟡 idle %d · ⏸️ paused %d",
+			counts[0], counts[1], counts[2], counts[3], counts[4]))
 	} else {
-		rooms, hidden = PrioritizeRooms([]Room{selected}), 0
+		line := fmt.Sprintf("**%s** · %s", escaped(selected.Name), selected.Label())
+		if rc := selected.RoleCounts(); rc != "" {
+			line += " · " + rc
+		}
+		summaryLines = append(summaryLines, line)
 	}
+	if len(state.Nodes) > 0 {
+		nodeParts := make([]string, 0, len(state.Nodes))
+		for _, node := range state.Nodes {
+			if node.State == "Ready" {
+				nodeParts = append(nodeParts, fmt.Sprintf("%s ✅ %d running", escaped(node.Name), node.ActiveTurns))
+			} else {
+				part := fmt.Sprintf("%s ⚠️ %s", escaped(node.Name), node.State)
+				if node.StateChangedAt != nil {
+					part += " (" + node.StateChangedAt.In(time.FixedZone("CST", 8*3600)).Format("15:04") + ")"
+				}
+				nodeParts = append(nodeParts, part)
+			}
+		}
+		summaryLines = append(summaryLines, "节点："+strings.Join(nodeParts, " · "))
+	}
+	if !state.Hub.WSConnected && state.Hub.PID > 0 {
+		summaryLines = append(summaryLines, "⚠️ 飞书 WS 未连接")
+	}
+	summary := strings.Join(summaryLines, "\n")
 	elements := []any{map[string]any{"tag": "column_set", "flex_mode": "none", "columns": []any{
 		map[string]any{"tag": "column", "width": "weighted", "weight": 1,
 			"background_style": "blue-50", "padding": "8px", "elements": []any{cardText(summary)}}}}}
@@ -116,38 +150,43 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 		if room.Status == "closed" {
 			continue
 		}
-		var lines []string
+		var activeLines []string
 		for _, role := range room.Roles {
-			provider := role.Provider
-			if provider == "" {
-				provider = "default"
-			}
 			status := role.State()
+			if status == "Idle" && !role.Queued() {
+				continue
+			}
 			if role.Running() && role.LastOutcome == "Failed" {
 				status = "Running（上轮失败重试中）"
+			} else if status == "Idle" && role.Queued() {
+				status = "Queued"
+			} else if role.Running() && role.Queued() {
+				status += " · Queued"
 			}
-			if !role.Enabled {
-				status += " · Disabled"
-			}
-			for _, turn := range role.Turns {
-				if turn.Phase == "Queued" {
-					status += " · Queued"
-					break
-				}
-			}
-			lines = append(lines, fmt.Sprintf("**%s** · %s\n%s · %s/%s · %s",
-				escaped(role.ID), status, escaped(role.Node), escaped(role.Runner), escaped(provider), escaped(role.Model)))
+			activeLines = append(activeLines, fmt.Sprintf("**%s** · %s · %s",
+				escaped(role.ID), status, escaped(role.Model)))
 		}
-		if len(lines) == 0 {
-			lines = append(lines, "暂无挂载角色")
+		header := fmt.Sprintf("%s · %s", room.Name, room.Label())
+		if rc := room.RoleCounts(); rc != "" {
+			header += " · " + rc
 		}
-		roomPanels = append(roomPanels, panel(fmt.Sprintf("%s · %s · %s", room.Name, room.Label(), room.RoleCounts()),
-			room.Priority() < 3, []any{cardText(strings.Join(lines, "\n\n"))}))
+		if len(activeLines) > 0 {
+			roomPanels = append(roomPanels, panel(header, room.Priority() < 4, []any{cardText(strings.Join(activeLines, "\n"))}))
+		} else {
+			line := fmt.Sprintf("%s · **%s**", room.Label(), escaped(room.Name))
+			if rc := room.RoleCounts(); rc != "" {
+				line += " · " + rc
+			}
+			roomPanels = append(roomPanels, cardText(line))
+		}
+	}
+	if len(roomPanels) == 0 {
+		roomPanels = append(roomPanels, cardText("暂无活跃任务"))
 	}
 	if hidden > 0 {
 		roomPanels = append(roomPanels, cardText(fmt.Sprintf("另有 %d 个已完工/暂停任务，见 Web 控制台", hidden)))
 	}
-	elements = append(elements, panel("房间与协作者", true, roomPanels))
+	elements = append(elements, panel("任务房间", true, roomPanels))
 	modelLines := []string{}
 	for _, health := range models {
 		provider := health.Provider
@@ -160,7 +199,7 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 	if len(modelLines) == 0 {
 		modelLines = append(modelLines, "0 turns (暂无样本)")
 	}
-	modelLines = append(modelLines, "普通模型：errors/turns；model_hub：出现 errors 或额度/限流/排队/重连/HTTP/timeout 信号的去重轮次/turns。仅统计已结算轮次，Running 诊断尚未入库；主动中断不计，仅等待时长不计错误。")
+	modelLines = append(modelLines, "<font color='grey'>口径：已结算轮次 error_rate（model_hub 含限流/超时/额度去重信号，不含主动中断）</font>")
 	tabButton := func(label, target string) map[string]any {
 		active := bucket == target
 		style := "default"

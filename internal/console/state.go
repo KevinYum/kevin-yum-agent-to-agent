@@ -82,6 +82,7 @@ type Room struct {
 	RoomState      string `json:"room_state"`
 	DisplayState   string `json:"display_state"`
 	LastActivityAt int64  `json:"last_activity_at"`
+	ActiveTimers   int    `json:"active_timers"`
 	ID             string `json:"room_id"`
 	Slug           string `json:"slug"`
 	Name           string `json:"name"`
@@ -297,6 +298,20 @@ FROM turns WHERE phase IN ('Queued','Running') ORDER BY turns.created_at,turns.t
 		}
 		if turn.Phase == "Running" {
 			activeTurns[node]++
+		}
+		return nil
+	})
+	if err != nil {
+		return state, err
+	}
+	err = readRows(ctx, transaction, `SELECT room_id, COUNT(*) FROM timers WHERE remaining > 0 GROUP BY room_id`, func(rows *sql.Rows) error {
+		var roomID string
+		var count int
+		if err := rows.Scan(&roomID, &count); err != nil {
+			return err
+		}
+		if roomIndex, ok := roomIndices[roomID]; ok {
+			state.Rooms[roomIndex].ActiveTimers = count
 		}
 		return nil
 	})

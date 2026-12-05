@@ -2,9 +2,13 @@
 
 ## 房间与角色
 
-房间与协作者合并分组，使用真实飞书群名。内部优先级仍为 error > need_input > active > done/paused，文案不展示 P0/P1/P2/P3。同级按最近活动倒序，活跃项不受默认 8 项配额截断。
+房间与协作者合并分组，使用真实飞书群名。内部 5 级优先级为 `error > need_input > active > idle > done/paused`，文案不展示 P0/P1/P2/P3。同级按最近活动倒序，未停止房间（`error / need_input / active / idle`）不受默认 8 项配额截断。
 
-角色先判断当前 Running，再判断历史失败。失败后已重试的角色显示 `Running（上轮失败重试中）`，不会独自使房间变 error；未运行且最近有效结果失败才是 Error。组标题支持 `2 error · 1 running`、`2 error`、`1 running`、`0 running`，每个角色最多计一次。组内仍按 Error > Running > Idle 排序。
+- `active` 仅代表真正在干活（存在 `Running` / `Queued` 轮次或活跃定时巡检）或常驻总控台；未暂停但当前 `0 running / 0 queued / 0 timers` 的任务群标为 **`🟡 idle`**（等待下一步输入），与正在干活的 `🟢 active` 及预期无行为的 `⏸️ paused / ✅ done` 明确区分。
+- 全局控制台默认不把总控台自身列进任务房间（除非总控台有活跃/异常 Worker），顶部仅保留全局态势计数与紧凑节点状态，隐藏冗余技术字段。
+- 卡片内只展示 `Error / Running / Queued` 角色（彻底隐藏 `Idle` 与已卸载 `Disabled` 角色）；无活跃/异常角色的房间直接单行紧凑展示，不再套空壳折叠面板。
+- 角色先判断当前 Running，再判断启用状态下的历史失败。失败后已重试的角色显示 `Running（上轮失败重试中）`，不会独自使房间变 error；未运行且最近有效结果失败才是 Error。组标题支持 `2 error · 1 running`、`2 error`、`1 running`，每个角色最多计一次。组内仍按 Error > Running > Idle 排序。
+- 模型面板内置并排 **`10m` / `24h`** sub-tab 切换，卡片底部只保留全局操作（打开 Web 控制台 + 手动刷新）。
 
 ## 10m / 24h
 

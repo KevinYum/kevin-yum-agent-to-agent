@@ -35,14 +35,39 @@ func (role Role) Running() bool {
 	return false
 }
 
+func (role Role) Queued() bool {
+	for _, turn := range role.Turns {
+		if turn.Phase == "Queued" {
+			return true
+		}
+	}
+	return false
+}
+
+func (role Role) Active() bool {
+	return role.Running() || role.Queued()
+}
+
 func (role Role) State() string {
 	if role.Running() {
 		return "Running"
 	}
-	if role.LastOutcome == "Failed" {
+	if role.Enabled && role.LastOutcome == "Failed" {
 		return "Error"
 	}
 	return "Idle"
+}
+
+func (room Room) HasActiveWork() bool {
+	if room.ActiveTimers > 0 {
+		return true
+	}
+	for _, role := range room.Roles {
+		if role.Active() {
+			return true
+		}
+	}
+	return false
 }
 
 func (room Room) State() string {
@@ -61,7 +86,10 @@ func (room Room) State() string {
 		return "done"
 	}
 	if room.Status == "active" {
-		return "active"
+		if room.Kind == "concierge" || room.HasActiveWork() {
+			return "active"
+		}
+		return "idle"
 	}
 	return "paused"
 }
@@ -74,10 +102,12 @@ func (room Room) Priority() int {
 		return 1
 	case "active":
 		return 2
-	case "done", "paused":
+	case "idle":
 		return 3
-	default:
+	case "done", "paused":
 		return 4
+	default:
+		return 5
 	}
 }
 
@@ -89,6 +119,8 @@ func (room Room) Label() string {
 		return "🙋 need_input"
 	case "active":
 		return "🟢 active"
+	case "idle":
+		return "🟡 idle"
 	case "done":
 		return "✅ done"
 	case "paused":
@@ -114,7 +146,13 @@ func (room Room) RoleCounts() string {
 	if errors > 0 {
 		return fmt.Sprintf("%d error", errors)
 	}
-	return fmt.Sprintf("%d running", running)
+	if running > 0 {
+		return fmt.Sprintf("%d running", running)
+	}
+	if room.ActiveTimers > 0 {
+		return "定时巡检中"
+	}
+	return ""
 }
 
 func PrioritizeRooms(rooms []Room) []Room {
@@ -157,10 +195,10 @@ func VisibleRooms(rooms []Room, limit int) ([]Room, int) {
 	hidden := 0
 	for _, room := range PrioritizeRooms(rooms) {
 		priority := room.Priority()
-		if priority > 3 {
+		if priority > 4 {
 			continue
 		}
-		if priority < 3 || len(visible) < limit {
+		if priority < 4 || len(visible) < limit {
 			visible = append(visible, room)
 		} else {
 			hidden++

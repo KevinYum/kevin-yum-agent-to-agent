@@ -279,8 +279,10 @@ func TestRefreshDoesNotLoseEventsObservedWhileLoading(t *testing.T) {
 	control, patches := consoleActionSetup(t)
 	older := *control.consoleState
 	older.Hub.PID = 111
+	older.Rooms = append(append([]console.Room{}, older.Rooms...), console.Room{ID: "task-1", Name: "任务-111", Kind: "task", Status: "active"})
 	newer := older
 	newer.Hub.PID = 222
+	newer.Rooms = append(append([]console.Room{}, control.consoleState.Rooms...), console.Room{ID: "task-1", Name: "任务-222", Kind: "task", Status: "active"})
 	newer.At = newer.At.Add(time.Minute)
 	started, release := make(chan struct{}), make(chan struct{})
 	var reads atomic.Int32
@@ -311,7 +313,7 @@ func TestRefreshDoesNotLoseEventsObservedWhileLoading(t *testing.T) {
 		return control.consoleState.Hub.PID == 222
 	})
 	close(release)
-	for _, expected := range []string{"Hub PID 111", "Hub PID 222"} {
+	for _, expected := range []string{"任务-111", "任务-222"} {
 		select {
 		case patch := <-patches:
 			if !strings.Contains(patch.content, expected) {

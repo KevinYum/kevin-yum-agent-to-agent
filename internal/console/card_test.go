@@ -93,29 +93,33 @@ func TestCardGroupsRolesByRealRoomNameAndOmitsVolatileFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	state.Rooms[0].Name = "总控 <test> *name*"
+	state.Rooms[0].Roles = append(state.Rooms[0].Roles, Role{ID: "worker-disabled", Enabled: false, LastOutcome: "Failed"})
 	state.Rooms[1].Name = "真实任务群"
-	state.Rooms[1].Roles = []Role{{ID: "worker-other", Node: "boe-cn", Model: "default", Runner: "agy", Enabled: true}}
+	state.Rooms[1].Status = "active"
+	state.Rooms[1].Roles = []Role{
+		{ID: "worker-active", Node: "boe-cn", Model: "default", Runner: "agy", Enabled: true, Turns: []Turn{{Phase: "Running"}}},
+		{ID: "worker-idle", Node: "boe-cn", Model: "default", Runner: "agy", Enabled: true},
+	}
 	card := RenderCard(state, "active", "http://console.test")
 	first, err := json.Marshal(card)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, required := range []string{"collapsible_panel", "总控", "真实任务群 · ⏸️ paused · 0 running",
-		"worker-other", "coordinator", "error_rate", "open_url", "console_refresh"} {
+	for _, required := range []string{"collapsible_panel", "真实任务群 · 🟢 active · 1 running",
+		"worker-active", "error_rate", "open_url", "console_refresh"} {
 		if !strings.Contains(string(first), required) {
 			t.Fatal("missing card field", required)
 		}
 	}
-	for _, forbidden := range []string{"slow", "拥挤", "快模型", "慢", "session-pref", "room-closed", "<test>"} {
+	for _, forbidden := range []string{"slow", "拥挤", "快模型", "慢", "session-pref", "room-closed", "<test>", "worker-idle", "worker-disabled", "Hub PID", "display_limit"} {
 		if strings.Contains(string(first), forbidden) {
 			t.Fatal("unexpected content", forbidden)
 		}
 	}
 	elements := card["body"].(map[string]any)["elements"].([]any)
 	groups := elements[1].(map[string]any)["elements"].([]any)
-	if len(groups) != 2 || !strings.Contains(groups[0].(map[string]any)["elements"].([]any)[0].(map[string]any)["content"].(string), "coordinator") ||
-		strings.Contains(groups[1].(map[string]any)["elements"].([]any)[0].(map[string]any)["content"].(string), "coordinator") {
-		t.Fatal("roles escaped their room grouping")
+	if len(groups) != 1 || !strings.Contains(groups[0].(map[string]any)["elements"].([]any)[0].(map[string]any)["content"].(string), "worker-active") {
+		t.Fatal("expected only task room with active worker, omitting idle concierge and idle roles", groups)
 	}
 	state.At = state.At.Add(time.Hour)
 	state.Hub.Uptime += 3600
@@ -132,7 +136,7 @@ func TestCardGroupsRolesByRealRoomNameAndOmitsVolatileFields(t *testing.T) {
 
 func TestRetryRunningPrecedesHistoricalFailureAndMixedCounts(t *testing.T) {
 	retry := Role{ID: "worker-retry", LastOutcome: "Failed", Turns: []Turn{{Phase: "Running"}}, Enabled: true}
-	room := Room{ID: "room", Name: "任务群", Kind: "concierge", Status: "active", Roles: []Role{retry}}
+	room := Room{ID: "room", Name: "任务群", Kind: "task", Status: "active", Roles: []Role{retry}}
 	if retry.State() != "Running" || room.State() != "active" {
 		t.Fatal("retry falsely marked error", retry.State(), room.State())
 	}
@@ -140,11 +144,11 @@ func TestRetryRunningPrecedesHistoricalFailureAndMixedCounts(t *testing.T) {
 		errors, running int
 		want            string
 	}{
-		{0, 0, "0 running"}, {2, 0, "2 error"}, {0, 1, "1 running"}, {2, 1, "2 error · 1 running"},
+		{0, 0, ""}, {2, 0, "2 error"}, {0, 1, "1 running"}, {2, 1, "2 error · 1 running"},
 	} {
 		room.Roles = nil
 		for range test.errors {
-			room.Roles = append(room.Roles, Role{ID: "failed", LastOutcome: "Failed"})
+			room.Roles = append(room.Roles, Role{ID: "failed", LastOutcome: "Failed", Enabled: true})
 		}
 		for range test.running {
 			room.Roles = append(room.Roles, retry)
@@ -157,7 +161,7 @@ func TestRetryRunningPrecedesHistoricalFailureAndMixedCounts(t *testing.T) {
 			t.Fatal(err)
 		}
 		text := string(card)
-		if !strings.Contains(text, " · "+test.want) {
+		if test.want != "" && !strings.Contains(text, " · "+test.want) {
 			t.Fatal("missing room counts", text)
 		}
 		for _, forbidden := range []string{"P0", "P1", "P2", "P3"} {
