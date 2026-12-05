@@ -83,7 +83,7 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 		return map[string]any{"liveness": "ok", "readiness": map[string]any{
 			"ws_connected": hub.Feishu.Connected(), "nodes": hub.Broker.States()}, "turns": turns}, nil
 	case "hub restart":
-		return "pending_restart", hub.Reconciler.PendingRestart(ctx, command.TurnID)
+		return hub.restartCommand(ctx, command)
 	case "room list":
 		return hub.Store.Rooms(ctx)
 	case "room create":
@@ -264,4 +264,58 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 	default:
 		return nil, fmt.Errorf("unknown operation %q", command.Operation)
 	}
+}
+
+func (hub *Hub) restartCommand(ctx context.Context, command Command) (any, error) {
+	callerRoomID := strings.TrimSpace(command.Room.RoomID)
+	if command.TurnID != "" {
+		turns, err := hub.Store.Turns(ctx, "WHERE turn_id=?", command.TurnID)
+		if err != nil {
+			return nil, err
+		}
+		if len(turns) > 0 && turns[0].RoomID != "" {
+			callerRoomID = turns[0].RoomID
+		}
+	}
+	if callerRoomID != "" {
+		callerRoom, err := hub.Store.Room(ctx, callerRoomID)
+		if err == nil && callerRoom.Kind != "concierge" {
+			rooms, err := hub.Store.Rooms(ctx)
+			if err != nil {
+				return nil, err
+			}
+			var concierge *model.Room
+			for index := range rooms {
+				if rooms[index].Kind == "concierge" && rooms[index].Status != "closed" {
+					concierge = &rooms[index]
+					break
+				}
+			}
+			if concierge == nil {
+				return nil, errors.New("hub restart is restricted to the concierge room; no active concierge room found")
+			}
+			reason := strings.TrimSpace(command.Text)
+			if reason == "" {
+				reason = "子任务请求平滑重启 Hub"
+			}
+			msgID := command.MessageID
+			if msgID == "" {
+				msgID = uuid.NewString()
+			}
+			body := fmt.Sprintf("[HUB_RESTART_REQUEST] 来自子任务群 %s（%s）的 Hub 重启请求。\n原因/摘要：%s\n请总控先通过 a2a ctl room list 与 a2a ctl hub status 统筹核查所有活跃任务状态，确认安全窗口后由总控统一执行 a2a ctl hub restart。",
+				callerRoom.RoomID, callerRoom.Slug, reason)
+			if err := hub.Reconciler.Ingest(ctx, model.InboxEvent{
+				MessageID: msgID, RoomID: concierge.RoomID, SenderOpenID: hub.Config.OwnerOpenID,
+				Source: "cli", TargetRole: "coordinator", Body: body}); err != nil {
+				return nil, err
+			}
+			return map[string]any{
+				"status":            "forwarded_to_concierge",
+				"concierge_room_id": concierge.RoomID,
+				"from_room_id":      callerRoom.RoomID,
+				"message_id":        msgID,
+			}, nil
+		}
+	}
+	return "pending_restart", hub.Reconciler.PendingRestart(ctx, command.TurnID)
 }

@@ -676,3 +676,69 @@ func TestSayToCoordinatorIgnoresInheritedCallingTurn(t *testing.T) {
 		t.Fatal("explicit worker say lost dispatch semantics", children, err)
 	}
 }
+
+func TestHubRestartRestrictedToConciergeAndForwardsTaskRequest(t *testing.T) {
+	config := faultConfig(t)
+	seed(t, config)
+	control, err := Open(context.Background(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer control.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- control.Reconciler.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	if err := control.Store.Write(ctx, func(transaction *store.Tx) error {
+		if err := transaction.PutRoom(model.Room{RoomID: "concierge", Slug: "A2A 总控台", ChatID: "chat-concierge", Kind: "concierge", Persistent: true, Status: "active"}); err != nil {
+			return err
+		}
+		if err := transaction.PutAgent(model.Agent{RoomID: "concierge", RoleID: "coordinator", RoleType: "coordinator", Node: "boe-cn", Runner: "agy", Model: "m", Workdir: "/tmp", Enabled: true}); err != nil {
+			return err
+		}
+		if err := transaction.PutTurn(model.Turn{TurnID: "task-turn", RoomID: "room", RoleID: "coordinator", Phase: model.Running, Trigger: "human", CauseID: "c1"}); err != nil {
+			return err
+		}
+		return transaction.PutTurn(model.Turn{TurnID: "concierge-turn", RoomID: "concierge", RoleID: "coordinator", Phase: model.Running, Trigger: "human", CauseID: "c2"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Task room restart must NOT set pending_restart, and must forward to concierge.
+	forwarded, err := control.Execute(ctx, Command{
+		Operation: "hub restart",
+		Room:      model.Room{RoomID: "concierge"}, // spoofed room must be overridden by task-turn's RoomID
+		TurnID:    "task-turn",
+		Text:      "upgrade hub binary",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, ok := forwarded.(map[string]any)
+	if !ok || info["status"] != "forwarded_to_concierge" || info["concierge_room_id"] != "concierge" || info["from_room_id"] != "room" {
+		t.Fatalf("unexpected forward result: %#v", forwarded)
+	}
+	pending, err := control.Store.Meta(ctx, "pending_restart")
+	if err != nil || pending != "" {
+		t.Fatalf("task room must not schedule pending_restart directly: %q %v", pending, err)
+	}
+	var body string
+	if err := control.Store.ReadDB.QueryRow("SELECT body FROM inbox_events WHERE room_id='concierge' ORDER BY created_at DESC LIMIT 1").Scan(&body); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(body, "[HUB_RESTART_REQUEST]") || !strings.Contains(body, "upgrade hub binary") {
+		t.Fatalf("concierge missing restart request body: %q", body)
+	}
+	// Concierge room restart must succeed directly.
+	direct, err := control.Execute(ctx, Command{
+		Operation: "hub restart",
+		Room:      model.Room{RoomID: "concierge"},
+		TurnID:    "concierge-turn",
+	})
+	if err != nil || direct != "pending_restart" {
+		t.Fatalf("concierge restart failed: %#v %v", direct, err)
+	}
+	pending, err = control.Store.Meta(ctx, "pending_restart")
+	if err != nil || pending != "waiting:concierge-turn" {
+		t.Fatalf("expected waiting:concierge-turn, got %q %v", pending, err)
+	}
+}

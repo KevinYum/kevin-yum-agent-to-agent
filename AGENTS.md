@@ -57,8 +57,9 @@ git add <files> && git commit -m "<concise English summary>" && git push origin 
 # 3. 另一端同步拉取最新 main（如在 Mac 改动则同步 BOE-CN，反之亦然）
 ssh BOE-CN 'cd ~/workspace/kevin-yum-agent-to-agent && git pull --ff-only'
 
-# 4. 涉及 src/a2a 或 Hub/Bridge 逻辑变更时，重启全局 Hub 退掉旧进程
-python3 skills/agent-to-agent/scripts/a2a.py hub restart --host BOE-CN
+# 4. 涉及 src/a2a 或 Hub/Bridge 逻辑变更时，由总控群（concierge）统一盘点全部活跃任务后平滑重启 Hub
+#    （子任务群严禁自行重启；调用 `a2a ctl hub restart --text "<摘要>"` 将自动转交总控群统筹执行）
+a2a ctl hub restart --text "<change summary and commit SHA>"
 ```
 
 ### 已有活跃 Task 统一切换到新 A2A（防双轨漏管 / WS 抢消息）
