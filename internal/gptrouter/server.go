@@ -180,7 +180,7 @@ func (server *Server) attempt(writer http.ResponseWriter, incoming *http.Request
 	tags := MetricTags{Reason: ticket.reason}
 	defer func() {
 		now := server.config.Now()
-		if total := now.Sub(started); ok && total > 90*time.Second {
+		if total := now.Sub(started); ok && total > 300*time.Second {
 			ok = false
 			tags.Timeout = true
 			slog.Warn("GPT upstream request exceeded slow limit threshold", "provider", upstream.Provider, "status", tags.StatusCode,

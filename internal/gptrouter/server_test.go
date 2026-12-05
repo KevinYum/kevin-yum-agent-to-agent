@@ -517,7 +517,7 @@ func TestHTTPErrorBodyReadUsesFirstByteTimeout(t *testing.T) {
 }
 
 func TestSlowRequestCountsAsSecondaryLimitError(t *testing.T) {
-	for _, seconds := range []int64{90, 91} {
+	for _, seconds := range []int64{300, 301} {
 		t.Run(fmt.Sprint(seconds), func(t *testing.T) {
 			var logs bytes.Buffer
 			previous := slog.Default()
@@ -533,21 +533,21 @@ func TestSlowRequestCountsAsSecondaryLimitError(t *testing.T) {
 				t.Fatal(body)
 			}
 			value := nextMetric(t, metrics)
-			if seconds == 90 {
+			if seconds == 300 {
 				if !value.ok || value.tags.congestion() || logs.Len() != 0 {
 					t.Fatal(value, logs.String())
 				}
 				return
 			}
 			if value.ok || !value.tags.Timeout || !value.tags.congestion() {
-				t.Fatalf("expected >90s slow request to count as secondary limit error: %+v", value)
+				t.Fatalf("expected >300s slow request to count as secondary limit error: %+v", value)
 			}
 			var record map[string]any
 			if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
 				t.Fatal(err, logs.String())
 			}
 			if record["level"] != "WARN" || record["provider"] != "model_hub" || record["status"] != float64(200) ||
-				record["prelude_ms"] != float64(91000) || record["total_ms"] != float64(91000) {
+				record["prelude_ms"] != float64(301000) || record["total_ms"] != float64(301000) {
 				t.Fatal(record)
 			}
 		})
