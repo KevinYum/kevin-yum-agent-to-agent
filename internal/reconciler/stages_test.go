@@ -141,7 +141,7 @@ func TestCheckpointCompletionWakeAndArchivedIsolation(t *testing.T) {
 	}
 }
 
-func TestFinalGateCannotSolveEarlyAndArchivedQueueCannotRun(t *testing.T) {
+func TestFinalGateAcceptanceAndArchivedQueueCannotRun(t *testing.T) {
 	spec, _ := workflow.Template("quick-fix")
 	harness := newWorkflowHarness(t, spec)
 	if err := harness.command("activate", ""); err != nil {
@@ -149,10 +149,7 @@ func TestFinalGateCannotSolveEarlyAndArchivedQueueCannotRun(t *testing.T) {
 	}
 	harness.tick()
 	harness.finish("execute", model.Succeeded, "Exact", "", "ready for approval")
-	if err := harness.control.AcceptSolved(context.Background(), "room", "", "chat"); err == nil {
-		t.Fatal("waiting final gate was accepted as solved")
-	}
-	if err := harness.command("approve", "execute"); err != nil {
+	if err := harness.control.AcceptSolved(context.Background(), "room", "", "chat"); err != nil {
 		t.Fatal(err)
 	}
 	harness.write(func(tx *store.Tx) error {
@@ -188,4 +185,127 @@ func TestFinalGateCannotSolveEarlyAndArchivedQueueCannotRun(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+func TestCheckpointRetryInvalidatesWakeAndRepeatsCompletionHistory(t *testing.T) {
+	harness := newWorkflowHarness(t, model.WorkflowSpec{Checkpoint: true, Nodes: []model.WorkflowNode{{ID: "step", Role: "worker-coder"}}})
+	if err := harness.command("activate", ""); err != nil {
+		t.Fatal(err)
+	}
+	harness.tick()
+	harness.finish("step", model.Succeeded, "Exact", "", "first completion")
+	previous := harness.workflow().State.CheckpointTurnID
+	if previous == "" || len(harness.outbox("reply")) != 1 {
+		t.Fatal("missing initial checkpoint")
+	}
+	if err := harness.command("retry", "step"); err != nil {
+		t.Fatal(err)
+	}
+	if current := harness.workflow(); current.State.CheckpointTurnID != "" || current.Status != model.WorkflowActive {
+		t.Fatal("retry retained obsolete checkpoint authorization", current)
+	}
+	harness.tick()
+	harness.finish("step", model.Succeeded, "Exact", "", "second completion")
+	current := harness.workflow()
+	if current.State.CheckpointTurnID == "" || current.State.CheckpointTurnID == previous || current.Status != model.WorkflowDone {
+		t.Fatal("re-completion did not enqueue a fresh checkpoint", current)
+	}
+	if cards := harness.outbox("reply"); len(cards) != 2 || !strings.Contains(string(cards[1].Payload), "second completion") {
+		t.Fatal("re-completion lost its history card", cards)
+	}
+}
+
+func TestCheckpointWakeRecoversOnlyInterruptedActiveStage(t *testing.T) {
+	for _, action := range []string{"pause", "new", "succeeded", "failed", "queued", "running", "closed", "archived"} {
+		t.Run(action, func(t *testing.T) {
+			harness := newWorkflowHarness(t, model.WorkflowSpec{Checkpoint: true, Nodes: []model.WorkflowNode{{ID: "step", Role: "worker-coder"}}})
+			if err := harness.command("activate", ""); err != nil {
+				t.Fatal(err)
+			}
+			harness.tick()
+			harness.finish("step", model.Succeeded, "Exact", "", "checkpoint evidence")
+			previous := harness.workflow().State.CheckpointTurnID
+			harness.write(func(transaction *store.Tx) error {
+				var jobs []job
+				switch action {
+				case "pause", "new", "closed":
+					command := "/" + action
+					if action == "closed" {
+						command = "/close"
+					}
+					if err := harness.control.control(transaction, model.InboxEvent{RoomID: "room", MessageID: action, Body: command}, &jobs); err != nil {
+						return err
+					}
+				case "archived":
+					wf, err := transaction.Workflow("room")
+					if err != nil {
+						return err
+					}
+					wf.Archived = true
+					if err := transaction.PutWorkflow(wf); err != nil {
+						return err
+					}
+					_, err = transaction.Exec("UPDATE turns SET phase=? WHERE turn_id=?", model.Interrupted, previous)
+					return err
+				default:
+					phase := map[string]model.Phase{"succeeded": model.Succeeded, "failed": model.Failed, "queued": model.Queued, "running": model.Running}[action]
+					_, err := transaction.Exec("UPDATE turns SET phase=? WHERE turn_id=?", phase, previous)
+					return err
+				}
+				return nil
+			})
+			reconcile := func() {
+				harness.write(func(transaction *store.Tx) error {
+					var jobs []job
+					return harness.control.reconcileWorkflows(transaction, &jobs)
+				})
+			}
+			reconcile()
+			if action == "pause" {
+				if harness.workflow().State.CheckpointTurnID != previous {
+					t.Fatal("checkpoint woke while paused")
+				}
+				harness.write(func(transaction *store.Tx) error {
+					var jobs []job
+					return harness.control.control(transaction, model.InboxEvent{RoomID: "room", MessageID: "resume", Body: "/resume"}, &jobs)
+				})
+				reconcile()
+			}
+			reconcile()
+			recovered := action == "pause" || action == "new"
+			current := harness.workflow()
+			if (current.State.CheckpointTurnID != previous) != recovered || current.State.CheckpointTurnID == "" {
+				t.Fatal("incorrect checkpoint recovery", current)
+			}
+			harness.write(func(transaction *store.Tx) error {
+				wakes, err := transaction.Turns("WHERE cause_id=?", "checkpoint:room:default")
+				expected := 1
+				if recovered {
+					expected = 2
+				}
+				if err != nil || len(wakes) != expected {
+					t.Fatal("checkpoint recovery was not idempotent", wakes, err)
+				}
+				wake, err := transaction.Turn(current.State.CheckpointTurnID)
+				agent, agentErr := transaction.Agent("room", "coordinator")
+				if recovered && (err != nil || agentErr != nil || wake.Phase != model.Queued || wake.SessionEpoch != agent.SessionEpoch ||
+					!strings.Contains(wake.Prompt, "[WORKFLOW_CHECKPOINT]") || !strings.Contains(wake.Prompt, "checkpoint evidence")) {
+					t.Fatal(wake, err, agentErr)
+				}
+				return err
+			})
+			if len(harness.outbox("reply")) != 1 {
+				t.Fatal("wake recovery duplicated completion history")
+			}
+		})
+	}
+}
+
+func TestMissingWorkflowSettlementDoesNotFailTick(t *testing.T) {
+	harness := newWorkflowHarness(t, workerSpec())
+	harness.write(func(transaction *store.Tx) error {
+		return harness.control.settleWorkflowTurn(transaction, model.Turn{TurnID: "orphan", RoomID: "room",
+			WorkflowID: "missing", WorkflowNodeID: "step", Phase: model.Succeeded})
+	})
+	harness.tick()
 }

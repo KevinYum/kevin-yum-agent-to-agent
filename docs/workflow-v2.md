@@ -55,13 +55,13 @@ a2a ctl turn cancel --room demo --role worker-coder
 
 Go 纯函数生成 SVG，不压缩链，完整展示每个节点；超过 32 节点使用紧凑框，宽层每行最多 8 节点。可选 rasterizer 通过 `uv run --no-project --index-url https://bytedpypi.byted.org/simple --with resvg-py` 使用系统 Noto Sans CJK 字体，内外统一限时 10 秒，长边动态缩放到不超过 4096px，PNG 上限 8 MiB，失败不阻断卡片。文字降级在超过 20 节点时仅展示前沿就绪与运行/待批/失败节点，折叠远端待执行项；阻塞列表最多列 5 项。图片按 SVG SHA-256 缓存在 `img_cache:*`；brief 的置顶 ID/轮换状态放 `card_slot:<room>:brief`，不改 rooms 表。总控仍只有原 `🌐 A2A 全局控制台` 与控制台按钮；Console、Runner、总控展示保持基线。
 
-回复指令行 `CARD_TITLE:`（最多 24 字）、`TASK_STATE:`、`NODE_RETRY:`、`NEXT_TARGET:` 不出现在正文。异常红、系统回执灰、待拍板紫、完成待验收绿、进展青、总控/Coordinator 默认蓝；节点 NotReady 告警保留橙色警示，不降级成普通灰色操作回执。Worker 默认静默，仅更新置顶卡。所有卡片带去 Markdown/@ 的 60 字内会话摘要；最终门批准后保存完整完成态 DAG 到聊天历史。
+回复指令行 `CARD_TITLE:`（最多 24 字）、`TASK_STATE:`、`NODE_RETRY:`、`NEXT_TARGET:` 不出现在正文。异常红、系统回执灰、待拍板紫、完成待验收绿、进展青、总控/Coordinator 默认蓝；节点 NotReady 告警保留橙色警示，不降级成普通灰色操作回执。Worker 默认静默，仅更新置顶卡。所有卡片带去 Markdown/@ 的 60 字内会话摘要；最终门批准沿用已有绿卡，只发灰色操作与验收回执，不再重复发绿卡。完整完成态 DAG 可通过 `/workflow` 保存到聊天历史。
 
 普通回复（`Card` / `CardWithImage`）使用 `width_mode=fill`，将正文中的标准 GFM 表格拆为根级原生 table，正文顺序不变，围栏与缩进代码不转换。原生表格列宽 auto、冻结首列、每页 10 行、低行高，数值和 Δ 列右对齐；表头与单元格去反引号，加粗或链接列使用 lark_md。超过 5 张表或 50 列时回退为去反引号的 Markdown 表格。按实际 JSON 字节数执行 28KB 护栏（预留时间戳空间）：先回退完整 Markdown，仍超限才保留带明确提示的节选；完整报告仍须由角色发布产物链接。置顶看板保持原有渲染与 24KB 护栏，不受此规则影响。
 
 ### 人工验收与群名
 
-`DONE_PAUSED`、`WorkflowDone` 和终门完成不自动标 `[SOLVED]`。最终阶段完成回执带 `solve_on_ack=true`，事务内保存 `solve_state:<room>`；发送成功仅给仍匹配该 outbox ID 的回执绑定 message ID。群主对该卡点 👍（`THUMBSUP`）、`OK` 或 `DONE`，发 `/solved`，或批准使 DAG 完成的最终门，才幂等设置 `room_state=SOLVED` 并发灰色验收回执。有工作流时还必须当前阶段已 Done 且 `checkpoint=false`；终门尚待批或中间阶段不得提前验收。Agent 不能通过 `say "/solved"` 自验收。
+`DONE_PAUSED`、`WorkflowDone` 和终门完成不自动标 `[SOLVED]`。最终阶段完成回执带 `solve_on_ack=true`，事务内保存 `solve_state:<room>`；发送成功仅给仍匹配该 outbox ID 的回执绑定 message ID，保留已确认的 Solved 状态。群主对该卡点 👍（`THUMBSUP`）、`OK` 或 `DONE`，发 `/solved`，或批准使 DAG 完成的最终门，才幂等设置 `room_state=SOLVED` 并发灰色验收回执。有工作流时必须 `checkpoint=false`，且当前阶段已 Done，或仅剩唯一一个 waiting_gate 节点未完成；后一种情况在验收事务内同时将终门和阶段置 Done。中间阶段或仍有其他未完成节点时不得验收，失效卡 reaction 不推进终门。Agent 不能通过 `say "/solved"` 自验收。
 
 既有 WS 订阅 reaction-created 事件；发送完成卡后及 WS 重连补偿时各检查一次未验收卡的 reaction，无逐群轮询。比 `done_at` 更新的人类工作消息自动移除 `[SOLVED]`、作废旧回执；`/solved`、`/approve`、`/status`、`/workflow`、`/help` 不作废。旧卡的延迟发送或 reaction 不能恢复失效的验收状态。
 
@@ -93,7 +93,9 @@ a2a ctl workflow archive --room cases
 
 `next` 原子归档当前 Done/Archived 且无在途 DAG turn 的阶段、插入下一阶段并清除旧验收状态；不接受 `--approve`。`--activate` 仅人类来源，或由上一 `checkpoint=true` 阶段完成后精确持久化的 `[WORKFLOW_CHECKPOINT]` Coordinator 原始轮次调用；其子轮次/其他房间不可继承授权。不带 activate 创建草稿，随后仍须人类激活。`set --wf <新ID>` 在前阶段 Done/Archived 后可创建下一草稿；建议使用 next。
 
-中间阶段 Done 发青色阶段里程碑和一次 checkpoint 唤醒，不设置 solve_state；最终阶段 Done 发绿色待验收卡。两类卡都附最终 DAG（渲染不可用回退文本），历史图永远留在聊天中。`/workflow list` 列全部阶段，`/workflow <stage_id>` 查看历史图。置顶始终两张：brief 顶部加最近 4 阶段进度条，live 摘要带当前阶段 ID，图随当前阶段切换。工作流节点不能 `ctl dispatch` 绕过 DAG；审阅用 NODE_RETRY，总控核验用显式后继节点。
+中间阶段 Done 发青色阶段里程碑和一次 checkpoint 唤醒，不设置 solve_state；最终阶段自动结束或 `/skip` 完成时发带最终 DAG 的绿色待验收卡，终门则沿用进入 waiting_gate 时已发的绿卡。渲染或上传不可用时追加文字 DAG，保留原完成摘要，历史图永远留在聊天中。`/workflow list` 列全部阶段，`/workflow <stage_id>` 查看历史图。置顶始终两张：brief 顶部加最近 4 阶段进度条，live 摘要带当前阶段 ID，图随当前阶段切换。工作流节点不能通过 `ctl dispatch` 或 `ctl say --role worker-…` 绕过 DAG；审阅用 NODE_RETRY，需要人类决策用 TASK_STATE: NEED_INPUT，总控核验用显式后继节点。
+
+`/retry` 重开当前阶段时立即清空旧 checkpoint TurnID，使旧轮次失去推进授权；再次完成生成新的唤醒和阶段历史卡。若 `/pause` 或 `/new` 中断 checkpoint 唤醒，当前非归档阶段仍为 Done 且房间恢复 active 后，仅对 Interrupted 轮次补建一个新唤醒并更新授权，不重复历史卡；Succeeded 或 Failed 轮次不自动重建，暂停和关闭房间不唤醒。
 
 ## 存储与验收
 

@@ -191,20 +191,6 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 		hub.Reconciler.Wake()
 		return room, err
 	case "dispatch":
-		if command.TurnID != "" {
-			if err := hub.Store.Write(ctx, func(transaction *store.Tx) error {
-				caller, err := transaction.Turn(command.TurnID)
-				if err != nil {
-					return err
-				}
-				if caller.WorkflowNodeID != "" {
-					return errors.New("workflow node turns cannot dispatch; use DAG dependencies or NODE_RETRY")
-				}
-				return nil
-			}); err != nil {
-				return nil, err
-			}
-		}
 		if command.MessageID == "" {
 			command.MessageID = uuid.NewString()
 		}

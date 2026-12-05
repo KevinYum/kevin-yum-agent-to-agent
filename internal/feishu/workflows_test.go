@@ -12,8 +12,99 @@ import (
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/workflow"
+	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	"golang.org/x/time/rate"
 )
+
+func TestOwnerReactionCompletesDevShipFinalGate(t *testing.T) {
+	adapter, _ := setup(t, func(writer http.ResponseWriter, request *http.Request) {
+		fmt.Fprint(writer, `{"code":0,"data":{"message_id":"completion","items":[]}}`)
+	})
+	ctx := context.Background()
+	if err := adapter.Store.Write(ctx, func(transaction *store.Tx) error {
+		spec, _ := workflow.Template("dev-ship")
+		current, err := workflow.New("room", spec)
+		if err != nil {
+			return err
+		}
+		current.State.Activated = true
+		for _, state := range current.State.Nodes {
+			state.Status = model.NodeDone
+		}
+		current.State.Nodes["verify"].Status = model.NodeWaitingGate
+		if err := transaction.PutWorkflow(current); err != nil {
+			return err
+		}
+		return transaction.PutOutbox(model.OutboxItem{OutboxID: "done", RoomID: "room", Kind: "reply", FeishuUUID: "done", State: "pending",
+			Payload: json.RawMessage(`"verification complete"`), Meta: json.RawMessage(`{"card_kind":"done","solve_on_ack":true}`)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := adapter.FlushMessages(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, owner := range []string{"stranger", adapter.Owner} {
+		var event larkim.P2MessageReactionCreatedV1
+		raw := fmt.Sprintf(`{"event":{"operator_type":"user","user_id":{"open_id":%q},"reaction_type":{"emoji_type":"THUMBSUP"},"message_id":"completion"}}`, owner)
+		if err := json.Unmarshal([]byte(raw), &event); err != nil {
+			t.Fatal(err)
+		}
+		if err := adapter.HandleReaction(ctx, &event); err != nil {
+			t.Fatal(err)
+		}
+		current, err := adapter.Store.Workflow(ctx, "room")
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, err := adapter.Store.Meta(ctx, "room_state:room")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if owner == adapter.Owner {
+			if current.Status != model.WorkflowDone || current.State.Nodes["verify"].Status != model.NodeDone || state != "SOLVED" {
+				t.Fatal("owner reaction did not accept the terminal gate", current, state)
+			}
+		} else if current.Status != model.WorkflowWaitingGate || state == "SOLVED" {
+			t.Fatal("non-owner reaction accepted the terminal gate", current, state)
+		}
+	}
+}
+
+func TestFlushCompletionBindingPreservesAlreadySolvedState(t *testing.T) {
+	reactionChecks := 0
+	adapter, control := setup(t, func(writer http.ResponseWriter, request *http.Request) {
+		if strings.HasSuffix(request.URL.Path, "/reactions") {
+			reactionChecks++
+		}
+		fmt.Fprint(writer, `{"code":0,"data":{"message_id":"completion","items":[]}}`)
+	})
+	ctx := context.Background()
+	if err := adapter.Store.Write(ctx, func(transaction *store.Tx) error {
+		return transaction.PutOutbox(model.OutboxItem{OutboxID: "done", RoomID: "room", Kind: "reply", FeishuUUID: "done", State: "pending",
+			Payload: json.RawMessage(`"ready"`), Meta: json.RawMessage(`{"card_kind":"done","solve_on_ack":true}`)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := control.AcceptSolved(ctx, "room", "", "approve"); err != nil {
+		t.Fatal(err)
+	}
+	if err := adapter.FlushMessages(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := adapter.Store.Write(ctx, func(transaction *store.Tx) error {
+		state, err := transaction.SolveState("room")
+		if err != nil || !state.Solved || state.MessageID != "completion" || state.OutboxID != "done" {
+			t.Fatal("message binding overwrote human acceptance", state, err)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := adapter.Store.Meta(ctx, "room_state:room"); err != nil || state != "SOLVED" || reactionChecks != 0 {
+		t.Fatal(state, err, reactionChecks)
+	}
+}
 
 func TestSemanticCardsAndPreview(t *testing.T) {
 	for _, test := range []struct {

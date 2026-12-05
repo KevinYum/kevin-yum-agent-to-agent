@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,9 +18,14 @@ import (
 
 func TestStageHistoryImagesSharePinnedCacheAndFallback(t *testing.T) {
 	uploads := 0
+	var failUpload atomic.Bool
 	var sent []string
 	adapter, _ := setup(t, func(writer http.ResponseWriter, request *http.Request) {
 		if strings.HasSuffix(request.URL.Path, "/images") {
+			if failUpload.Load() {
+				fmt.Fprint(writer, `{"code":999999,"msg":"upload failed"}`)
+				return
+			}
 			uploads++
 			fmt.Fprint(writer, `{"code":0,"data":{"image_key":"stage-image"}}`)
 			return
@@ -53,7 +59,7 @@ func TestStageHistoryImagesSharePinnedCacheAndFallback(t *testing.T) {
 	}
 	enqueueImage := func(id, image string) {
 		t.Helper()
-		meta, _ := json.Marshal(map[string]any{"card_kind": "milestone", "title": "阶段 stage-1 已完成", "image_svg": image})
+		meta, _ := json.Marshal(map[string]any{"card_kind": "milestone", "title": "阶段 stage-1 已完成", "image_svg": image, "image_fallback": "DAG text fallback"})
 		if err := adapter.Store.Write(ctx, func(tx *store.Tx) error {
 			return tx.PutOutbox(model.OutboxItem{OutboxID: id, RoomID: "room", Kind: "reply", FeishuUUID: id,
 				Payload: json.RawMessage(`"进度 79/79"`), Meta: meta, State: "pending"})
@@ -71,8 +77,16 @@ func TestStageHistoryImagesSharePinnedCacheAndFallback(t *testing.T) {
 	}
 	cards.Rasterizer = func(context.Context, string) ([]byte, error) { return nil, errors.New("offline") }
 	enqueueImage("fallback", svg+" ")
-	if strings.Contains(sent[len(sent)-1], `"tag":"img"`) || !strings.Contains(sent[len(sent)-1], "进度 79/79") {
+	if strings.Contains(sent[len(sent)-1], `"tag":"img"`) || !strings.Contains(sent[len(sent)-1], "进度 79/79") ||
+		!strings.Contains(sent[len(sent)-1], "DAG text fallback") {
 		t.Fatal(sent)
+	}
+	cards.Rasterizer = func(context.Context, string) ([]byte, error) { return []byte("png"), nil }
+	failUpload.Store(true)
+	enqueueImage("upload-fallback", svg+"   ")
+	if strings.Contains(sent[len(sent)-1], `"tag":"img"`) || !strings.Contains(sent[len(sent)-1], "进度 79/79") ||
+		!strings.Contains(sent[len(sent)-1], "DAG text fallback") {
+		t.Fatal("image upload failure discarded completion text", sent)
 	}
 	cards.Rasterizer = func(context.Context, string) ([]byte, error) { return make([]byte, maxPNGBytes+1), nil }
 	if key := cards.imageKey(ctx, svg+"  "); key != "" || uploads != 1 {

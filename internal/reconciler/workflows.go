@@ -164,6 +164,7 @@ AND (reason='Unknown' OR json_extract(result_json,'$.input_evidence')='Unknown')
 				state.ExtraRetries++
 			}
 			resetSubtree(&wf, step)
+			wf.State.CheckpointTurnID = ""
 			state.RetryFeedback = reason
 			if err := transaction.SetMeta("room_state:"+roomID, "RESUME"); err != nil {
 				return "", err
@@ -173,7 +174,8 @@ AND (reason='Unknown' OR json_extract(result_json,'$.input_evidence')='Unknown')
 		}
 		state.UpdatedAt = time.Now().UnixMilli()
 	}
-	if previousStatus != model.WorkflowDone && workflow.DeriveStatus(wf.Spec, wf.State) == model.WorkflowDone {
+	if previousStatus != model.WorkflowDone && workflow.DeriveStatus(wf.Spec, wf.State) == model.WorkflowDone &&
+		(!approvedGate || wf.Spec.Checkpoint) {
 		if err := completeWorkflow(transaction, &wf, model.Turn{TurnID: uuid.NewString(), RoomID: roomID}); err != nil {
 			return "", err
 		}
@@ -245,6 +247,21 @@ func (reconciler *Reconciler) reconcileWorkflows(transaction *store.Tx, jobs *[]
 			return err
 		}
 		status := workflow.DeriveStatus(wf.Spec, wf.State)
+		if status == model.WorkflowDone && wf.Spec.Checkpoint && room.Status == "active" && wf.State.CheckpointTurnID != "" {
+			wake, err := transaction.Turn(wf.State.CheckpointTurnID)
+			if err != nil {
+				return err
+			}
+			if wake.Phase == model.Interrupted {
+				wf.State.CheckpointTurnID = ""
+				if err := enqueueWorkflowCheckpoint(transaction, &wf); err != nil {
+					return err
+				}
+				if err := saveWorkflow(transaction, wf); err != nil {
+					return err
+				}
+			}
+		}
 		if !wf.State.Activated || (status != model.WorkflowActive && status != model.WorkflowWaitingGate) || room.Status != "active" {
 			continue
 		}
@@ -335,10 +352,16 @@ func (reconciler *Reconciler) settleWorkflowTurn(transaction *store.Tx, turn mod
 		turn.WorkflowID = "default"
 	}
 	wf, err := transaction.WorkflowByID(turn.RoomID, turn.WorkflowID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	current, err := transaction.Workflow(turn.RoomID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -481,13 +504,37 @@ func (reconciler *Reconciler) settleWorkflowTurn(transaction *store.Tx, turn mod
 	return saveWorkflow(transaction, wf)
 }
 
-func completeWorkflow(transaction *store.Tx, wf *model.Workflow, turn model.Turn) error {
+func workflowCompletionSummary(wf model.Workflow) string {
 	var summary string
 	for _, node := range wf.Spec.Nodes {
 		if len(workflow.Descendants(wf.Spec, node.ID)) == 0 {
 			summary += node.ID + ": " + wf.State.Nodes[node.ID].LastSummary + "\n"
 		}
 	}
+	return workflow.Truncate(summary, 4000)
+}
+
+func enqueueWorkflowCheckpoint(transaction *store.Tx, wf *model.Workflow) error {
+	agent, err := transaction.Agent(wf.RoomID, "coordinator")
+	if err != nil {
+		return err
+	}
+	wake := model.Turn{
+		TurnID: uuid.NewString(), RoomID: wf.RoomID, RoleID: "coordinator",
+		Phase: model.Queued, Trigger: "dispatch_result", SessionEpoch: agent.SessionEpoch,
+		CauseID: "checkpoint:" + wf.RoomID + ":" + wf.WorkflowID, CreatedAt: time.Now().UnixMilli(),
+		Prompt: "[WORKFLOW_CHECKPOINT] workflow_id=" + wf.WorkflowID + "\n" + workflowCompletionSummary(*wf) +
+			"\nReview this finished stage. Advance with a2a ctl workflow next --room " + wf.RoomID +
+			" --wf <new_id> --file <spec.json> --activate. This exact checkpoint turn may activate the next stage; never self-approve gates.",
+	}
+	if err := transaction.PutTurn(wake); err != nil {
+		return err
+	}
+	wf.State.CheckpointTurnID = wake.TurnID
+	return nil
+}
+
+func completeWorkflow(transaction *store.Tx, wf *model.Workflow, turn model.Turn) error {
 	room, err := transaction.Room(wf.RoomID)
 	if err != nil {
 		return err
@@ -498,27 +545,14 @@ func completeWorkflow(transaction *store.Tx, wf *model.Workflow, turn model.Turn
 			return nil
 		}
 		kind = "milestone"
-		agent, err := transaction.Agent(wf.RoomID, "coordinator")
-		if err != nil {
+		if err := enqueueWorkflowCheckpoint(transaction, wf); err != nil {
 			return err
 		}
-		wake := model.Turn{
-			TurnID: uuid.NewString(), RoomID: wf.RoomID, RoleID: "coordinator",
-			Phase: model.Queued, Trigger: "dispatch_result", SessionEpoch: agent.SessionEpoch,
-			CauseID: "checkpoint:" + wf.RoomID + ":" + wf.WorkflowID, CreatedAt: time.Now().UnixMilli(),
-			Prompt: "[WORKFLOW_CHECKPOINT] workflow_id=" + wf.WorkflowID + "\n" + workflow.Truncate(summary, 4000) +
-				"\nReview this finished stage. Advance with a2a ctl workflow next --room " + wf.RoomID +
-				" --wf <new_id> --file <spec.json> --activate. This exact checkpoint turn may activate the next stage; never self-approve gates.",
-		}
-		if err := transaction.PutTurn(wake); err != nil {
-			return err
-		}
-		wf.State.CheckpointTurnID = wake.TurnID
 	} else if err := transaction.SetMeta("room_state:"+wf.RoomID, "DONE_PAUSED"); err != nil {
 		return err
 	}
 	return workflowImageCard(transaction, turn, kind, title,
-		workflow.LiveSummary(room, *wf, nil)+"\n"+workflow.Truncate(summary, 4000),
+		workflow.LiveSummary(room, *wf, nil)+"\n"+workflowCompletionSummary(*wf),
 		workflow.RenderSVG(*wf, true, nil, time.Now()), workflow.RenderBoard(room, *wf, nil))
 }
 

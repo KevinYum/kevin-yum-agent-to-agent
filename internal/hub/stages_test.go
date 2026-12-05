@@ -109,9 +109,127 @@ func TestWorkflowNextAtomicAuthorizationAndHistory(t *testing.T) {
 	if err != nil || len(listed.([]model.Workflow)) != 2 {
 		t.Fatal(listed, err)
 	}
-	if _, err := hub.Execute(ctx, Command{Operation: "dispatch", Room: room, TurnID: "workflow-node",
-		Agent: model.Agent{RoleID: "coordinator"}, Text: "escape"}); err == nil || !strings.Contains(err.Error(), "cannot dispatch") {
-		t.Fatal("workflow dispatch escaped", err)
+}
+
+func TestWorkflowNodeCannotDispatchAdHocWorkerViaAdmin(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	hub, err := Open(ctx, faultConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hub.Close()
+	done := make(chan error, 1)
+	go func() { done <- hub.Reconciler.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	room := model.Room{RoomID: "dispatch-fence", Slug: "dispatch-fence", ChatID: "chat", Kind: "task"}
+	if _, err := hub.Execute(ctx, Command{Operation: "room create", Room: room}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hub.Execute(ctx, Command{Operation: "role attach", Room: room, Agent: model.Agent{RoleID: "worker-coder"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.Store.Write(ctx, func(transaction *store.Tx) error {
+		return transaction.PutTurn(model.Turn{TurnID: "workflow-node", RoomID: room.RoomID, RoleID: "coordinator",
+			WorkflowID: "default", WorkflowNodeID: "design", Phase: model.Succeeded, Trigger: "dispatch"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, operation := range []string{"dispatch", "say"} {
+		if _, err := hub.Execute(ctx, Command{Operation: operation, Room: room, TurnID: "workflow-node",
+			Agent: model.Agent{RoleID: "worker-coder"}, Text: "escape"}); err == nil ||
+			!strings.Contains(err.Error(), "workflow node turns cannot dispatch") {
+			t.Fatal("workflow node escaped through "+operation, err)
+		}
+	}
+	turns, err := hub.Store.Turns(ctx, "WHERE parent_turn_id=?", "workflow-node")
+	if err != nil || len(turns) != 0 {
+		t.Fatal("rejected dispatch persisted a worker turn", turns, err)
+	}
+}
+
+func TestCheckpointRecoveryRestoresExactNextActivationAuthorization(t *testing.T) {
+	for _, action := range []string{"pause", "new", "retry"} {
+		t.Run(action, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			hub, err := Open(ctx, faultConfig(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hub.Close()
+			done := make(chan error, 1)
+			go func() { done <- hub.Reconciler.Run(ctx) }()
+			defer func() { cancel(); <-done }()
+			room := model.Room{RoomID: "checkpoint", Slug: "checkpoint", ChatID: "chat", Kind: "task"}
+			if _, err := hub.Execute(ctx, Command{Operation: "room create", Room: room, Template: "none"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := hub.Execute(ctx, Command{Operation: "workflow set", Room: room,
+				Spec: json.RawMessage(`{"checkpoint":true,"nodes":[{"id":"step","role":"coordinator","human_gate":true}]}`)}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := hub.Execute(ctx, Command{Operation: "workflow activate", Room: room, Approve: "step"}); err != nil {
+				t.Fatal(err)
+			}
+			previous, err := hub.Store.Workflow(ctx, room.RoomID)
+			if err != nil || previous.State.CheckpointTurnID == "" {
+				t.Fatal(previous, err)
+			}
+			if action == "retry" {
+				if _, err := hub.Execute(ctx, Command{Operation: "workflow retry", Room: room, Step: "step"}); err != nil {
+					t.Fatal(err)
+				}
+				if err := hub.Store.Write(ctx, func(transaction *store.Tx) error {
+					current, err := transaction.Workflow(room.RoomID)
+					if err != nil {
+						return err
+					}
+					if current.State.CheckpointTurnID != "" || requireNextActivationOrigin(transaction, current, previous.State.CheckpointTurnID) == nil {
+						t.Fatal("retry retained checkpoint authorization", current)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if _, err := hub.Execute(ctx, Command{Operation: "say", Room: room, Text: "/" + action}); err != nil {
+				t.Fatal(err)
+			}
+			if err := hub.Reconciler.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if action == "pause" {
+				paused, err := hub.Store.Workflow(ctx, room.RoomID)
+				if err != nil || paused.State.CheckpointTurnID != previous.State.CheckpointTurnID {
+					t.Fatal("paused checkpoint was replaced", paused, err)
+				}
+				if _, err := hub.Execute(ctx, Command{Operation: "room resume", Room: room}); err != nil {
+					t.Fatal(err)
+				}
+				if err := hub.Reconciler.Tick(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			current, err := hub.Store.Workflow(ctx, room.RoomID)
+			if err != nil || current.State.CheckpointTurnID == "" || current.State.CheckpointTurnID == previous.State.CheckpointTurnID {
+				t.Fatal("interrupted checkpoint was not replaced", current, err)
+			}
+			next := Command{Operation: "workflow next", Room: room, WorkflowID: "stage-2", Template: "quick-fix", Activate: true,
+				TurnID: previous.State.CheckpointTurnID}
+			if _, err := hub.Execute(ctx, next); err == nil {
+				t.Fatal("obsolete checkpoint advanced the stage")
+			}
+			next.TurnID = current.State.CheckpointTurnID
+			if _, err := hub.Execute(ctx, next); err != nil {
+				t.Fatal("replacement checkpoint could not activate next stage", err)
+			}
+			current, err = hub.Store.Workflow(ctx, room.RoomID)
+			if err != nil || current.WorkflowID != "stage-2" || !current.State.Activated {
+				t.Fatal(current, err)
+			}
+		})
 	}
 }
 

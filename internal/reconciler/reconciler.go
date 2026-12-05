@@ -568,6 +568,9 @@ func (reconciler *Reconciler) dispatch(transaction *store.Tx, turn model.Turn) e
 		if parent.RoomID != turn.RoomID {
 			return errors.New("dispatch must stay in the originating room")
 		}
+		if parent.WorkflowNodeID != "" {
+			return errors.New("workflow node turns cannot dispatch ad-hoc worker turns; use NODE_RETRY or TASK_STATE: NEED_INPUT")
+		}
 		if parent.RoleID == "coordinator" && agent.RoleType == "coordinator" {
 			return errors.New("coordinator cannot dispatch to itself")
 		}

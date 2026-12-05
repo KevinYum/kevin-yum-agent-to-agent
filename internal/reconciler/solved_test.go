@@ -8,7 +8,121 @@ import (
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/workflow"
 )
+
+func TestDevShipFinalGateAcceptanceCompletesWorkflow(t *testing.T) {
+	for _, source := range []string{"reaction", "solved", "approve"} {
+		t.Run(source, func(t *testing.T) {
+			spec, _ := workflow.Template("dev-ship")
+			harness := newWorkflowHarness(t, spec)
+			if err := harness.command("activate", ""); err != nil {
+				t.Fatal(err)
+			}
+			harness.tick()
+			harness.finish("design", model.Succeeded, "Exact", "", "design ready")
+			if err := harness.command("approve", "design"); err != nil {
+				t.Fatal(err)
+			}
+			harness.tick()
+			harness.finish("implement", model.Succeeded, "Exact", "", "implementation ready")
+			harness.tick()
+			harness.finish("verify", model.Succeeded, "Exact", "", "verification complete")
+			if wf := harness.workflow(); wf.Status != model.WorkflowWaitingGate || wf.State.Nodes["verify"].Status != model.NodeWaitingGate {
+				t.Fatal(wf)
+			}
+			harness.write(func(transaction *store.Tx) error {
+				state, err := transaction.SolveState("room")
+				if err != nil {
+					return err
+				}
+				_, err = transaction.BindSolveMessage("room", state.OutboxID, "completion")
+				return err
+			})
+			if err := harness.control.AcceptSolved(context.Background(), "room", "stale", "reaction"); err != nil {
+				t.Fatal(err)
+			}
+			if harness.workflow().State.Nodes["verify"].Status != model.NodeWaitingGate {
+				t.Fatal("stale reaction completed the terminal gate")
+			}
+			if source == "reaction" {
+				if err := harness.control.AcceptSolved(context.Background(), "room", "completion", source); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				harness.write(func(transaction *store.Tx) error {
+					if _, err := transaction.InsertInbox(model.InboxEvent{MessageID: source, RoomID: "room",
+						SenderOpenID: "owner", Source: "human", Body: "/" + source}); err != nil {
+						return err
+					}
+					var jobs []job
+					return harness.control.controls(transaction, &jobs)
+				})
+			}
+			if wf := harness.workflow(); wf.Status != model.WorkflowDone || wf.State.Nodes["verify"].Status != model.NodeDone {
+				t.Fatal("human acceptance did not complete the terminal gate", wf)
+			}
+			if state, err := harness.database.Meta(context.Background(), "room_state:room"); err != nil || state != "SOLVED" {
+				t.Fatal(state, err)
+			}
+			completions := 0
+			for _, card := range harness.outbox("reply") {
+				if strings.Contains(string(card.Meta), `"solve_on_ack":true`) {
+					completions++
+				}
+			}
+			if completions != 1 {
+				t.Fatal("acceptance duplicated the green completion card", completions)
+			}
+			harness.write(func(transaction *store.Tx) error {
+				state, err := transaction.SolveState("room")
+				if err != nil || !state.Solved || state.MessageID != "completion" {
+					t.Fatal(state, err)
+				}
+				return err
+			})
+		})
+	}
+}
+
+func TestAcceptanceRejectsIncompleteWorkflowAndCheckpoint(t *testing.T) {
+	for _, scenario := range []string{"multiple-incomplete", "not-waiting", "checkpoint", "no-completion"} {
+		t.Run(scenario, func(t *testing.T) {
+			spec := model.WorkflowSpec{Checkpoint: scenario == "checkpoint", Nodes: []model.WorkflowNode{
+				{ID: "first", Role: "coordinator"}, {ID: "last", Role: "worker-coder", HumanGate: true},
+			}}
+			harness := newWorkflowHarness(t, spec)
+			harness.write(func(transaction *store.Tx) error {
+				wf, err := transaction.Workflow("room")
+				if err != nil {
+					return err
+				}
+				wf.State.Activated = true
+				wf.State.Nodes["first"].Status = model.NodeDone
+				wf.State.Nodes["last"].Status = model.NodeWaitingGate
+				switch scenario {
+				case "multiple-incomplete":
+					wf.State.Nodes["first"].Status = model.NodePending
+				case "not-waiting":
+					wf.State.Nodes["last"].Status = model.NodeFailed
+				}
+				if err := transaction.PutWorkflow(wf); err != nil {
+					return err
+				}
+				if scenario == "no-completion" {
+					return nil
+				}
+				return transaction.PutSolveState("room", store.SolveState{OutboxID: "done", MessageID: "completion"})
+			})
+			if err := harness.control.AcceptSolved(context.Background(), "room", "", "chat"); err == nil {
+				t.Fatal("accepted an ineligible workflow")
+			}
+			if harness.workflow().State.Nodes["last"].Status == model.NodeDone {
+				t.Fatal("failed acceptance mutated the gate")
+			}
+		})
+	}
+}
 
 func TestCompletionRequiresHumanAcceptance(t *testing.T) {
 	for _, via := range []string{"chat", "reaction", "approve"} {

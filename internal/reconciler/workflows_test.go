@@ -181,9 +181,8 @@ func TestWorkflowDevShipGatesSilentHandoffAndRetries(t *testing.T) {
 	if err := harness.command("approve", "verify"); err != nil {
 		t.Fatal(err)
 	}
-	if harness.workflow().Status != model.WorkflowDone || len(harness.outbox("reply")) != 3 ||
-		!strings.Contains(string(harness.outbox("reply")[2].Meta), "image_svg") {
-		t.Fatal("approval did not preserve final stage diagram")
+	if harness.workflow().Status != model.WorkflowDone || len(harness.outbox("reply")) != 2 {
+		t.Fatal("approval duplicated the final completion card")
 	}
 	harness.write(func(transaction *store.Tx) error {
 		var jobs []job
@@ -483,6 +482,15 @@ func TestWorkflowWaitingRoleControlsAndAdhocIsolation(t *testing.T) {
 	}
 	if harness.workflow().Status != model.WorkflowDone {
 		t.Fatal(harness.workflow())
+	}
+	completions := 0
+	for _, card := range harness.outbox("reply") {
+		if strings.Contains(string(card.Meta), `"solve_on_ack":true`) {
+			completions++
+		}
+	}
+	if completions != 1 {
+		t.Fatal("skipping the terminal step must still emit a completion card", completions)
 	}
 }
 

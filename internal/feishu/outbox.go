@@ -169,7 +169,10 @@ func (adapter *Adapter) FlushMessages(ctx context.Context) error {
 			image.Key = adapter.Images.imageKey(ctx, image.SVG)
 		}
 		if image.Key == "" && image.Fallback != "" {
-			item.Payload, _ = json.Marshal(image.Fallback)
+			var text string
+			if json.Unmarshal(item.Payload, &text) == nil {
+				item.Payload, _ = json.Marshal(text + "\n\n" + image.Fallback)
+			}
 		}
 		id, failure := adapter.Bot.send(ctx, chat, item.FeishuUUID, ReplyCardWithContext(item.Payload, item.Kind,
 			CardContext{RoomKind: roomKind, RoomSlug: slug, Owner: adapter.Owner, Meta: item.Meta, ImageKey: image.Key, At: time.Now()}))
