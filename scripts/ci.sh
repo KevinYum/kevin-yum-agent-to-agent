@@ -5,7 +5,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$REPO_ROOT"
 
 echo "[CI 1/5] Python syntax compile check"
-python3 -m py_compile src/a2a/*.py skills/agent-to-agent/scripts/*.py tests/*.py
+python3 -m py_compile src/a2a/*.py skills/agent-to-agent/scripts/*.py scripts/gen_rl_workflow.py tests/*.py
 
 echo "[CI 2/5] Skill metadata & thin-shim integrity"
 python3 - <<'PY'

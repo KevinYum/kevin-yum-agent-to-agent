@@ -614,7 +614,7 @@ func pinnedCard(title, body, color string, buttons ...Button) map[string]any {
 		summary = workflow.Truncate(summaryText(strings.SplitN(body, "\n", 2)[0]), 60)
 	}
 	makeCard := func(text string, actions ...Button) map[string]any {
-		card := Card(title, text, color, actions...)
+		card := plainCard(title, text, color, actions...)
 		card["config"].(map[string]any)["summary"] = map[string]string{"content": summary}
 		return card
 	}

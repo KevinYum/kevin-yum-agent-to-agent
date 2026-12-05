@@ -1,35 +1,39 @@
-# Skill 协同适配手册（`skill-playbooks/`）
+# Skill 协同适配手册
 
-## 设计原则：依赖反转
+## 三层依赖反转
 
-- **业务 / 工程 Skill 保持自包含、不反向依赖 A2A**：像 `mock-service-development` 这类可随仓库交付或独立执行的 Skill，只写业务与工程规则本身，不绑定 `agent-to-agent-botmux`、飞书群、Coordinator/Auditor 或 `D-xxx`。
-- **A2A 侧集中维护特定 Skill 的分工兼容实践**：当一个任务通过 `agent-to-agent-botmux` 多角色协同执行某个具体 Skill 时，由本目录按需提供对应的角色映射、写域/worktree 隔离、门禁交接、并发防退化与合入顺序实践，避免每个业务 Skill 各自复制一套 A2A 规则导致漂移。
+| 层级 | 唯一职责 | 不得承担 |
+| --- | --- | --- |
+| 业务 Skill | 业务逻辑角色、阶段、质量门槛、准出定义，单 Agent 也能独立执行 | 物理主机、A2A 角色进程、飞书群与控制面命令 |
+| 通用 agent-to-agent 引擎 | Go v2 控制面、角色、隔离、DAG、卡片、产物发布 | 特定业务阶段、模型成绩、团队交付常量 |
+| 本目录适配层 | 单向引用前两层，映射物理角色、写域、交接、并发、呈现与交付 | 复制业务细则或反向修改业务定义 |
 
----
+依赖方向仅为“适配层 → 业务 Skill”和“适配层 → 引擎 Skill”，业务 Skill 不反向依赖 A2A。
 
-## 已有适配手册索引
+**红线：不得篡改业务 Skill 的核心定义。** 例如 rl-case-creator 的表一是质量达标题，表二是真实缺陷或待拍板题；任务级压分线只能进入实验总账，不能劫持质量分桶。业务规则变更必须另行获得授权，不通过适配层偷换阶段名或放宽门槛。
+
+## 手册索引
 
 | 目标 Skill | 适配手册 | 核心协同形态 |
 | --- | --- | --- |
-| `mock-service-development` | [mock-service-development.md](mock-service-development.md) | 纯代码/CI/多仓联动：CLI + Service 隔离 worktree、多域互斥写域、先 CLI 后 Service 顺序合入、零磁盘门槛 |
-| `rl-case-creator` | [rl-case-creator.md](rl-case-creator.md) | 强审执分离：Executor(Codex) 严禁自审、独立 worker-reviewer(Gemini) 承担 S2R/S3R/S5R、Coordinator 轻调度与闭环 |
-
----
+| mock-service-development | [代码与环境修复](mock-service-development.md) | CLI / Service 原生 worktree、互斥写域、按序合入 |
+| rl-case-creator | [出题与评测](rl-case-creator.md) | Coordinator 轻调度、Executor 实施、Reviewer 独立审改、Auditor 常驻双向监督 |
 
 ## 使用方式
 
-1. **Step 0（`plan` / `summon`）**：若本任务明确以某个业务 Skill 为主流程，Coordinator 在起草 Summon 确认单与 `D-001` 前读取对应 `skill-playbooks/<skill-name>.md`，将里面的角色分工、`protected_paths` 模板与阶段交接约束直接落入 `manifest.json` 和 `D-001`。
-2. **持续巡检**：Coordinator 与 Auditor 按手册中的常见拦截点核查真实 `diff`、CI 日志与并发度；手册只补充 A2A 分工兼容，不替代目标 Skill 本身的业务规范。
+1. 创建独立任务群前先获批准，同时读取业务 Skill 与对应手册。通过 `a2a ctl room create` / `a2a ctl role attach` 建立角色，将所有权、只读范围、轨道与授权写入任务决策；Go v2 运行态唯一归 a2a.db，不手改数据库。
+2. 有标准 DAG 时用 `a2a ctl workflow set --file`，先核对角色和工作目录，再请人类激活；大规模自由派单用 `a2a ctl dispatch`，沿用同一逐题状态与门禁，不能因规模而跳步。
+3. Coordinator / Auditor 对照真实 diff、QC/CI 回执与运行证据巡检，不把角色自述当作验证。用户只接收 Coordinator 的统一汇报，报告通过 `a2a ctl artifact publish` 交付。
+4. 团队群、审阅人和外部表等部署信息放 references/，使用前现场核验；不污染通用流程，不保存访问凭据。
 
----
+## 新手册结构
 
-## 新增适配手册模板（标准结构）
+保持薄适配，只沉淀实证有效且跨任务可复用的约束：
 
-后续沉淀新的高频 Skill 协同实践时，在本目录新建 `<skill-name>.md`，保持紧凑且只写 A2A 适配层实证有效约束：
+1. 适用场景、规模与拓扑。
+2. 逻辑到物理角色映射、独占写域及只读域。
+3. 门禁证据、回写协议、并发和打回边界。
+4. Coordinator 呈现适配与 Auditor 监督重点。
+5. 业务特有交付、环境修复与资源清理，端点常量单独引用。
 
-1. **适用场景与推荐拓扑**（是否需要 Auditor、主机与模型建议、是否纯代码免查磁盘）
-2. **三角色映射与交接红线**（Coordinator / Worker / Auditor 各自承接哪些步骤）
-3. **Coordinator 专属汇报格式与把关点**（适配该 Skill 的飞书卡片结构与放行门槛）
-4. **Auditor 专属必盯清单（Watchlist）**（旁路审计针对该 Skill 重点抽查哪些高发风险）
-5. **仓库/Worktree、并发策略与合入顺序**（`protected_paths`、互斥写域、多仓合入先后）
-6. **该 Skill 在 A2A 下的特定 Pitfall、清理规则与拦截动作**（过往真实任务踩过的坑，以及本 Skill 专属 `cleanup_patterns`、外部产物目录与容器清理要求）
+不要把运行记录、一次性决策或整段业务规范复制成新的真相源。

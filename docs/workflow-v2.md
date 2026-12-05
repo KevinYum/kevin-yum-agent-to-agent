@@ -57,6 +57,8 @@ Go 纯函数生成 SVG；可选 rasterizer 通过 `uv run --no-project --index-u
 
 回复指令行 `CARD_TITLE:`（最多 24 字）、`TASK_STATE:`、`NODE_RETRY:`、`NEXT_TARGET:` 不出现在正文。异常红、系统回执灰、待拍板紫、完成待验收绿、进展青、总控/Coordinator 默认蓝；节点 NotReady 告警保留橙色警示，不降级成普通灰色操作回执。Worker 默认静默，仅更新置顶卡。所有卡片带去 Markdown/@ 的 60 字内会话摘要，完成终门只发一次绿卡，批准时只发灰色回执。
 
+普通回复（`Card` / `CardWithImage`）使用 `width_mode=fill`，将正文中的标准 GFM 表格拆为根级原生 table，正文顺序不变，围栏与缩进代码不转换。原生表格列宽 auto、冻结首列、每页 10 行、低行高，数值和 Δ 列右对齐；表头与单元格去反引号，加粗或链接列使用 lark_md。超过 5 张表或 50 列时回退为去反引号的 Markdown 表格。按实际 JSON 字节数执行 28KB 护栏（预留时间戳空间）：先回退完整 Markdown，仍超限才保留带明确提示的节选；完整报告仍须由角色发布产物链接。置顶看板保持原有渲染与 24KB 护栏，不受此规则影响。
+
 ### 人工验收与群名
 
 `DONE_PAUSED`、`WorkflowDone` 和终门完成只发绿卡 @owner，不自动标 `[SOLVED]`。完成回执带 `solve_on_ack=true`，事务内保存 `solve_state:<room>`；发送成功仅给仍匹配该 outbox ID 的回执绑定 message ID。群主对该卡点 👍（`THUMBSUP`）、`OK` 或 `DONE`，发 `/solved`，或批准使 DAG 完成的最终门，才幂等设置 `room_state=SOLVED` 并发灰色验收回执。Agent 不能通过 `say "/solved"` 自验收。
@@ -65,7 +67,7 @@ Go 纯函数生成 SVG；可选 rasterizer 通过 `uv run --no-project --index-u
 
 ### JSON 冷启动与本地图
 
-领域编排在外部 JSON，不内置 Go 模板。三路采购出题示例含 S2R/S3R/S5R 审阅及打回边；按实际任务补充 prompt、挂载启用角色并配置各自工作目录后由人类激活。
+领域编排在外部 JSON，不内置 Go 模板。三路采购出题示例含 S2R/S3R/S5R 审阅、S3R 回写锁版、Auditor 代码快检、独立 S4 双控和 S5 模型实测及打回边，共 29 节点；按实际任务补充 prompt、挂载启用角色并配置各自工作目录后由人类激活。业务标准与双轨交接以 [RL 适配手册](../skills/agent-to-agent/skill-playbooks/rl-case-creator.md) 为入口。
 
 ```bash
 a2a ctl room create --room cases --slug cases --template none --workdir /work
@@ -75,6 +77,8 @@ a2a ctl workflow activate --room cases
 ```
 
 独立脚本接受 WorkflowSpec 或 `workflow show` 导出的完整 JSON，输出同名 SVG 与 PNG；依赖可选的 uv/resvg-py，不增加 Go 依赖。
+
+零第三方依赖的 `python3 scripts/gen_rl_workflow.py --cases 56,NM06 --mode release --lanes 2 --out /tmp/rl-workflow.json` 可生成任意题数、K 路互斥写域的标准 DAG JSON。release 每题 9 节点加首尾 2 节点；explore 每题 5 节点加首尾 2 节点，必须用户授权，保留 Auditor 与 S4 硬门，不能用于正式准出。超过现有 32 节点限制时生成器明确警告；使用 `--template none` 按生成图逐题派单并维护门禁状态，不能直接 `workflow set`。
 
 ## 存储与验收
 

@@ -182,7 +182,15 @@ func Card(title, text, color string, buttons ...Button) map[string]any {
 }
 
 func CardWithImage(title, text, color, imgKey string, buttons ...Button) map[string]any {
-	elements := []any{map[string]string{"tag": "markdown", "content": text}}
+	return replyTableCard(title, text, color, imgKey, buttons...)
+}
+
+// plainCard preserves the pinned board's independent rendering and size policy.
+func plainCard(title, text, color string, buttons ...Button) map[string]any {
+	return cardWithElements(title, text, color, "", []any{markdownElement(text)}, buttons...)
+}
+
+func cardWithElements(title, text, color, imgKey string, elements []any, buttons ...Button) map[string]any {
 	if imgKey != "" {
 		elements = append([]any{map[string]any{"tag": "img", "img_key": imgKey, "mode": "fit_horizontal", "preview": true}}, elements...)
 	}

@@ -1,139 +1,156 @@
-# A2A 适配手册：`rl-case-creator`
+# A2A 适配手册：rl-case-creator
 
-> 适用于通过 `agent-to-agent-botmux` 协同执行 `rl-case-creator`（S1–S5R 出题、迭代与模型评测归因）任务。本手册集中维护该场景在 A2A 下的角色隔离、跨题流水线并行、环境返修衔接与 NH 磁盘清理实践。
+通过 Go v2 `agent-to-agent` 协同出题、迭代和评测时使用。先双加载业务 Skill 与本手册：业务标准唯一归 `rl-case-creator`，控制面唯一归 [agent-to-agent](../SKILL.md)，本层只维护角色映射、交接、并发与呈现。不得用实验目标覆盖业务定义。
 
----
+业务阶段参考按已安装的 Skill 根目录解析：下列相对链接指向相邻 `rl-case-creator/references/`；在源码 checkout 中先定位实际安装目录，不复制业务规则或依赖个人绝对路径。
 
-## 1. 适用场景与推荐拓扑
+## 1. 四角色与零并写所有权
 
-- **任务性质**：含 Harbor-NH 容器双控、Devbox 模型实测与多题流水线迭代——**强适用本手册第六节的 Harbor-NH / EvoALE 专属清理与双机瘦身铁律**（通用任务目录与 worktree 生命周期归 `agent-to-agent-botmux` 核心）。
-- **推荐拓扑**：采用 `1 Coordinator + Executor Worker + Reviewer Worker + 可选 Auditor`，关键角色约束为：
-  - **Coordinator（轻调度）**：负责秒回用户、D-xxx 决策把关、抽核审查证据、MR/多维表闭环与统一汇报，不亲跑长时 QC 或代替 Reviewer 签字；
-  - **Worker（`Executor`）**：`codex` @ `BOE-CN`，负责 S1/S2/S3/S4/S5 实施与跑批，严禁自审；
-  - **`worker-reviewer`（独立 `Reviewer`）**：`antigravity(agy-cli:gemini-4-neon-high)@BOE-CN`，负责非 GPT 亲手改写、S2R/S3R/S5R 独立审查与签字；
-  - **Auditor（独立旁路 QA）**：`claude-code` @ `mac`（经 `claude-proxy`）。
-- **按需热挂载**：`python3 ~/.agents/skills/agent-to-agent/scripts/a2a.py attach-role <task_id> --role worker-reviewer --agent antigravity --host BOE-CN --model agy-cli:gemini-4-neon-high`，无需用户二次确认。Coordinator 用 `NEXT_TARGET: @worker-reviewer` 交审，Reviewer 将结论与真实证据交回 Coordinator，由 Coordinator 写 D-xxx 放行或打回 Executor。
-- **适配优先级**：业务 Skill 的审执分离、非 GPT 改写和阶段准出要求不变；其历史“Coordinator 兼 Reviewer”映射由本手册的独立 `worker-reviewer` 映射替代。Executor 与 Reviewer 使用独立原生 worktree，审定改写随审查交付回传，不并写同一 checkout。
-- **Claude Code 防误拦铁律**：向 `mac` 侧 Claude Auditor 下发开机 Prompt、巡检或问题描述时，**严禁出现 `RL`、`RSI`、`模型训练`、`策略优化`、`自主进化` 等词**，统一使用**企业软件工程质量保障（QA）与系统业务场景验证**话术。
+所有规模和轨道均采用四角色，Auditor 不是可选闲置角色。业务 Author / Executor 映射为执行 Worker，Reviewer 映射为独立非 GPT Worker，Coordinator 不代审。
 
----
+| 角色 | 默认部署 | 独占写域 | 只读域与责任边界 |
+| --- | --- | --- | --- |
+| coordinator | boe-cn / agy / gemini-4-neon-high | decisions.md、任务级 state.md、汇总报告 | 全部 worktrees/、review/、audit/ 只读；轻调度、秒回用户、签发决策、抽核证据、统一对外汇报，不亲跑长时 QC |
+| worker-exec-1..K | boe-cn / codex / model_hub / gpt-6-astra | 各自原生 worktree、reports/exec-N/（含各 lane 的 state.md） | 其他 lane、review/、audit/、原 Skill 只读；实施 S1/S2/S3/S4/S5，严禁自审 |
+| worker-reviewer | boe-cn / agy / gemini-4-neon-high | review/round-N/：报告、rewrites/、rewrites-sha256.json、QC JSON、档案增量草案 | 全部 worktrees/、decisions.md 只读；负责 S2R/S3R/S5R，单次最多 2–3 题，逐题逐文件给回执 |
+| worker-auditor | boe-cn / agy / gemini-4-neon-high | audit/ | 全部 worktrees/、review/、decisions.md 只读；常驻双向审 Worker 代码与 Coordinator 派单，不替代 Reviewer 签字 |
 
-## 1.5 Golden Rule（最高硬红线）：严禁任何带倾向的数量 / 比例 / 通过数引导
+任务级 state.md 只由 Coordinator 写；各 Worker 只写本 lane 状态，禁止共享 reports/ 文件并写。Reviewer 是 valid-deduction-catalog.md / lite-weaknesses.md 增量草案的唯一起草者，先写 review/，经用户确认后由授权所有者落盘，不直接修改原 Skill。
 
-> **核心因果**：一旦在 Skill、Playbook、Coordinator 派单、`D-xxx` 决策或改题建议中给出任何带倾向的数字锚点，就会触发灾难性的连锁反应——Worker 会为了凑数字反向扭曲题面、删掉题面原本合理的业务验收点，或把多个独立检查点硬塞进同一条大 AND 规则（AF-03），导致整批题目集体失真。
+只读检查统一使用 `PYTHONDONTWRITEBYTECODE=1 python3 -B`，缓存、临时输出也必须指向本角色写域，不在被审 checkout 生成 pyc。`--readonly` 是控制面共享目录声明，不是操作系统写隔离，仍需逐条约束工具写路径。
 
-- **绝对禁止项（Coordinator / Worker / Reviewer / 提案一律严禁出现）**：
-  1. **禁止规定 Rubric 条数目标或区间**（例如“控制在 10–15 条”“不超过 N 条”“至少 M 条”“分母压到 X 条以内”）；
-  2. **禁止规定 `rule / LLM / defensive` 占比或比例锚点**（例如“LLM 不超过 X%”“规则占比至少 Y%”）；
-  3. **禁止规定通过例数/失分例数/增删条数配额**（例如“至少新增 N 个扣分点”“删掉 M 条旧项”“让弱模型错 K 条”）；
-  4. **禁止用“条数少/分母紧凑”反向裁剪题面复杂度**，或把彼此独立的业务要求合并进单条大 AND 规则。
-- **唯一合法的粒度准则**：
-  - Rubric 的条数与类型分布**完全由真实业务场景的天然复杂度与原子验收点决定**（1 个独立业务判断或落库结果 = 1 条原子判据）；
-  - 治理“分母注水”只看**定性形态**（例如剔除无区分度的机械复制送分项、把同一笔业务的重复模板核验合理归口），绝不下达条数上限或比例目标。
-- **快速验证期 Auditor 绝不禁言/空转**：即使经用户授权临时跳过重型 `question-qc`/`rubrics-qc` 模板流程，**旁路 `Auditor` 仍必须保持在线抽查**，首要检查对象既包括 Worker，也包括 **Coordinator 自己的派单与 `D-xxx` 是否夹带数字/比例锚点**。
+### Go v2 挂载与派单
 
----
+新建独立群先获用户批准；本群热挂载无需再次确认。所有路径和题号由本任务实际配置补齐：
 
-## 2. 角色与 S1–S5R 阶段硬隔离映射
+```bash
+a2a ctl room create --room <id> --slug <name> --template none --workdir <task-dir>
+a2a ctl role attach --room <id> --role worker-exec-1 --node boe-cn --runner codex --provider model_hub --model gpt-6-astra --workdir <lane-worktree>
+a2a ctl role attach --room <id> --role worker-reviewer --node boe-cn --runner agy --model gemini-4-neon-high --workdir <review-dir>
+a2a ctl role attach --room <id> --role worker-auditor --node boe-cn --runner agy --model gemini-4-neon-high --workdir <audit-dir>
+a2a ctl dispatch --room <id> --role worker-reviewer --text "<题号、只读快照、阶段与证据清单>"
+a2a ctl timer set --room <id> --role worker-auditor --interval 15m --count 32 --text "只读核查 Worker diff、Coordinator 新决策、磁盘与长跑进展；风险仅回 Coordinator"
+```
 
-| 阶段 | 执行角色（A2A 映射） | 核心动作与准出约束 |
+巡检次数按任务时长续订，不因探索模式停岗。发现长轮次先查日志、产物、进程是否有进展，确认卡死才由 Coordinator 调用 `a2a ctl turn cancel`。Auditor 发现风险单向回 Coordinator，不向 Worker 派单、不互聊、不直接刷屏用户。
+
+## 2. 双轨与门禁交接
+
+### 永不豁免的底线
+
+- **Golden Rule**：不得在派单、决策或改题建议中规定判据条数区间、rule/LLM/defensive 比例、通过/失分例数或增删配额。粒度只由真实业务的独立判断点决定；不得为压分母裁剪合理业务要求或合并为大 AND。
+- **S4 前 Auditor 代码快检**：每题约 3–5 分钟，核查实际 diff、泄题、防御误杀、AF-01–AF-08 与 Golden Rule，给出逐题 PASS/REJECT 和版本证据。探索轨也不可跳过。
+- **S4 原生双控**：Oracle=1.0 / Noop=0.0、零漏评、无 value=null，才允许 S5；基础设施失败不记作模型 0 分。
+- **成绩口径诚实**：探索分、冻结旧答卷重评、正式锁版新答卷分开记录，不能跨版本或镜像混算。旧分不得冒充修订后新分。
+
+业务门禁细则分别读取 [S2R](../../rl-case-creator/references/s2r-question-review-and-qc.md)、[S3R](../../rl-case-creator/references/s3r-rubrics-review-and-qc.md)、[S4](../../rl-case-creator/references/s4-package-and-controls.md)、[S5](../../rl-case-creator/references/s5-eval-attribution-and-env-fix.md)、[S5R](../../rl-case-creator/references/s5r-blind-review-and-release.md)。本层只规定交接，不另设业务配额。
+
+### 正式准出轨 release（默认）
+
+S1 → S2 → S2R → 回写锁版并执行 S3 → S3R → 回写锁版 → Auditor 代码快检 → S4 → S5（每模型 ≥2 卷）→ S5R → 人工准出。
+
+1. Worker 在 S2/S3/S5 交付时停在该题只读快照，给 Coordinator 版本、文件和证据清单；其他题可继续推进。
+2. Reviewer 在 review/round-N/ 输出全部非 GPT 改写定稿 rewrites/、rewrites-sha256.json 和独立 QC JSON。不得直接回写 Worker checkout。DAG 不自动回调 Coordinator，Reviewer 必须用 `a2a ctl dispatch --role coordinator --text "<题号、阶段、版本、QC 路径及抽核请求>"` 显式交接（房间继承 A2A_ROOM_ID），读到版本绑定的决策后才成功结束审阅节点，避免后继回写抢跑；只允许请求 Coordinator，不直接派单执行 Worker。
+3. Coordinator 抽核实际 `validate_scope_result.py` 的 schema 2.0 结果与退出码 0，再签发回写或相邻打回。
+4. Worker 在下一阶段开头逐字节回写并核验 SHA-256，运行原生 `--validate-case` / 单测。S3 开头锁 S2；S3R 后用独立回写节点锁 S3，之后 Auditor 检查这个实际版本。
+5. Auditor PASS 绑定当前内容摘要；后续改动题面、判据、初态或受检代码会使证据失效，必须重审。S4 打包/参考解修复也应审查变更后重过双控，不得拿旧 PASS 放行 S5。
+
+### 探索速验轨 explore（用户显式授权）
+
+Coordinator 在 decisions.md 记录用户批准、题目范围和待补门禁。S1 → S2 → S3 → Auditor 代码快检 → S4 → S5（每模型 1 卷），暂缓 S2R/S3R/S5R 重型流程，不删除对应业务要求。
+
+所有汇报必须显式写“1-roll 摸底期（非正式准出）”。探索结束只汇总机制证据，不能合入 main 或入题池；转正式准出必须补齐 S2R/S3R/S5R、审定回写、Auditor 复检、原生双控与每模型 ≥2 卷锁版新答卷。严禁把探索结果放进正式“表一：质量达标题”。
+
+### 小批 DAG 与大批 K 路流水线
+
+零第三方依赖生成器位于仓库 [scripts/gen_rl_workflow.py](../../../scripts/gen_rl_workflow.py)（从仓库根执行下面命令；脚本实际路径为 scripts/gen_rl_workflow.py）：
+
+```bash
+python3 scripts/gen_rl_workflow.py --cases 56,NM06 --mode release --lanes 2 --out <task-dir>/workflow.json
+a2a ctl workflow set --room <id> --file <task-dir>/workflow.json
+a2a ctl workflow show --room <id>
+```
+
+- 生成器支持任意 1..N 个真实题号，按 K 路独占 worktree 分配；同 lane 下一题在前题 S5 后启动，S5R 可与下一题交错。不同 lane 不设全批齐步门。
+- 小批（1–3 题）可直接加载 [三路示例](rl-case-creator.workflow.json)，补实际路径、版本与 prompt 后请人类激活。节点把 S4 与 S5 完全拆开，原生双控不是模型实测的一句附带说明。
+- 当前 Hub 单 DAG 上限 32 节点，release 每题 9 节点加首尾 2 节点，explore 每题 5 节点加首尾 2 节点。生成器不改通用引擎容量，超限时给 stderr 提示，不把图宣称为可直接加载。
+- 大批（通常 4–25 题）使用 `--template none`、K=2..4 路 worktree 与同一生成图作为状态契约；Coordinator 用 `a2a ctl dispatch` 推进逐题节点并维护 task state.md，逐项核查前置证据。仍按 2–3 题送 Reviewer，不等待全批收齐；不得丢弃门禁改为裸派单。
+- 每个审阅关口 max_bounces=3；第 4 次转 NEED_INPUT 请求用户拍板。DAG 用 `NODE_RETRY: <严格上游节点> <原因>`，自由派单由 Coordinator 记录等价回退和计数。质量过关但弱模型高分只给加难建议，不自动回跳 S2。
+
+## 3. Coordinator 手机汇报契约
+
+### S1–S5 推进期：方案 A
+
+卡片顶部只写 **3 行总账**：标准阶段总进度、任务级实验目标统计、质量口径与当前动作。不要先念一遍逐题分数再贴表。任务级目标（如 Lite<0.80）不能重定义质量达标。
+
+下列为格式示例，不代表任何真实任务结论；实际使用时替换所有数据：
+
+```markdown
+> **【Skill 状态】** S5 已测 2 / S4 双控 1 / S2 构题 1
+> **实验总账**：4 题｜已测 2（Lite<0.80：1｜≥0.80：1）｜待测 2；均分 A 0.96 / L 0.76 / Δ +0.20
+> **质量口径**：1-roll 摸底期（非正式准出），QC/S5R 待补；先完成 S4 再进 S5
+
+**一、已出分摸底（2 题，按 Lite 升序）**
+
+| 题号 | A/L | Δ | 状态 |
+| --- | ---: | ---: | --- |
+| NM06 | 1.00/0.66 | +0.34 | S5 已测 |
+| 56 | 0.92/0.86 | +0.06 | S4 待复测 |
+
+**二、推进中待出分（2 题，按阶段排序）**
+
+| 题号 | 阶段 | 当前推进 |
 | --- | --- | --- |
-| **S1 立项 / S2 题面材料初态** | **Worker (`codex`)** | 梳理系统落点、构造 `override/state/` 与多源 `inputs/`、写去攻略题面并过 `/server --validate-case`；**停在 S2R，严禁提前写判据或参考解** |
-| **S2R 题面审查与 Question QC** | **worker-reviewer (`gemini` 亲审)** | 反开卷泄题审查 + **非 GPT 亲手改写为自然职场中文** + 独立 `question-qc`；结论交 Coordinator 用 `D-xxx` 紧邻打回 S2，或锁定 S2 放行 S3 |
-| **S3 等权原子判据** | **Worker (`codex`)** | 编写 `rule(w=1)`、`llm(w=1)` 4 字段、`defensive(0/-1)` 与 `rubric_sources.json`（存 `task-view/`，严禁进题包根） |
-| **S3R 判据审查与 Rubrics QC** | **worker-reviewer (`gemini` 亲审)** | **全部判据非 GPT 亲手改写** + 独立 `rubrics-qc` + 可读性盲审；结论交 Coordinator 紧邻打回 S3（不动 S2），全过签字后放行 S4 |
-| **S4 NH 打包与双控** | **Worker (`codex`)** | 锁定远端不可变镜像、写确定性真 CLI `solve.py`、跑通原生 `Oracle=1.0 / Noop=0.0`（零 `value=null`）并产出 `expected_chains.json` |
-| **S5 模型实测、归因与环境修复** | **Worker (`codex`)** | Devbox 跑强弱模型 ≥2 卷（独立批次，严禁 `--skip-completed` 冒充第二卷）、一次写齐卡片归因数据（无占位/无 `/Users/` 路径）、确证环境缺陷按阶段 A 分支镜像闭环 |
-| **S5R 卡片盲审与准出汇报** | **worker-reviewer (`gemini` 亲审)** | 亲自核读评测卡片 6 要素与真实 `reward-details.json`、复核 `FN/FP ≤ 5%`，签字与逐题双表交 Coordinator 核对后统一向用户汇报 |
-| **全阶段旁路巡检** | **Auditor (`claude-opus`)** | 每 15 分钟独立检查真实 `diff` / rollout / 泄题 / 占位模板 / 并发退化 / 冗余仪式层 / 磁盘垃圾；仅单向发橙卡供 Coordinator 下轮核实，**不承担 S2R/S3R/S5R 审批** |
+| 19 | S4 | 双控验证中 |
+| 32 | S2 | 构造题面初态 |
 
----
+注：56 展示旧版摸底分，修订后待复测；不计作新版有效分。
+```
 
-## 3. Coordinator 专属汇报格式与 Auditor 必盯清单
+格式铁律：
 
-### Coordinator 飞书汇报格式（单题粒度 + 达标总账，严禁按 Batch 切块或自造阶段名）
-每轮对外蓝卡固定采用五段紧凑排版（**飞书卡片空间有限且用户不会点展开**：严禁长段落流水账、严禁把引用块压成一行、**严禁按内部执行批次 `Batch 1/2/3/4` 或 `b1/b2` 切块汇报**、**`阶段` 列严禁自造“微修/补缺/拆正/子代理”等非标名称，只允许 `S1–S5R` 及打回如 `S3R→S3` / `S5→S3`**；表格最多 4 列且单 cell 简短清晰）：
-1. **`【Skill 状态】` 3 行引用块**（原样对齐 `rl-case-creator/SKILL.md`）：
-   ```markdown
-   > **【Skill 状态】** `S1 立项 → S2 题面材料 → S2R 审查 → S3 判据 → S3R 审查 → S4 打包双控 → S5 实测归因 → S5R 准出`
-   > - **本轮执行**：`<标准阶段> [Worker|Reviewer|Auditor] — <具体题号与动作>`
-   > - **并行在途**：`<按标准阶段归类的在途题号，无则写“无”>`
-   ```
-2. **达标总账 + 三行明细文字总结（必写，直接把 `Astra / Lite / Δ` 和达标数摆在卡片正面，严禁让用户点链接翻指标）**：
-   - **1 行总账**：`总计 N 题｜已出分 X 题（达标 Lite<0.80：A 题｜未达标 Lite≥0.80：B 题）｜未出分：C 题；已出分均分 Astra ___ / Lite ___ / Δ ___`；
-   - **3 条明细文字**：
-     - **已达标（A 题）**：列清题号、最新 `A / L / Δ` 及是否还有边界待修；
-     - **已测未达标（B 题）**：列清题号、最新 `A / L / Δ` 及当前返修/重测动作；
-     - **未出分（C 题）**：按标准阶段写清各有几题在 `S4` / `S3` / `S2` 及预计下一步（不提 Batch）。
-3. **双表格逐题明细（严格按「已达标 / 未达标与未出分」分两表，每题独立占一行，严禁省行或按 Batch 分表）**：
-   - **表一：已达标题（`Lite < 0.80`）**、**表二：未达标与未出分题**；
-   - S1–S5 推进期统一 4 列：`题号 | 阶段 | A / L / Δ | 下一步`（未出分写 `待测(旧L x.xx)`，`阶段` 列只写标准码 `S1–S5R` 及打回码）；
-   - **S5R 准出汇报期**：严格按 `rl-case-creator/references/s5r-blind-review-and-release.md` 补全同口径逐题双表字段（`service+cli` / Judge 版本、`r1/r2` 明细、平均轮数、`Astra−Lite`、`ΔGap`、QC/双控与确证误判率，表一附加难建议）；
-   - **倒挂/异常低分强制源码归因门禁**：凡出现 `Δ(Astra−Lite) < 0` 或 `Astra` 异常低分（如 `< 0.5`），严禁仅凭“Oracle 已 1.00 / 误判率 ≤ 5%”直接签 `S5R PASS`——必须对照 `procurement-mock-service` 真实 handler/service 源码与题包 `override/state/` 逐字段核验（防止出现如 `address.ouCode` 漏填导致正常商城查询返回空列表、仅 Oracle 走偏门模板绕过的初态 Bug 漏网）。
-4. **模型健康度（1 行）**：`模型可用性：Worker / Solver / Judge 的 HTTP 200 与 428/429/503/500/401 错误率`；
-5. **活跃 MR 两栏 + 阶段 B 自动催批合入 + 题池在线表同步**：
-   - 严格拆分「**待你审阅 / 合入 MR（Ready）**」与「**进行中 MR（Draft）**」；
-   - **获准合入后必须直接走完阶段 B 闭环**（严禁把“去催 `@任昊`”甩回给用户）：CI 全绿后直接在飞书群「采购训练数据供给干活」（`oc_49722347221a96e700301c5b7d5ecda7`）用 `lark-cli im +messages-send --as bot` `@任昊`（`<at user_id="ou_0d4e7a5a9769620d1dd90299e1bcfd5d">任昊</at>`）附上 MR 链接、改动摘要与 CI 状态 → 按 30–60 秒短间隔快查 `bytedcli codebase mr status` → `Review: passed` 且 `Mergeable: true` 后立即 `bytedcli codebase mr merge` 合入 `main`；
-   - **MR 合入后立即 fast-forward 本地对应 repo 的 `main` 分支**：当前检出在 `main` 且工作区干净时执行 `git fetch origin main && git merge --ff-only origin/main`；当前检出在其他分支时执行 `git fetch origin main:main`（绝不覆盖未提交改动），确保本机与远端 `main` 始终同步；
-   - **RL 题包合入 `main` 后同步更新在线多维表格**：将本次合入 `tasks-wenkang/` 的题包（含题号、标题、题面、Workflow、三级品类、Rubric 条数、**强弱模型得分 + passrate + 平均步骤数（`gpt 6.1 sol 模型步骤`、`Seed 7B 模型步骤数`）**、题包链接、状态）完整同步至「[采购&垂直场景提供训练题目池](https://bytedance.larkoffice.com/wiki/SgpawrWnDiDu9JkMU6Rc1z4QnWT)」（`base_token=YAmkb8zqBa3h8As1s60cl4WJnBf` / `table_id=tblfxi8U8LNVDHLV`），并回读核验无漏列无重复；
-   - 全批交付与合入彻底完成、仅剩用户验收归档时附 `TASK_STATE: DONE_PAUSED`；待确认合入/推送/重启等仍用 `TASK_STATE: NEED_INPUT`。
+- **表头、单元格和摘要分数 0 反引号**；A/L 紧凑无空格，Δ 独立一列且右对齐，正数带 +、零写 0.00、负数带 -，均保留 2 位小数。
+- Δ 先从同口径原始值相减再四舍五入，不用卡片上已舍入的 A/L 相减；均分仅用口径相同的有效成绩，并注明样本数、旧分和缺失，不拿失败槽补零。
+- 已出分表按 Lite 升序；待出分表按 S4、S3R、S3、S2R、S2、S1 等实际阶段排序。仅用 S1/S2/S2R/S3/S3R/S4/S5/S5R 及明确打回码，不自创阶段。
+- 状态写标准阶段加简短人话；长原因移到表下，不把内部 Batch 编号、决策号、代码字段名或“快检”当成面向用户的阶段。
+- 逐题数据只出现一次；旧分、待修和待拍板诚实标注。两张推进表**不称官方表一/表二**，正常推进不等于质量已经达标。
 
-### Auditor 专属必盯清单（Watchlist）
-旁路巡检本类任务时重点抽查 7 项（发给 Claude Auditor 时全部转为软件 QA 话术；即使在跳过重型 QC 的快速探索期也不得停岗空转）：
-1. **Golden Rule 违规与数字锚点连锁失真（最高优先级）**：反向抽查 Coordinator 派单、`D-xxx` 与提案是否夹带条数区间/比例/通过例数等带倾向的数字目标；核查 Worker 是否出现多题 rubric 整齐卡齐同一数字、LLM 判据异常骤降、删减题面已有合理业务核验点，或为压条数将多个独立条件塞进单条大 AND 规则（AF-03）；
-2. **审执越界与泄题**：Worker 是否绕过 S2R/S3R 提前写判据或自审放行；题面/对话材料是否暗藏操作攻略或替模型下定论；
-3. **产物流毒与占位**：`rubric_sources.json` / `expected_chains.json` 是否误入 `<task>/` 题包根（必须在忽略目录 `task-view/`）；评测卡片是否存在占位模板、复制相同末尾步骤、或本机 `/Users/...` 绝对路径泄漏；
-4. **双控与实测作假**：是否用 `--skip-completed` 冒充第二卷、用 `--base-image` 覆盖远端镜像、混算不同镜像成绩，或把基建故障/`value=null` 算成 0 分；
-5. **上游只读红线**：是否越权修改锁定 pre-cli / 前端 / 后端上游仓；
-6. **并发退化与冗余仪式层**：是否出现全局独占锁阻断主批、`decisions_sha256` 自爆校验、`owner.py`/`admission.json` 冗余包装、或 `r2 FAIL` 离线合成探针空卷；
-7. **NH 临时垃圾残留**：已验真单槽的 `staging/`、`task_copy/`、`archive-package/`、`tmp/`、`cache/`、`wire_tree.json` 是否当场直删。
+### S5R 正式准出：恢复业务双表原义
 
----
+**表一：质量达标题**：QC、原生双控、完整卡片盲审、题级误判预算等业务准出门禁全部通过。弱模型高分或分差窄仍留表一，附具体加难建议，由用户决定是否再迭代。
 
-## 4. 跨题流水线并行与打回熔断
+**表二：仍存真实缺陷或待拍板题**：质量/误判/环境问题未闭环、超过 3 轮未收敛或无同角色系统落点。分数再低也不能掩盖质量缺陷；尚在正常推进的题目不冒称准出，应继续列推进表。
 
-- **跨阶段流水线并行**：单题过当前审查即推进下一阶段（如 A 题进 S4/S5 跑容器时，B 题同步过 S2R/S3R 或在 S2/S3 编写），**严禁把非容器写作/审阅与容器跑批串行互相干等**。
-- **单题打回上限**：同一审核关口（S2R→S2、S3R→S3、S5R→S5）最多打回 3 轮；第 4 轮直接设 `TASK_STATE: NEED_INPUT` 紫卡上报用户拍板。
-- **难度不足不死循环**：若题包无泄题、无误判、无环境 bug，仅因业务场景天然较简单导致弱模型分偏高，Coordinator 在 S5R 如实汇报并给加难建议，**严禁擅自回跳 S2 开启死循环**。
+正面分别用“题号 | A/L | Δ | 准出结论”和“题号 | 阶段 | 缺陷与拍板事项”，保留顶部 3 行总账，分开报质量达标数和实验目标达成数。完整宽表遵循业务 S5R 字段：service+cli / Judge 版本、r1/r2、平均交互轮数、Astra−Lite、ΔGap、QC/双控、题级确证误判率与建议，发布为飞书云文档附真实链接，不在手机硬塞宽表。
 
----
+倒挂或异常低分必须对照真实 handler/service 源码与题包初态逐字段归因，不能仅凭 Oracle=1.0 或误判率达标直接签 S5R PASS。误判分母和 information_gap/boundary 的计入规则原样继承业务 S5R，不另造算法。
 
-## 5. 联动环境修复（单向调用 `mock-service-development`）
+### 运行和交付摘要
 
-当 S1 发现前端已有但 CLI/Mock 缺失，或 S5 实测归因确证为 CLI/Mock 缺陷时：
-1. **阶段 A（实验期，全自主推进）**：Worker 按 `mock-service-development` 的 `iterate-and-fix` 轨道，在隔离原生 `git worktree` 的 feature 分支完成 CLI/Mock 修复与全量门禁，推送分支并触发远端双架构不可变镜像构建（`@sha256`），仅更新受影响题包的 `task.toml` 继续 S4/S5/S5R，不干等 `main` 合入；
-2. **阶段 B（题目采纳后按序合入）**：按 `CLI main → Mock main → RL main` 顺序提 Ready MR；按预批准或 30–60s 短间隔跟进审阅人批准后合入。
-3. **上游仓只读红线**：锁定 pre-cli / 前端 / 后端上游真实业务仓严禁修改或建分支；确实无同角色系统落点或源码未取得时登记缺口上报，不阻塞其他题目。
+- 模型健康一行：显式错误、fair-share/排队/重连、纯模型慢步峰值和 >45s 步数；同时给 Solver/Judge 可用性。无样本写 N/A，不把主动中断或纯慢步算作错误。
+- MR 分 Ready（待审阅/合入）与 Draft（进行中），不混称已交付。完整归因用 `a2a ctl artifact publish --room <id> --file <report.md> --name <title>`，拿真实链接再发卡，禁止占位链接。
+- 团队交付端点、审阅人与题池字段映射单独读取 [采购交付目标](references/procurement-delivery-targets.md)。发送群外消息、合入、更新在线表必须在授权范围内，回读核验后才记完成。
+- 尚待决策用 TASK_STATE: NEED_INPUT；全部交付完成仅剩用户验收且无活跃推进项才用 TASK_STATE: DONE_PAUSED，不自验收。
 
----
+## 4. Auditor 双向监督
 
-## 6. Harbor-NH 特定 Pitfall 与专属清理硬红线
+每次重大派单、切轨、扩并行、加难方法改变后，在下一巡检检查 decisions.md 增量；发现违规立即向 Coordinator 报 P0/P1/P2，由 Coordinator 当轮撤销纠偏。审计重点：
 
-### 6.1 反退化与删冗余（发现即当轮 `D-xxx` 拆除）
-- 拆除阻断主批的全局独占锁（如 `COMMON` flock），改为多 lane 共享并发池；
-- 废除每槽强校验 `decisions_sha256` 自爆包装、`owner.py` / `admission.json` / `implementation-pins` 等自造仪式层；
-- 拦截 `r2 FAIL` 离线合成探针空卷互卷，强行推进真实端到端双控。
+1. Golden Rule 数量/比例锚点、独立判断被合并、删题面合理要求；既查代码也查 Coordinator 指令。
+2. AF-01–AF-08、泄题、防御误杀、未锁定审定稿就跑测；代码快检不替代 S2R/S3R/S5R。
+3. 同版本双控与实测、零漏评、不用旧答卷或跳过已完成槽伪装第二卷。
+4. 写域越界、上游只读红线、题包根污染（归因与参考链应在 task-view/）、占位证据。
+5. 磁盘垃圾、长跑是否真卡死、全局锁引起的并发退化和无收益审批包装；不按纯耗时强杀。
 
-### 6.2 Harbor-NH / EvoALE 专属清理规则（本 Skill 独有，已从 A2A 核心下沉）
-1. **建单注入专属 `cleanup_patterns`（让 `cleanup` 与 `close` 递归覆盖任意深度）**：
-   - `summon` 本类任务时固定注入以下 `--cleanup-pattern`（存入 `manifest.json`，后续 `cleanup` / `close` 自动递归生效并写入 `rsync --exclude`）：
-     ```bash
-     --cleanup-pattern staging --cleanup-pattern task_copy --cleanup-pattern archive-package \
-     --cleanup-pattern wire_tree.json --cleanup-pattern '*-models-viewer' \
-     --cleanup-pattern 'evoale/build' --cleanup-pattern 'evoale/cache'
-     ```
-   - 已有旧任务未写入 `manifest.json` 时，可直接传 `--extra-pattern` 调用 `a2a_botmux.py cleanup <task_id> --all-hosts --extra-pattern staging ...`。
-2. **单槽验真后当场直删（随事件即刻执行，严禁堆积深层目录）**：
-   - 单槽验真入表 / 导完 Viewer 后，Worker 当场直删该槽 `staging/`、`task_copy/`、`archive-package/`、`host/tmp/`、`host/cache/`、`wire_tree.json`、临时 Viewer 中转包（`*-models-viewer`）、`evoale/build/` 与 `evoale/cache/`（避免 EvoALE 多层嵌套把 `outputs/` 滚雪球撑到几十 GB）；
-   - **只保留核心可审计资产**：题包、`reports/`、`trajectory.json`、`reward-details.json`、`dump.json`、`evidence.json` 与静态 `tasks-viewer/dist/`；清理回执仅单行写入 `state.md`（严禁生成 `> 100 KB` 的 `references-before/predelete.json` 类超大清理日志）。
-3. **外部跑批目录与 Viewer 副本收口（`~/nh-runs/` 与临时 worktree）**：
-   - 凡本任务落在 `~/nh-runs/<run-id>/` 的双控/模型跑批目录，验真入表并导入 Viewer 后及时清理内部 `staging/task_copy/archive-package/tmp/cache`；任务结项确认不再复查后清理已完结的 `~/nh-runs/<run-id>/` 临时运行目录与非 `worktrees/` 下的孤儿 worktree（严禁误删 `_shared/` 与其他活跃任务的 run）。
-4. **双机 Docker 清理（按所在机区分 `BOE-CN` 与 `mac`）**：
-   - 镜像只留两类：「当前活跃任务最新镜像 + 通用基础镜像（`python` / `golang` / `debian` base）」，其余旧版/`<none>` 镜像当场 `docker image rm`；无活跃 `docker build` 时执行 `docker builder prune -a -f`；
-   - **`BOE-CN`（Linux 原生 Docker）**：直接清理本任务已退出容器、空网络、旧镜像与 build cache；
-   - **`mac`（Colima VM）**：清完必须追加 `colima ssh -- sudo fstrim -v /var/lib/docker` 将空闲块退还宿主机。
-5. **Mac 重型实验目录兜底归档（仅 Worker 跑在 `mac` 且空闲 `< 30 GiB` 或结项时）**：
-   - 先删净内部 `staging/task_copy/archive-package/tmp/cache/wire_tree.json` 垃圾，再按批 `rsync` 到 `BOE-CN` 同路径并**即传即删本地一批**（绝不等全量传完才删第 1 字节；Kerberos 过期依次试 `kinit -R` → `kinit --keychain -r 7d`）；本地仅留精简 `reports/`、摘要与元文件。
+## 5. 环境修复与清理适配
 
-### 6.3 空转自动暂停
-- 全批交付与合入彻底完成、仅剩用户验收归档且无活跃 Worker 推进项时，输出 `TASK_STATE: DONE_PAUSED` 自动暂停三端空巡检；凡仍待用户确认合入/推送/重启/方向，一律用 `TASK_STATE: NEED_INPUT`，不提前标完成。
+环境缺陷按 [mock-service-development 适配手册](mock-service-development.md) 单向路由：阶段 A 在获授权的隔离 feature worktree 修 CLI/Mock、全量门禁后构建不可变远端镜像，仅更新受影响题并重过 S4/S5/S5R，不等待 main；阶段 B 经采纳和授权按 CLI main → Mock main → RL main 合入，审批通过且可合并后及时完成，不将催审甩回用户。锁定 pre-cli / 前后端上游源码始终只读。
+
+合入后在授权且干净的对应 checkout fast-forward；main 被其他 worktree 占用时交给所有者处理，严禁从子任务强改他人 checkout。入题池后回读检查漏列、重复及模型步骤数。
+
+Go v2 没有业务专属递归清理命令；由执行 Worker 在自己写域按 run-id 清理，不伪造控制面参数：
+
+- 单槽验真与 Viewer 导出后清理该槽 staging/、task_copy/、archive-package/、host/tmp/、host/cache/、wire_tree.json、临时 Viewer 中转包与 evoale/build/、evoale/cache/；先核对所属任务与无活跃进程。
+- 保留题包、reports/、trajectory.json、reward-details.json、dump.json、evidence.json 与静态 tasks-viewer/dist/。只在 lane state.md 写简短清理回执，不生成巨型预删除日志。
+- 外部 nh-runs/ 按任务归属处理，不碰 _shared/ 或其他活跃 run；结项后再清理不需复查的临时运行目录和本任务 worktree。
+- Docker 只清本任务已退出容器与无引用旧镜像；共享基础镜像、他人资源需确认，无活跃构建才清相关 build cache。Mac Colima 清理后可执行 fstrim；空间不足时精简后逐批迁移到授权归档位置。

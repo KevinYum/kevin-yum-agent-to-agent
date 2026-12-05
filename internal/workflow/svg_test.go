@@ -81,7 +81,7 @@ func TestExternalSpecAndRetryToValidation(t *testing.T) {
 	if err := json.Unmarshal(data, &spec); err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateSpec(&spec); err != nil || MaxParallel(spec) != 3 || len(spec.Nodes) != 20 {
+	if err := ValidateSpec(&spec); err != nil || MaxParallel(spec) != 3 || len(spec.Nodes) != 29 {
 		t.Fatal(spec, err)
 	}
 	if _, err := Template(spec.Template); err == nil {
@@ -90,7 +90,11 @@ func TestExternalSpecAndRetryToValidation(t *testing.T) {
 	for _, target := range []string{"missing", "case1_s2r", "case2_s12"} {
 		copySpec := spec
 		copySpec.Nodes = append([]model.WorkflowNode(nil), spec.Nodes...)
-		copySpec.Nodes[4].RetryTo = []string{target}
+		for index := range copySpec.Nodes {
+			if copySpec.Nodes[index].ID == "case1_s2r" {
+				copySpec.Nodes[index].RetryTo = []string{target}
+			}
+		}
 		if err := ValidateSpec(&copySpec); err == nil {
 			t.Fatal("accepted non-ancestor", target)
 		}
