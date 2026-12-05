@@ -140,7 +140,7 @@ func TestAgentDefaults(t *testing.T) {
 			if agent.Runner != "agy" || agent.Model != "gemini-4-neon-high" || agent.Provider != "" {
 				t.Fatal(agent)
 			}
-		} else if agent.Runner != "codex" || agent.Model != "gpt-6-astra" || agent.Provider != "model_hub" {
+		} else if agent.Runner != "codex" || agent.Model != "ferry-gpt-6-astra-ap" || agent.Provider != "ferry" {
 			t.Fatal(agent)
 		}
 	}

@@ -48,11 +48,11 @@ func DefaultAgent(agent model.Agent) model.Agent {
 		case "agy":
 			agent.Model = "gemini-4-neon-high"
 		case "codex":
-			agent.Model = "gpt-6-astra"
+			agent.Model = "ferry-gpt-6-astra-ap"
 		}
 	}
 	if agent.Runner == "codex" && agent.Provider == "" {
-		agent.Provider = "model_hub"
+		agent.Provider = "ferry"
 	}
 	return agent
 }

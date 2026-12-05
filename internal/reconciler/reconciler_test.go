@@ -715,3 +715,30 @@ func TestBudgetDefaultEnvAndZeroUnlimited(t *testing.T) {
 		t.Fatalf("budget=0 paused room: %s %v", status, err)
 	}
 }
+
+func TestNotReadyNoticeRespectsStartupGrace(t *testing.T) {
+	test := setup(t, 20)
+	// No peer connected yet; within startup grace window -> zero NotReady card spam
+	test.ingest(t, "m1", "hello during restart")
+	if err := test.reconciler.Tick(test.ctx); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := test.database.ReadDB.QueryRow("SELECT COUNT(*) FROM outbox WHERE kind='status_card'").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("expected 0 NotReady cards during startup grace, got %d", count)
+	}
+	// After grace window expires -> real outage still emits NotReady notice
+	test.reconciler.startedAt = time.Now().Add(-30 * time.Second)
+	if err := test.reconciler.Tick(test.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := test.database.ReadDB.QueryRow("SELECT COUNT(*) FROM outbox WHERE kind='status_card'").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("expected 1 NotReady card after grace window, got %d", count)
+	}
+}

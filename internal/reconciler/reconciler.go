@@ -37,15 +37,17 @@ type job struct {
 }
 
 type Reconciler struct {
-	Store        *store.Store
-	Broker       *broker.Broker
-	OwnerOpenID  string
-	AdminSocket  string
-	Budget       int
-	RestartReady chan struct{}
-	requests     chan request
-	wake         chan struct{}
-	stopped      chan struct{}
+	Store          *store.Store
+	Broker         *broker.Broker
+	OwnerOpenID    string
+	AdminSocket    string
+	Budget         int
+	NodeAlertGrace time.Duration
+	startedAt      time.Time
+	RestartReady   chan struct{}
+	requests       chan request
+	wake           chan struct{}
+	stopped        chan struct{}
 }
 
 func defaultBudget() int {
@@ -59,6 +61,7 @@ func defaultBudget() int {
 
 func New(database *store.Store, transport *broker.Broker, owner string) *Reconciler {
 	reconciler := &Reconciler{Store: database, Broker: transport, OwnerOpenID: owner, Budget: defaultBudget(),
+		NodeAlertGrace: 15 * time.Second, startedAt: time.Now(),
 		RestartReady: make(chan struct{}, 1), requests: make(chan request, 128), wake: make(chan struct{}, 1), stopped: make(chan struct{})}
 	transport.Handle = reconciler.Handle
 	transport.Changed = reconciler.Wake
@@ -769,8 +772,14 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 				turn.Reason = "waiting_workdir"
 			case states[agent.Node].State != model.Ready:
 				turn.Reason = "waiting_node"
-				if err := notice(transaction, turn.RoomID, turn.TurnID, "status_card", "waiting_node", agent.Node+" is NotReady"); err != nil {
-					return err
+				nodeStatus := states[agent.Node]
+				grace := reconciler.NodeAlertGrace
+				pastBootGrace := reconciler.startedAt.IsZero() || time.Since(reconciler.startedAt) >= grace
+				pastStateGrace := nodeStatus.StateChangedAt.IsZero() || time.Since(nodeStatus.StateChangedAt) >= grace
+				if pastBootGrace && pastStateGrace {
+					if err := notice(transaction, turn.RoomID, turn.TurnID, "status_card", "waiting_node", agent.Node+" is NotReady"); err != nil {
+						return err
+					}
 				}
 			default:
 				turn.Phase, turn.Reason = model.Running, "dispatching"
