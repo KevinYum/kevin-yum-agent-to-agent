@@ -399,7 +399,7 @@ func TestWorkerInspectionAndCancelThroughBroker(t *testing.T) {
 
 func TestLongRunningAuditorStillDeliversOneWorkerResult(t *testing.T) {
 	t.Setenv("A2A_WORKER_CHECK_INTERVAL", "1m")
-	test := setup(t, 1000)
+	test := setup(t, 1000, func(r *Reconciler) { r.CoalesceWindow = 80 * time.Millisecond })
 	if err := test.database.Write(test.ctx, func(tx *store.Tx) error {
 		return tx.PutAgent(model.Agent{RoomID: "room", RoleID: "worker-auditor", RoleType: "worker",
 			Node: "mac", Runner: "agy", Workdir: "/work/auditor", Enabled: true})
@@ -435,9 +435,9 @@ func TestLongRunningAuditorStillDeliversOneWorkerResult(t *testing.T) {
 		t.Fatal("long_check callback duplicated or lost", turns, err)
 	}
 	test.finish(t, callback, model.Succeeded, "Exact", nil)
-	var meta string
-	if err := test.database.ReadDB.QueryRow("SELECT meta_json FROM outbox WHERE kind='reply' AND turn_id=?", callback.TurnID).Scan(&meta); err != nil ||
-		!strings.Contains(meta, `"card_kind":"patrol"`) {
-		t.Fatal("auditor callback lost patrol classification", meta, err)
+	var cards int
+	if err := test.database.ReadDB.QueryRow("SELECT COUNT(*) FROM outbox WHERE kind='reply' AND turn_id=?", callback.TurnID).Scan(&cards); err != nil ||
+		cards != 0 || !readProgress(t, test.database).Silent {
+		t.Fatal("auditor callback should only update progress", cards, err)
 	}
 }

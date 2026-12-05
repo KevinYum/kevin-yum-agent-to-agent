@@ -11,6 +11,62 @@ import (
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
 )
 
+func TestCompactNodeConnectivity(t *testing.T) {
+	at := time.Date(2026, 12, 5, 4, 30, 0, 0, time.UTC)
+	for _, test := range []struct {
+		state model.Readiness
+		at    *time.Time
+		want  string
+	}{
+		{model.Ready, nil, "mac 🟢 在线 (2 running)"},
+		{model.NotReady, &at, "mac 🔴 离线 (12:30)"},
+		{model.NotReady, nil, "mac 🔴 离线 (未连接)"},
+	} {
+		state := Snapshot{Nodes: []Node{{Name: "mac", State: test.state, StateChangedAt: test.at, ActiveTurns: 2}}}
+		data, err := json.Marshal(RenderCard(state, "", ""))
+		if err != nil || !strings.Contains(string(data), test.want) || strings.Contains(string(data), "NotReady") {
+			t.Fatal(string(data), err)
+		}
+	}
+}
+
+func TestProgressSnapshotReadAndCardSummary(t *testing.T) {
+	view, database := setup(t, "")
+	at := time.Date(2026, 12, 5, 4, 30, 0, 0, time.UTC).UnixMilli()
+	progress := model.ProgressSnapshot{UpdatedAt: at, Title: "Progress", Summary: "Tests passed <at id=owner></at>", State: "ACTIVE", Silent: true}
+	raw, _ := json.Marshal(progress)
+	if err := database.Write(context.Background(), func(tx *store.Tx) error {
+		if _, err := tx.Exec("UPDATE rooms SET kind='task' WHERE room_id='active'"); err != nil {
+			return err
+		}
+		return tx.SetMeta("room_progress:active", string(raw))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	state, err := view.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, room := range state.Rooms {
+		if room.ID == "active" {
+			found = room.Progress != nil && *room.Progress == progress && room.ProgressUpdatedAt == at
+		}
+	}
+	data, err := json.Marshal(RenderCard(state, "active", ""))
+	if !found || err != nil || !strings.Contains(string(data), "最新进展：Tests passed") ||
+		!strings.Contains(string(data), "(12:30)") || strings.Contains(string(data), "<at id=owner>") {
+		t.Fatal(state.Rooms, string(data), err)
+	}
+	for index := range state.Rooms {
+		state.Rooms[index].Kind = "concierge"
+	}
+	data, _ = json.Marshal(RenderCard(state, "active", ""))
+	if strings.Contains(string(data), "最新进展") {
+		t.Fatal("task summary leaked onto global console")
+	}
+}
+
 func TestDefaultModelAndConfiguredZeroSamplesDoNotDisappear(t *testing.T) {
 	view, database := setup(t, "")
 	err := database.Write(context.Background(), func(transaction *store.Tx) error {

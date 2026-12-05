@@ -34,7 +34,7 @@ type testPeer struct {
 	acks       chan model.Envelope
 }
 
-func setup(t *testing.T, budget int) *harness {
+func setup(t *testing.T, budget int, configure ...func(*Reconciler)) *harness {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "a2a.db"))
@@ -63,6 +63,9 @@ func setup(t *testing.T, budget int) *harness {
 	transport, _ := broker.New([]model.NodeConfig{{Name: "mac", Token: "mac"}, {Name: "boe-cn", Token: "boe"}})
 	reconciler := New(database, transport, "owner")
 	reconciler.Budget = budget
+	for _, apply := range configure {
+		apply(reconciler)
+	}
 	server := httptest.NewServer(transport)
 	done := make(chan error, 1)
 	go func() { done <- reconciler.Run(ctx) }()
@@ -364,7 +367,7 @@ func TestNonAgyHumanMessagesQueueWithoutPreemptionOrLoss(t *testing.T) {
 }
 
 func TestWorkdirMutexReadonlyAndCallbackBudget(t *testing.T) {
-	test := setup(t, 2)
+	test := setup(t, 2, func(r *Reconciler) { r.CoalesceWindow = 80 * time.Millisecond })
 	if err := test.database.Write(test.ctx, func(transaction *store.Tx) error {
 		for _, role := range []string{"worker-one", "worker-two", "worker-review"} {
 			agent, err := transaction.Agent("room", role)
@@ -781,30 +784,46 @@ func TestBudgetDefaultEnvAndZeroUnlimited(t *testing.T) {
 	}
 }
 
-func TestNotReadyNoticeRespectsStartupGrace(t *testing.T) {
+// Offline turns must remain queued without emitting the old NotReady group warning.
+func TestOfflineQueueDoesNotWarnRegression(t *testing.T) {
+	h := newWorkflowHarness(t, workerSpec())
+	h.write(func(tx *store.Tx) error {
+		if _, err := tx.Exec("DELETE FROM workflows"); err != nil {
+			return err
+		}
+		if err := tx.PutTurn(model.Turn{TurnID: "offline", RoomID: "room", RoleID: "coordinator",
+			Trigger: "human", Phase: model.Queued}); err != nil {
+			return err
+		}
+		var jobs []job
+		return h.control.reconcile(tx, map[string]model.NodeStatus{
+			"mac": {State: model.NotReady, StateChangedAt: time.Now().Add(-time.Hour)},
+		}, &jobs)
+	})
+	if cards := h.outbox("status_card"); len(cards) != 0 {
+		t.Fatalf("offline queue emitted %d group warning(s)", len(cards))
+	}
+}
+
+func TestNotReadyWaitsSilentlyAndResumes(t *testing.T) {
 	test := setup(t, 20)
-	// No peer connected yet; within startup grace window -> zero NotReady card spam
 	test.ingest(t, "m1", "hello during restart")
-	if err := test.reconciler.Tick(test.ctx); err != nil {
-		t.Fatal(err)
+	for range 3 {
+		if err := test.reconciler.Tick(test.ctx); err != nil {
+			t.Fatal(err)
+		}
+		var count int
+		if err := test.database.ReadDB.QueryRow("SELECT COUNT(*) FROM outbox WHERE kind IN ('status_card','alert')").Scan(&count); err != nil || count != 0 {
+			t.Fatal("offline queue produced a group warning", count, err)
+		}
+		turns := test.turns(t)
+		if len(turns) != 1 || turns[0].Phase != model.Queued || turns[0].Reason != "waiting_node" {
+			t.Fatal(turns)
+		}
 	}
-	var count int
-	if err := test.database.ReadDB.QueryRow("SELECT COUNT(*) FROM outbox WHERE kind='status_card'").Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	if count != 0 {
-		t.Fatalf("expected 0 NotReady cards during startup grace, got %d", count)
-	}
-	// After grace window expires -> real outage still emits NotReady notice
-	test.reconciler.startedAt = time.Now().Add(-30 * time.Second)
-	if err := test.reconciler.Tick(test.ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := test.database.ReadDB.QueryRow("SELECT COUNT(*) FROM outbox WHERE kind='status_card'").Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	if count != 1 {
-		t.Fatalf("expected 1 NotReady card after grace window, got %d", count)
+	peer := test.peer(t, model.NodeHello{})
+	if start := nextStart(t, peer); len(start.InputIDs) != 1 || start.InputIDs[0] != "m1" {
+		t.Fatal("queued input lost on reconnect", start)
 	}
 }
 
@@ -822,6 +841,7 @@ func TestInterruptedWorkerWithoutInputsDoesNotDeadlockRole(t *testing.T) {
 	cb := nextStart(t, peer)
 	test.finish(t, cb, model.Succeeded, "Exact", nil)
 	// Dispatching a new turn to the same worker must start immediately without waiting for /new.
+	test.ingest(t, "resume", "/resume")
 	test.dispatch(t, "w2", "worker-one", "cause-2")
 	second := nextStart(t, peer)
 	if second.TurnID != "w2" || second.Agent.RoleID != "worker-one" {

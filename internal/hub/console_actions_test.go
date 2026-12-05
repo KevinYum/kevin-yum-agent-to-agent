@@ -66,6 +66,79 @@ func consoleActionSetup(t *testing.T) (*Hub, chan consolePatch) {
 	return control, patches
 }
 
+func TestSilentProgressPatchesPinnedCardWithoutReplyOrResurface(t *testing.T) {
+	control, patches := consoleActionSetup(t)
+	control.Feishu.Bot = control.Cards.Bot
+	control.Reconciler.WorkerCheckInterval = 0
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := control.Store.Write(ctx, func(tx *store.Tx) error {
+		if _, err := tx.Exec("UPDATE rooms SET kind='task' WHERE room_id='room'"); err != nil {
+			return err
+		}
+		for _, role := range []string{"coordinator", "worker-one"} {
+			kind := "worker"
+			if role == "coordinator" {
+				kind = "coordinator"
+			}
+			agent := model.Agent{RoomID: "room", RoleID: role, RoleType: kind, Node: "mac", Runner: "agy", Enabled: true}
+			if err := tx.PutAgent(agent); err != nil {
+				return err
+			}
+			if err := tx.PutTurn(model.Turn{TurnID: role, RoomID: "room", RoleID: role, Phase: model.Running,
+				Trigger: "dispatch", Request: &model.Start{Agent: agent}, CreatedAt: time.Now().UnixMilli()}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reconcilerDone, snapshotDone, cardsDone := make(chan error, 1), make(chan error, 1), make(chan struct{})
+	go func() { reconcilerDone <- control.Reconciler.Run(ctx) }()
+	go func() { snapshotDone <- control.snapshots(ctx) }()
+	go func() { control.Cards.Run(ctx); close(cardsDone) }()
+	defer func() { cancel(); <-reconcilerDone; <-snapshotDone; <-cardsDone }()
+	select {
+	case <-patches:
+	case <-time.After(3 * time.Second):
+		t.Fatal("initial PATCH missing")
+	}
+	result := model.Result{TurnID: "coordinator", Phase: model.Succeeded, InputEvidence: "Exact", Reply: "Quiet progress"}
+	if err := control.Reconciler.Handle(ctx, "mac", model.Wrap(model.TurnResult, result.TurnID, 0, result)); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for !found {
+		select {
+		case patch := <-patches:
+			if !strings.HasSuffix(patch.path, "/pinned") {
+				t.Fatal("progress moved to another card", patch)
+			}
+			found = strings.Contains(patch.content, "最新进展：Quiet progress")
+		case <-time.After(3 * time.Second):
+			t.Fatal("progress PATCH missing")
+		}
+	}
+	if err := control.Feishu.FlushMessages(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var replies int
+	if err := control.Store.ReadDB.QueryRow("SELECT COUNT(*) FROM outbox WHERE kind='reply'").Scan(&replies); err != nil || replies != 0 {
+		t.Fatal(replies, err)
+	}
+	control.consoleMu.Lock()
+	view := *control.consoleView("room")
+	control.consoleMu.Unlock()
+	if !view.LastReplyAt.IsZero() || !view.LastResurfaceAt.IsZero() || view.RepliesSinceResurface != 0 {
+		t.Fatal("silent result invoked ReplySent", view)
+	}
+	room, err := control.Store.Room(ctx, "room")
+	if err != nil || room.PinnedCardID != "pinned" {
+		t.Fatal(room, err)
+	}
+}
+
 func consoleAction(control *Hub, command, bucket, message string) *callback.CardActionTriggerEvent {
 	return &callback.CardActionTriggerEvent{Event: &callback.CardActionTriggerRequest{
 		Operator: &callback.Operator{OpenID: control.Config.OwnerOpenID},

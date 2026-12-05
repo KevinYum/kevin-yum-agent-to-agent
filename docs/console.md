@@ -46,6 +46,15 @@
 - 整卡只含一个 `最近刷新：YYYY-MM-DD HH:mm:ss 北京时间`，代表全量快照时刻；时间在业务哈希之后注入。自动更新无内容变化时零 PATCH，手动刷新即使内容相同也强制 PATCH 更新时间。
 - 离散态及 10m 错误率档位变化仍为 5s Debounce / 15s MaxWait；正常指标和事件每 2m 合刷，旧错误滑出窗口后不超过此周期反映，业务内容未变不调用飞书。
 
+## 静默进展与节点连通态
+
+- Coordinator 每次成功结算在同一事务写 `meta.room_progress:<room>`，包含 `updated_at`（Unix 毫秒）、`title`、`summary`、`state`、`silent`。标题优先 `CARD_TITLE`，否则正文首行截断 24 字；摘要剥离控制指令和标签后压成单行，截断 160 字。失败不覆盖最近成功进展，工作流的权威状态仍由 DAG 管理。
+- 自由派单任务群置顶摘要展示 `最新进展：<summary> (HH:mm)`（北京时间）；Console Room 同时暴露 `progress` 与 `progress_updated_at`。`ProgressUpdatedAt` 变化进入现有离散刷新契约，5s Debounce / 15s MaxWait 原位 PATCH，不新增群消息、不调用回复回调、不触发卡片沉底。工作流任务群仍使用原 DAG 双置顶。
+- 非人类 Coordinator 默认静默；显式里程碑按房间每 10 分钟最多一次，决策、完工待验收、派单诊断和错误仍必达。活跃任务群无后续工作时升级 `NEED_INPUT`，常驻总控台豁免。完整判定和 30 秒 Worker 合批见 [ReportingProtocol](workflow-v2.md#reportingprotocol统一通知与汇报)。
+- 节点展示为 `boe-cn 🟢 在线 (N running)` / `mac 🔴 离线 (HH:mm)`；从未连接显示 `mac 🔴 离线 (未连接)`。在线节点保留灰字 `升级排空中` / `版本待同步`。离线仍保留 `Queued(reason=waiting_node)` 并在恢复后自动执行，但不再发送群内 `NotReady` / `waiting_node` 告警。
+- Node 首次连接失败立即记 `slog.Warn`，连续失败每 60 秒最多一条，携带连续失败计数；收到恢复后的首个 Pong 时记一条 `slog.Info` 并重置计数。正常停止不计失败，不影响在途 Turn。
+- 本协议保持 Schema 8 / `compat_min=8`，只复用 `meta` 和现有业务表，不新增迁移、不改 `005/006/007/008.sql`。以下 Schema 7 说明仅为历史请求级探针升级记录。
+
 ## Pin 升级、总控台沉底与隔离验证
 
 - **活卡自动沉底（A1 撤回为主 + A2 压行兜底）**：对 `concierge` 控制台卡与工作流任务群的 `📋 实时进度` 活卡生效，保证群内始终只有 1 张活卡停留在会话最底部（任务群的静态 `📌 任务档案` 保持置顶不沉底）。触发条件：房间刚发出回复且协调者进入空闲满 5 秒，并且距上次沉底已过 2 分钟或累计回复 ≥ 3 条；后台指标刷新、心跳或其他任务进展绝不触发沉底，一律原地 `PATCH`。顺序严格为 `发新卡 → Pin 新卡 → 持久化切换 ID → Unpin 旧卡 → DELETE 撤回旧卡`；若撤回遇到非瞬时 4xx 失败则自动降级把旧卡 `PATCH` 为 1 行灰字「↪ 控制台已移至会话底部最新消息」，断电重启幂等续完。

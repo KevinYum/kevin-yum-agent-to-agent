@@ -204,7 +204,7 @@ flowchart TB
 
 | 场景 | Hub / Node 动作 | 是否重跑 |
 | --- | --- | --- |
-| 派发前节点 `NotReady` | `Turn` 保持 `Queued(reason=waiting_node)`，发一次去重群提示；节点恢复后自动派发 | 首次执行 |
+| 派发前节点 `NotReady` | `Turn` 保持 `Queued(reason=waiting_node)`，仅置顶卡显示离线，不发群告警；节点恢复后自动派发 | 首次执行 |
 | Hub 重启，Node 与 CLI 仍存活 | Node 重连后上报 `running_turns[]` 与本地未 ACK 的已完成结果，Hub 无缝接续/结算 | **不重跑** |
 | Node 离线期间本地 Turn 已跑完 | 重连后重放本地 outbox 结果，Hub 按 `turn_id` 去重入库并触发 Coordinator 回调 | **不重跑** |
 | Node 自身崩溃重启 | 启动时读本地 `runs.jsonl`，校验 `pid + start_time`（防 PID 复用）清理孤儿进程，上报该 Turn 为 `Interrupted(reason=node_crashed)`；通知 Coordinator 决策，不盲跑 | **不自动盲跑** |

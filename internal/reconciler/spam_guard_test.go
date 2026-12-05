@@ -116,6 +116,9 @@ func TestFeishuPostSkipPresentationOnly(t *testing.T) {
 			test := setup(t, 20)
 			previousSolve := store.SolveState{OutboxID: "previous-completion", MessageID: "previous-message", Solved: true, DoneAt: 1}
 			if err := test.database.Write(test.ctx, func(tx *store.Tx) error {
+				if _, err := tx.Exec("UPDATE rooms SET kind='concierge' WHERE room_id='room'"); err != nil {
+					return err
+				}
 				agent, err := tx.Agent("room", "coordinator")
 				if err != nil {
 					return err
@@ -242,12 +245,12 @@ func TestFeishuPostSkipPresentationOnly(t *testing.T) {
 	}
 }
 
-func TestFeishuPostInvalidValuesStillPost(t *testing.T) {
+func TestFeishuPostInvalidValuesStillPostForHumans(t *testing.T) {
 	for _, directive := range []string{"", "FEISHU_POST:", "FEISHU_POST: invalid", "FEISHU_POST: POST"} {
 		t.Run(directive, func(t *testing.T) {
 			test := setup(t, 20)
 			peer := test.peer(t, model.NodeHello{})
-			test.dispatch(t, "coordinator", "coordinator", "external")
+			test.ingest(t, "human", "request")
 			start := nextStart(t, peer)
 			result := model.Result{TurnID: start.TurnID, Phase: model.Succeeded, InputEvidence: "Exact", Reply: directive}
 			if err := test.reconciler.Handle(test.ctx, "mac", model.Wrap(model.TurnResult, start.TurnID, 0, result)); err != nil {

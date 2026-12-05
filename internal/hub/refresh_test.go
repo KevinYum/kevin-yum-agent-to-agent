@@ -30,8 +30,12 @@ func TestRefreshClassOneDiscreteTransitionsAndExceptions(t *testing.T) {
 		"running":     func(state *console.Snapshot) { state.Rooms[0].Roles[0].Turns = []console.Turn{{Phase: "Running"}} },
 		"failed":      func(state *console.Snapshot) { state.FailureRevision++ },
 		"model-error": func(state *console.Snapshot) { state.ErrorRevision++ },
-		"band-5":      func(state *console.Snapshot) { state.Models10m[0].Status = "degraded" },
-		"band-15":     func(state *console.Snapshot) { state.Models10m[0].Status = "alert" },
+		"progress":    func(state *console.Snapshot) { state.Rooms[0].ProgressUpdatedAt++ },
+		"progress-same-ms": func(state *console.Snapshot) {
+			state.Rooms[0].Progress = &model.ProgressSnapshot{Summary: "new progress"}
+		},
+		"band-5":  func(state *console.Snapshot) { state.Models10m[0].Status = "degraded" },
+		"band-15": func(state *console.Snapshot) { state.Models10m[0].Status = "alert" },
 	}
 	now := time.Now()
 	for name, change := range changes {

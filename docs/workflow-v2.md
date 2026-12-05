@@ -55,13 +55,28 @@ a2a ctl turn cancel --room demo --role worker-coder
 
 Go 纯函数生成 SVG，不压缩链，完整展示每个节点；超过 32 节点使用紧凑框，宽层每行最多 8 节点。可选 rasterizer 通过 `uv run --no-project --index-url https://bytedpypi.byted.org/simple --with resvg-py` 使用系统 Noto Sans CJK 字体，内外统一限时 10 秒，长边动态缩放到不超过 4096px，PNG 上限 8 MiB，失败不阻断卡片。文字降级在超过 20 节点时仅展示前沿就绪与运行/待批/失败节点，折叠远端待执行项；阻塞列表最多列 5 项。图片按 SVG SHA-256 缓存在 `img_cache:*`；brief 的置顶 ID/轮换状态放 `card_slot:<room>:brief`，不改 rooms 表。总控仍只有原 `🌐 A2A 全局控制台` 与控制台按钮；Console、Runner、总控展示保持基线。
 
-回复指令行 `CARD_TITLE:`（最多 24 字）、`TASK_STATE:`、`NODE_RETRY:`、`NEXT_TARGET:`、`FEISHU_POST:` 不出现在正文。异常红、系统回执灰、待拍板紫、完成待验收绿、进展青、总控/Coordinator 默认蓝；节点 NotReady 告警保留橙色警示，不降级成普通灰色操作回执。Worker 默认静默，仅更新置顶卡。所有卡片带去 Markdown/@ 的 60 字内会话摘要；最终门批准沿用已有绿卡，只发灰色操作与验收回执，不再重复发绿卡。完整完成态 DAG 可通过 `/workflow` 保存到聊天历史。
+回复指令行 `CARD_TITLE:`（最多 24 字）、`TASK_STATE:`、`NODE_RETRY:`、`NEXT_TARGET:`、`FEISHU_POST:`、`CARD_KIND:` 不出现在正文。异常红、系统回执灰、待拍板紫、完成待验收绿、进展青、总控/Coordinator 默认蓝；节点离线仅更新置顶连通态，不发 `NotReady` 群告警。Worker 默认静默，仅更新置顶卡。所有卡片带去 Markdown/@ 的 60 字内会话摘要；最终门批准沿用已有绿卡，只发灰色操作与验收回执，不再重复发绿卡。完整完成态 DAG 可通过 `/workflow` 保存到聊天历史。
 
-Coordinator 内部交接或巡检可用 `FEISHU_POST: SKIP`（值不区分大小写，缺失或无效值仍正常发卡）：仅在无用户输入的 `dispatch_result` / `dispatch` / `timer` 普通成功回复中不创建 reply outbox 行，空正文也不补确认卡；状态应用、健康记录、OnIt 清理和 `NEXT_TARGET` 派单照常执行。人类文字/语音、`NEED_INPUT`、`DONE_PAUSED`、无效派单诊断、异常和 DAG 生成的卡片/阶段 checkpoint 均不静默，工作流状态隔离与验收回执不变。
+### ReportingProtocol：统一通知与汇报
+
+- 人类文字/语音（`trigger=human` 或带输入 ID）始终直回，`FEISHU_POST: SKIP` 不可静默。所有非人类 Coordinator 普通成功轮次（Worker 回调、派单、timer 和长轮次巡检）**默认静默**，缺失/无效的展示指令不再发卡。
+- `TASK_STATE: NEED_INPUT` / `DONE_PAUSED`、无效目标或派单诊断始终发卡；前两者强制决策/验收语义并原生 `@owner`。Hub 自身的 `ROLE_ERROR` 红卡不受策略或合批影响。
+- 需要主动汇报的里程碑显式输出 `FEISHU_POST: SEND` 或 `CARD_KIND: milestone`。指令名和值不区分大小写，并从正文剥离；非人类轮次共用每房间 10 分钟一次的限额，时间戳以 Unix 毫秒存入 `meta.milestone_last_post:<room>`，Hub 重启不重置。超限仅更新置顶进展；人类/决策/验收/诊断不消耗限额，也不受它阻拦。
+- 防静默沉底：派单结算后，原本将静默的轮次若所在房间不是 concierge、仍为 active，且无 Running/Queued turn、无 `remaining>0` timer、无未归档的 draft/active/waiting_gate 工作流，自动追加 `TASK_STATE: NEED_INPUT` 并写房间状态，发决策卡请用户确认下一步。已有 NEED_INPUT/DONE_PAUSED 自身已是必达，不重复兜底；paused/closed/concierge 不兜底。
+- 静默只阻止普通 reply outbox 的创建，不影响终态、输入游标、状态写入、健康指标、OnIt 清理、`NEXT_TARGET` 派单或成功进展投影。没有 reply 就不会触发 `onRoomReplySent` 或沉底。每次成功结算写 `meta.room_progress:<room>`，自由派单置顶原位显示精简摘要，沿用 5s/15s PATCH。
+- DAG 生成的门禁、里程碑、完工卡和阶段 checkpoint 保持原有语义，不受自由派单汇报节流影响；临时轮次仍不得用 TASK_STATE 更改运行中 DAG 的状态。
+
+### Worker 回调合批
+
+自由派单 Worker 终态在结算事务中写入 `meta.callback_batch:<room>`：`first_at_ms`、`deadline_ms`、`items[{turn_id,role_id,phase,reason,reply,cause_id}]`，以 turn_id 幂等去重。默认窗口 30 秒，自首条结果起固定计时，后续结果不顺延。房间已无其他 Running/Queued Worker 时立即释放，因此单 Worker 和并行最后一个结果零额外延迟；仍有 Worker 时到期自动释放当前批次。
+
+Hub 的 deadline timer 自动唤醒，不依赖 60 秒巡检。重启扫描持久批次，过期立即释放，未过期重新挂 timer。释放通过 `automatic` 创建一个 Queued Coordinator `dispatch_result`，保留预算检查，不打断正在运行的 Coordinator；暂停/禁用 Coordinator 时保留批次，恢复后继续，关闭房间丢弃待发批次。批次删除与入队同事务。合批使用首条结果的 CauseID / ParentTurnID，其余来源保留在批次条目中。
+
+单条 prompt 保持 `[WORKER_RESULT] role=… phase=… reason=…\n<reply>`；多条以 `[WORKER_RESULTS n=N]\n` 开头，逐条结果用 `\n---\n` 分隔。DAG Worker 不进入合批。失败或 Unknown 的 `ROLE_ERROR` 红卡立即发送，绝不等批次窗口。
 
 带调用者 Turn 的 Worker `ctl dispatch` 和 `ctl say` 均被拒绝，避免手动报告与自动 `[WORKER_RESULT]` 重复；Worker 应直接结束本轮，DAG 节点由后继接续。外部 CLI（无调用者 Turn）及 Coordinator 的合法派单、同群/跨群 say 保持不变。
 
-Card 2.0 正文中的 `<at id=...></at>` 仅显示提及标签，不产生 IM 层的 `mentions`。配置 owner 时，异常告警、待拍板（`NEED_INPUT` / `gate`）、待验收（`DONE_PAUSED` / `done`）卡片发送成功后，会直接回复该卡一条 `<at user_id="..."></at> <卡片标题>` 文本，触发会话列表的 `[有人@我]`、`@我` 与提及推送，同时保留卡内标签。文本回复使用由卡片 UUID 和 `:mention` 派生的稳定 UUID 去重；失败仅记录告警，不改变卡片的 `sent` 状态或重发卡片。普通回复不触发该通知；显式标记为里程碑、巡检、Worker 汇报、跨群消息或系统回执的卡片，即使正文带有待拍板或待验收状态行，也不触发通知。
+Card 2.0 正文中的 `<at id=...></at>` 仅显示提及标签，不产生 IM 层的 `mentions`。配置 owner 时，异常告警、待拍板（`NEED_INPUT` / `gate`）、待验收（`DONE_PAUSED` / `done`）卡片发送成功后，会直接回复该卡一条 `<at user_id="..."></at> <卡片标题>` 文本，触发会话列表的 `[有人@我]`、`@我` 与提及推送，同时保留卡内标签。文本回复使用由卡片 UUID 和 `:mention` 派生的稳定 UUID 去重；失败仅记录告警，不改变卡片的 `sent` 状态或重发卡片。普通回复不触发该通知；里程碑、巡检、Worker 汇报若带 NEED_INPUT / DONE_PAUSED，仍升级决策/验收并通知。跨群消息和系统回执保持原语义，不由正文状态行触发提及。
 
 普通回复（`Card` / `CardWithImage`）使用 `width_mode=fill`，将正文中的标准 GFM 表格拆为根级原生 table，正文顺序不变，围栏与缩进代码不转换。原生表格列宽 auto、冻结首列、每页 10 行、低行高，数值和 Δ 列右对齐；表头与单元格去反引号，加粗或链接列使用 lark_md。超过 5 张表或 50 列时回退为去反引号的 Markdown 表格。按实际 JSON 字节数执行 28KB 护栏（预留时间戳空间）：先回退完整 Markdown，仍超限才保留带明确提示的节选；完整报告仍须由角色发布产物链接。置顶看板保持原有渲染与 24KB 护栏，不受此规则影响。
 

@@ -208,12 +208,16 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 			line += " · " + rc
 		}
 		summaryLines = append(summaryLines, line)
+		if selected.Progress != nil && selected.Progress.Summary != "" {
+			at := time.UnixMilli(selected.ProgressUpdatedAt).In(time.FixedZone("CST", 8*3600)).Format("15:04")
+			summaryLines = append(summaryLines, "最新进展："+escaped(selected.Progress.Summary)+" ("+at+")")
+		}
 	}
 	if len(state.Nodes) > 0 {
 		nodeParts := make([]string, 0, len(state.Nodes))
 		for _, node := range state.Nodes {
 			if node.State == "Ready" {
-				part := fmt.Sprintf("%s ✅ %d running", escaped(node.Name), node.ActiveTurns)
+				part := fmt.Sprintf("%s 🟢 在线 (%d running)", escaped(node.Name), node.ActiveTurns)
 				if node.Draining {
 					part += " <font color='grey'>升级排空中</font>"
 				} else if node.Version != "" && state.Hub.Version != "" && state.Hub.Version != "dev" && node.Version != state.Hub.Version {
@@ -221,10 +225,11 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 				}
 				nodeParts = append(nodeParts, part)
 			} else {
-				part := fmt.Sprintf("%s ⚠️ %s", escaped(node.Name), node.State)
+				since := "未连接"
 				if node.StateChangedAt != nil {
-					part += " (" + node.StateChangedAt.In(time.FixedZone("CST", 8*3600)).Format("15:04") + ")"
+					since = node.StateChangedAt.In(time.FixedZone("CST", 8*3600)).Format("15:04")
 				}
+				part := fmt.Sprintf("%s 🔴 离线 (%s)", escaped(node.Name), since)
 				nodeParts = append(nodeParts, part)
 			}
 		}

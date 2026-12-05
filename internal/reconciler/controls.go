@@ -187,6 +187,8 @@ type ReplyMeta struct {
 	NextTargets   []string
 	HasNextTarget bool
 	SkipFeishu    bool
+	SendFeishu    bool
+	CardKind      string
 }
 
 func ParseReplyMeta(reply string) (ReplyMeta, string) {
@@ -196,7 +198,7 @@ func ParseReplyMeta(reply string) (ReplyMeta, string) {
 		key, value, found := strings.Cut(strings.TrimSpace(line), ":")
 		value = strings.TrimSpace(value)
 		if found {
-			switch key {
+			switch strings.ToUpper(key) {
 			case "TASK_STATE":
 				switch value {
 				case "NEED_INPUT", "DONE_PAUSED", "RESUME", "ACTIVE":
@@ -208,6 +210,10 @@ func ParseReplyMeta(reply string) (ReplyMeta, string) {
 				continue
 			case "FEISHU_POST":
 				meta.SkipFeishu = strings.EqualFold(value, "SKIP")
+				meta.SendFeishu = strings.EqualFold(value, "SEND")
+				continue
+			case "CARD_KIND":
+				meta.CardKind = strings.ToLower(value)
 				continue
 			case "NODE_RETRY":
 				fields := strings.Fields(value)
