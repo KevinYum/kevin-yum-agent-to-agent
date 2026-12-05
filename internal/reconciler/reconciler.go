@@ -843,11 +843,11 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 	for _, turn := range turns {
 		if turn.WorkflowNodeID != "" {
 			current, err := transaction.Workflow(turn.RoomID)
-			if err != nil {
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
 			state := current.State.Nodes[turn.WorkflowNodeID]
-			if current.Archived || current.WorkflowID != turn.WorkflowID || state == nil || state.ActiveTurnID != turn.TurnID {
+			if errors.Is(err, sql.ErrNoRows) || current.Archived || current.WorkflowID != turn.WorkflowID || state == nil || state.ActiveTurnID != turn.TurnID {
 				turn.Phase, turn.Reason = model.Interrupted, "workflow_superseded"
 				if err := transaction.PutTurn(turn); err != nil {
 					return err

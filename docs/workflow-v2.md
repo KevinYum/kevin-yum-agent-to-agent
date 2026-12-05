@@ -61,7 +61,7 @@ Go 纯函数生成 SVG，不压缩链，完整展示每个节点；超过 32 节
 
 ### 人工验收与群名
 
-`DONE_PAUSED`、`WorkflowDone` 和终门完成不自动标 `[SOLVED]`。最终阶段完成回执带 `solve_on_ack=true`，事务内保存 `solve_state:<room>`；发送成功仅给仍匹配该 outbox ID 的回执绑定 message ID，保留已确认的 Solved 状态。群主对该卡点 👍（`THUMBSUP`）、`OK` 或 `DONE`，发 `/solved`，或批准使 DAG 完成的最终门，才幂等设置 `room_state=SOLVED` 并发灰色验收回执。有工作流时必须 `checkpoint=false`，且当前阶段已 Done，或仅剩唯一一个 waiting_gate 节点未完成；后一种情况在验收事务内同时将终门和阶段置 Done。中间阶段或仍有其他未完成节点时不得验收，失效卡 reaction 不推进终门。Agent 不能通过 `say "/solved"` 自验收。
+`DONE_PAUSED`、`WorkflowDone` 和终门完成不自动标 `[SOLVED]`。最终阶段完成回执带 `solve_on_ack=true`，事务内保存 `solve_state:<room>`；发送成功仅给仍匹配该 outbox ID 的回执绑定 message ID，保留已确认的 Solved 状态。群主对该卡点 👍（`THUMBSUP`）、`OK` 或 `DONE`，发 `/solved`，或批准使 DAG 完成的最终门，才幂等设置 `room_state=SOLVED` 并发灰色验收回执。有工作流时必须当前阶段未归档且 `checkpoint=false`，且当前阶段已 Done，或仅剩唯一一个 waiting_gate 节点未完成；后一种情况在验收事务内同时将终门和阶段置 Done。归档阶段、中间阶段或仍有其他未完成节点时不得验收，失效卡 reaction 不推进终门。Agent 不能通过 `say "/solved"` 自验收。
 
 既有 WS 订阅 reaction-created 事件；发送完成卡后及 WS 重连补偿时各检查一次未验收卡的 reaction，无逐群轮询。比 `done_at` 更新的人类工作消息自动移除 `[SOLVED]`、作废旧回执；`/solved`、`/approve`、`/status`、`/workflow`、`/help` 不作废。旧卡的延迟发送或 reaction 不能恢复失效的验收状态。
 
@@ -95,7 +95,7 @@ a2a ctl workflow archive --room cases
 
 中间阶段 Done 发青色阶段里程碑和一次 checkpoint 唤醒，不设置 solve_state；最终阶段自动结束或 `/skip` 完成时发带最终 DAG 的绿色待验收卡，终门则沿用进入 waiting_gate 时已发的绿卡。渲染或上传不可用时追加文字 DAG，保留原完成摘要，历史图永远留在聊天中。`/workflow list` 列全部阶段，`/workflow <stage_id>` 查看历史图。置顶始终两张：brief 顶部加最近 4 阶段进度条，live 摘要带当前阶段 ID，图随当前阶段切换。工作流节点不能通过 `ctl dispatch` 或 `ctl say --role worker-…` 绕过 DAG；审阅用 NODE_RETRY，需要人类决策用 TASK_STATE: NEED_INPUT，总控核验用显式后继节点。
 
-`/retry` 重开当前阶段时立即清空旧 checkpoint TurnID，使旧轮次失去推进授权；再次完成生成新的唤醒和阶段历史卡。若 `/pause` 或 `/new` 中断 checkpoint 唤醒，当前非归档阶段仍为 Done 且房间恢复 active 后，仅对 Interrupted 轮次补建一个新唤醒并更新授权，不重复历史卡；Succeeded 或 Failed 轮次不自动重建，暂停和关闭房间不唤醒。
+`/retry` 重开当前阶段时立即清空旧 checkpoint TurnID，使旧轮次失去推进授权；再次完成生成新的唤醒和阶段历史卡。当前非归档阶段仍为 Done 且房间恢复 active 后，仅对尚无执行请求、因 `/pause`、`/new` 或 `superseded` 进入 Interrupted 的排队 checkpoint 轮次补建一个新唤醒并更新授权，不重复历史卡。显式 `/cancel`（`operator_cancelled`）、Unknown 原因或输入证据、已下发执行请求以及 Succeeded/Failed 均不自动重建；暂停和关闭房间不唤醒。checkpoint 轮次记录缺失时跳过恢复，不阻塞其他任务。
 
 ## 存储与验收
 

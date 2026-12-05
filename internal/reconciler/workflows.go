@@ -249,10 +249,15 @@ func (reconciler *Reconciler) reconcileWorkflows(transaction *store.Tx, jobs *[]
 		status := workflow.DeriveStatus(wf.Spec, wf.State)
 		if status == model.WorkflowDone && wf.Spec.Checkpoint && room.Status == "active" && wf.State.CheckpointTurnID != "" {
 			wake, err := transaction.Turn(wf.State.CheckpointTurnID)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
 			if err != nil {
 				return err
 			}
-			if wake.Phase == model.Interrupted {
+			queuedInterruption := wake.Request == nil && (wake.Reason == "/pause" || wake.Reason == "/new" || wake.Reason == "superseded")
+			unknownExecution := wake.Reason == "Unknown" || (wake.Result != nil && wake.Result.InputEvidence == "Unknown")
+			if wake.Phase == model.Interrupted && queuedInterruption && !operatorCancelled(wake.Reason) && !unknownExecution {
 				wf.State.CheckpointTurnID = ""
 				if err := enqueueWorkflowCheckpoint(transaction, &wf); err != nil {
 					return err
