@@ -85,14 +85,20 @@ func TestErrorRateBandsAndIncompleteModelHubCoverage(t *testing.T) {
 	if health.ErrorRate != nil || health.Status != "incomplete" || !strings.Contains(ModelMetrics(health), "缺排队探针") {
 		t.Fatal("legacy missing signals represented as zero error rate", health, ModelMetrics(health))
 	}
-	if got := modelLabel(ModelHealth{Runner: "codex", Provider: "ferry", Model: "ferry-gpt-6-astra-ap"}); got != "Codex (Ferry) · gpt-6-astra-ap" {
+	if got := modelLabel(ModelHealth{Runner: "agy", Model: "gemini-4-neon-high"}); got != "Gemini (gemini-4-neon-high)" {
+		t.Fatal("unexpected gemini label", got)
+	}
+	if got := modelLabel(ModelHealth{Runner: "codex", Provider: "ferry", Model: "ferry-gpt-6-astra-ap"}); got != "Ferry-GPT (gpt-6-astra)" {
 		t.Fatal("unexpected ferry label", got)
 	}
-	if got := modelLabel(ModelHealth{Runner: "codex", Provider: "model_hub", Model: "gpt-6-astra"}); got != "Codex (ModelHub) · gpt-6-astra" {
+	if got := modelLabel(ModelHealth{Runner: "codex", Provider: "model_hub", Model: "gpt-6-astra"}); got != "ModelHub GPT (gpt-6-astra)" {
 		t.Fatal("unexpected model_hub label", got)
 	}
 	if got := modelLabel(ModelHealth{Runner: "claude", Model: "default"}); got != "Claude" {
 		t.Fatal("unexpected claude label", got)
+	}
+	if got := modelLabel(ModelHealth{Runner: "claude", Model: "claude-opus-4-6"}); got != "Claude (claude-opus-4-6)" {
+		t.Fatal("unexpected claude explicit model label", got)
 	}
 	// Fair-share / queue signals count uniformly as error_rate for ALL providers, without max_wait clutter.
 	queued := ModelHealth{Provider: "ferry", Model: "ferry-gpt-6-astra-ap", Health: Health{Turns: 10, AffectedTurns: 2, ClassifiedTurns: 10, FairShare: 2, PeakWait: 99}}

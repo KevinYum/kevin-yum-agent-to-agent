@@ -36,47 +36,60 @@ func panel(title string, expanded bool, elements []any) map[string]any {
 		"padding":  "8px", "border": map[string]string{"color": "grey", "corner_radius": "4px"}}
 }
 
-func modelLabel(health ModelHealth) string {
-	runner := health.Runner
-	switch runner {
-	case "agy":
-		runner = "AGY"
-	case "claude":
-		runner = "Claude"
-	case "codex":
-		runner = "Codex"
-	}
-	provider := health.Provider
-	switch provider {
-	case "ferry":
-		provider = "Ferry"
-	case "model_hub":
-		provider = "ModelHub"
-	case "default":
-		provider = ""
-	}
-	prefix := runner
-	if provider != "" {
-		if prefix != "" {
-			prefix += " (" + provider + ")"
-		} else {
-			prefix = provider
+// FormatModelLabel returns the unified compact display label for a runner/provider/model tuple:
+//   - agy               -> Gemini (<model>)
+//   - claude            -> Claude (<model>)
+//   - codex + ferry     -> Ferry-GPT (<model>)
+//   - codex + model_hub -> ModelHub GPT (<model>)
+//
+// Routing prefixes ("ferry-") and region suffixes ("-ap") are stripped from the model ID.
+func FormatModelLabel(runner, provider, modelName string) string {
+	r := strings.ToLower(strings.TrimSpace(runner))
+	p := strings.ToLower(strings.TrimSpace(provider))
+	raw := strings.TrimSpace(modelName)
+	lowerRaw := strings.ToLower(raw)
+
+	family := ""
+	switch {
+	case p == "ferry" || strings.HasPrefix(lowerRaw, "ferry-"):
+		family = "Ferry-GPT"
+	case p == "model_hub":
+		family = "ModelHub GPT"
+	case r == "agy" || strings.HasPrefix(lowerRaw, "gemini"):
+		family = "Gemini"
+	case r == "claude" || strings.HasPrefix(lowerRaw, "claude"):
+		family = "Claude"
+	default:
+		if p != "" && p != "default" {
+			family = strings.TrimSpace(provider)
+		} else if r != "" {
+			family = strings.TrimSpace(runner)
 		}
 	}
-	name := strings.TrimSpace(health.Model)
-	if health.Provider == "ferry" {
-		name = strings.TrimPrefix(name, "ferry-")
+
+	name := raw
+	if (p == "ferry" || strings.HasPrefix(lowerRaw, "ferry-")) &&
+		len(name) >= len("ferry-") && strings.EqualFold(name[:len("ferry-")], "ferry-") {
+		name = name[len("ferry-"):]
 	}
-	if name == "" || name == "default" {
-		if prefix != "" {
-			return prefix
+	if len(name) > len("-ap") && strings.EqualFold(name[len(name)-len("-ap"):], "-ap") {
+		name = name[:len(name)-len("-ap")]
+	}
+
+	if name == "" || strings.EqualFold(name, "default") {
+		if family != "" {
+			return family
 		}
 		return "default"
 	}
-	if prefix == "" {
+	if family == "" {
 		return name
 	}
-	return prefix + " · " + name
+	return fmt.Sprintf("%s (%s)", family, name)
+}
+
+func modelLabel(health ModelHealth) string {
+	return FormatModelLabel(health.Runner, health.Provider, health.Model)
 }
 
 func ModelMetrics(health ModelHealth) string {
@@ -225,7 +238,7 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 				tag = "Running/Queued · "
 			}
 			activeLines = append(activeLines, fmt.Sprintf("<font color='grey'>　└ %s · %s%s</font>",
-				escaped(role.ID), tag, escaped(role.Model)))
+				escaped(role.ID), tag, escaped(FormatModelLabel(role.Runner, role.Provider, role.Model))))
 		}
 		rc := room.RoleCounts()
 		var line string

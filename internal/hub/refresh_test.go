@@ -184,7 +184,16 @@ func TestConciergeResurfacePolicyGuardrails(t *testing.T) {
 	if !shouldResurfaceBottom(task, taskView, now) {
 		t.Fatal("task workflow progress card should resurface after reply settles")
 	}
-	if got := formatBriefRole("worker-hardener", "codex", "ferry", "ferry-gpt-6-astra-ap"); got != "- `worker-hardener` · Codex/Ferry（`gpt-6-astra-ap`）" {
+	if got := formatBriefRole("worker-hardener", "codex", "ferry", "ferry-gpt-6-astra-ap"); got != "- `worker-hardener` · Ferry-GPT (gpt-6-astra)" {
+		t.Fatalf("unexpected brief role line: %s", got)
+	}
+	if got := formatBriefRole("worker-exec", "codex", "model_hub", "gpt-6-astra"); got != "- `worker-exec` · ModelHub GPT (gpt-6-astra)" {
+		t.Fatalf("unexpected brief role line: %s", got)
+	}
+	if got := formatBriefRole("coordinator", "agy", "", "gemini-4-neon-high"); got != "- `coordinator` · Gemini (gemini-4-neon-high)" {
+		t.Fatalf("unexpected brief role line: %s", got)
+	}
+	if got := formatBriefRole("worker-claude", "claude", "", ""); got != "- `worker-claude` · Claude" {
 		t.Fatalf("unexpected brief role line: %s", got)
 	}
 }

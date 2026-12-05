@@ -7,46 +7,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/console"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/feishu"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/workflow"
 )
 
 func formatBriefRole(roleID, runner, provider, modelName string) string {
-	r := runner
-	switch r {
-	case "agy":
-		r = "AGY"
-	case "claude":
-		r = "Claude"
-	case "codex":
-		r = "Codex"
-	}
-	p := provider
-	switch p {
-	case "ferry":
-		p = "Ferry"
-	case "model_hub":
-		p = "ModelHub"
-	case "default":
-		p = ""
-	}
-	engine := r
-	if p != "" {
-		if engine != "" {
-			engine += "/" + p
-		} else {
-			engine = p
-		}
-	}
-	m := strings.TrimSpace(modelName)
-	if provider == "ferry" {
-		m = strings.TrimPrefix(m, "ferry-")
-	}
-	if m == "" || m == "default" {
-		return fmt.Sprintf("- `%s` · %s", roleID, engine)
-	}
-	return fmt.Sprintf("- `%s` · %s（`%s`）", roleID, engine, m)
+	return fmt.Sprintf("- `%s` · %s", roleID, console.FormatModelLabel(runner, provider, modelName))
 }
 
 func (hub *Hub) workflowCards(ctx context.Context, room model.Room, wf model.Workflow, turns []model.Turn, resurfaceProgress bool) error {
