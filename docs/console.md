@@ -4,7 +4,9 @@
 
 房间与协作者合并分组，使用真实飞书群名。内部 4 级优先级为 `error > need_input > active > done/paused`，文案不展示 P0/P1/P2/P3。同级按最近活动倒序，未停止房间（`error / need_input / active`）不受默认 8 项配额截断。
 
-- `active` 仅代表真正在干活（存在 `Running` / `Queued` 轮次或活跃定时巡检）或常驻总控台；未暂停但当前 `0 running / 0 queued / 0 timers` 的任务群直接归入 **`🙋 need_input`**（与显式 `NEED_INPUT` 统一，不再多造第五态），与正在干活的 `🟢 active` 及预期无行为的 `⏸️ paused / ✅ done` 明确区分。
+- 房间有错误时先显示错误；否则，最新未归档阶段是草稿、等待人工审批，或有待审批修订时，显示 **`🙋 need_input`**，与显式 `NEED_INPUT` 一致。即使后台仍有 15 分钟定时巡检或运行中的轮次，也不会盖住“等你拍板”的提示；旧阶段和已归档阶段不影响当前显示。
+- 没有待拍板事项时，`active` 才代表真正在干活（运行、排队或活跃定时巡检）或常驻总控台；未暂停但当前无工作、无定时巡检的任务群也显示 **`🙋 need_input`**，与预期不再工作的暂停、已完成房间区分。
+- 自动选择 GPT 来源、尚未收到首条实测请求时，模型标签显示 **`ModelHub优先 (gpt-6-astra)`**，不暗示两个来源正在同时工作；有实测结果后显示实际的 **`ModelHub GPT (gpt-6-astra)`** 或 **`Ferry-GPT (gpt-6-astra)`**。
 - 全局控制台默认不把总控台自身列进任务房间（除非总控台有活跃/异常 Worker），顶部仅保留全局态势计数与紧凑节点状态，隐藏冗余技术字段。
 - 卡片内只展示 `Error / Running / Queued` 角色（彻底隐藏 `Idle` 与已卸载 `Disabled` 角色）；无活跃/异常角色的房间直接单行紧凑展示，不再套空壳折叠面板。
 - 角色先判断当前 Running，再判断启用状态下的历史失败。失败后已重试的角色显示 `Running（上轮失败重试中）`，不会独自使房间变 error；未运行且最近有效结果失败才是 Error。组标题支持 `2 error · 1 running`、`2 error`、`1 running`，每个角色最多计一次。组内仍按 Error > Running > Idle 排序。
@@ -50,7 +52,7 @@
 
 - Coordinator 每次成功结算在同一事务写 `meta.room_progress:<room>`，包含 `updated_at`（Unix 毫秒）、`title`、`summary`、`state`、`silent`。标题优先 `CARD_TITLE`，否则正文首行截断 24 字；摘要剥离控制指令和标签后压成单行，截断 160 字。失败不覆盖最近成功进展，工作流的权威状态仍由 DAG 管理。
 - 自由派单任务群置顶摘要展示 `最新进展：<summary> (HH:mm)`（北京时间）；Console Room 只暴露 `progress`，更新时间直接读取 `Progress.UpdatedAt`（JSON `progress.updated_at`），不再重复提供 `progress_updated_at`。进展变化进入现有离散刷新契约，5s Debounce / 15s MaxWait 原位 PATCH，不新增群消息、不调用回复回调、不触发卡片沉底。工作流任务群仍使用原 DAG 双置顶。
-- 损坏的 `room_progress:*` JSON（包括字段类型错误）只记录 Warn 并忽略该房间进展，其余房间继续读取，不阻断全局控制台。`/new` 和关闭房间清理该进展投影、待发回调批次和里程碑限额；模型退化尾部的内部框架块在结算前清洗，不进入卡片和摘要。
+- 损坏的 `room_progress:*` JSON（包括字段类型错误）只记录 Warn 并忽略该房间进展，其余房间继续读取，不阻断全局控制台。`/new` 和关闭房间清理该进展投影、待发回调批次和里程碑限额；`/new` 只换会话上下文，保留已有周期巡检，暂停或关闭房间才清理这些定时器。模型退化尾部的内部框架块在结算前清洗，不进入卡片和摘要。
 - 非人类 Coordinator 默认静默；外部 CLI 直接派单默认回复，总控台 `dispatch_result` 在无运行/排队 Worker、无待发批次时默认发普通汇报（两者均可显式 SKIP）。显式里程碑按房间每 10 分钟最多一次，决策、完工待验收、派单诊断和错误仍必达。活跃且未完成任务群无后续工作时升级 `NEED_INPUT`，持久 DONE_PAUSED/SOLVED 和常驻总控台豁免。完整判定和 30 秒 Worker 合批见 [ReportingProtocol](workflow-v2.md#reportingprotocol统一通知与汇报)。
 - 节点每个单独一行展示：`boe-cn 🟢 在线 (N running)` / `mac 🔴 离线 (HH:mm)`；从未连接显示 `mac 🔴 离线 (未连接)`。在线节点保留灰字 `升级排空中` / `版本待同步`。离线仍保留 `Queued(reason=waiting_node)` 并在恢复后自动执行，但不再发送群内 `NotReady` / `waiting_node` 告警。
 - Node 首次连接失败立即记 `slog.Warn`，失败告警每 60 秒最多一条，携带连续失败计数；收到恢复后的首个 Pong 时记一条 `slog.Info` 并重置计数，但保留上次 Warn 时间，连接反复抖动也不突破限流。正常停止不计失败，不影响在途 Turn。

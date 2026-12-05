@@ -158,7 +158,7 @@ func WorkflowStageControl(transaction *store.Tx, roomID, workflowID, action, ste
 			}
 			if err == nil {
 				blocked, err := transaction.Turns(`WHERE room_id=? AND role_id=? AND session_epoch=? AND phase='Interrupted'
-AND reason!='operator_cancelled' AND reason NOT GLOB 'operator_cancelled: *'
+AND reason NOT IN ('cancelled','operator_cancelled') AND reason NOT GLOB 'operator_cancelled: *'
 AND (reason='Unknown' OR json_extract(result_json,'$.input_evidence')='Unknown')`, roomID, node.Role, agent.SessionEpoch)
 				if err != nil {
 					return "", err

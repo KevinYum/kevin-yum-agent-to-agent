@@ -99,6 +99,7 @@ type Room struct {
 	DisplayState   string                  `json:"display_state"`
 	LastActivityAt int64                   `json:"last_activity_at"`
 	ActiveTimers   int                     `json:"active_timers"`
+	WaitingGate    bool                    `json:"waiting_gate"`
 	ID             string                  `json:"room_id"`
 	Slug           string                  `json:"slug"`
 	Name           string                  `json:"name"`
@@ -231,11 +232,13 @@ func (console *Console) snapshot(ctx context.Context) (Snapshot, error) {
 	err = readRows(ctx, transaction, `SELECT room_id,slug,kind,status,persistent,
 COALESCE(NULLIF(trim((SELECT value FROM meta WHERE key='chat_name:'||room_id)),''),slug),
 COALESCE((SELECT value FROM meta WHERE key='room_state:'||room_id),''),last_seen_create_time,
-COALESCE((SELECT value FROM meta WHERE key='room_progress:'||room_id),'')
+COALESCE((SELECT value FROM meta WHERE key='room_progress:'||room_id),''),
+COALESCE((SELECT status IN ('draft','waiting_gate') OR json_extract(state_json,'$.pending_revision') IS NOT NULL
+FROM workflows WHERE room_id=rooms.room_id AND archived=0 ORDER BY seq DESC LIMIT 1),0)
 FROM rooms ORDER BY room_id`, func(rows *sql.Rows) error {
 		room := Room{Roles: []Role{}}
 		var progress string
-		if err := rows.Scan(&room.ID, &room.Slug, &room.Kind, &room.Status, &room.Persistent, &room.Name, &room.RoomState, &room.LastActivityAt, &progress); err != nil {
+		if err := rows.Scan(&room.ID, &room.Slug, &room.Kind, &room.Status, &room.Persistent, &room.Name, &room.RoomState, &room.LastActivityAt, &progress, &room.WaitingGate); err != nil {
 			return err
 		}
 		if progress != "" {

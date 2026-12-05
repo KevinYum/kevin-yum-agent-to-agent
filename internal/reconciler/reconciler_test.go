@@ -724,7 +724,10 @@ func TestWorkerCallbacksPreserveEveryTerminalOutcome(t *testing.T) {
 	}{
 		{model.Succeeded, "", ""},
 		{model.Failed, "turn_timeout", "partial output"},
+		{model.Failed, "cancelled", "failure is not a clean interruption"},
 		{model.Interrupted, "node_crashed", ""},
+		{model.Interrupted, "turn_timeout", ""},
+		{model.Interrupted, "unrecognized", ""},
 		{model.Interrupted, "cancelled", "partial output"},
 	} {
 		t.Run(string(outcome.phase)+outcome.reason, func(t *testing.T) {
@@ -742,14 +745,23 @@ func TestWorkerCallbacksPreserveEveryTerminalOutcome(t *testing.T) {
 			if callback.Agent.RoleID != "coordinator" || callback.Prompt != coordinatorGuide+"\n\n"+expected {
 				t.Fatal(callback)
 			}
-			if outcome.phase != model.Succeeded {
+			wantAlert := outcome.phase == model.Failed || (outcome.phase == model.Interrupted && outcome.reason != "cancelled")
+			var alerts int
+			if err := test.database.ReadDB.QueryRow("SELECT COUNT(*) FROM outbox WHERE kind='alert' AND turn_id=?", start.TurnID).Scan(&alerts); err != nil {
+				t.Fatal(err)
+			}
+			if (alerts > 0) != wantAlert {
+				t.Fatalf("ordinary cancellation must not alert, real failures must: %s %s alerts=%d", outcome.phase, outcome.reason, alerts)
+			}
+			if wantAlert {
 				var payload string
 				if err := test.database.ReadDB.QueryRow("SELECT payload_json FROM outbox WHERE kind='alert'").Scan(&payload); err != nil {
 					t.Fatal(err)
 				}
 				var alert map[string]string
 				if err := json.Unmarshal([]byte(payload), &alert); err != nil || alert["role_id"] != "worker-one" ||
-					alert["turn_id"] != start.TurnID || alert["phase"] != string(outcome.phase) || alert["reason"] != outcome.reason {
+					alert["turn_id"] != start.TurnID || alert["phase"] != string(outcome.phase) || alert["reason"] != outcome.reason ||
+					alert["tag"] != "ROLE_ERROR" || alert["color"] != "red" || alert["to_role"] != "user" {
 					t.Fatal(alert, err)
 				}
 			}

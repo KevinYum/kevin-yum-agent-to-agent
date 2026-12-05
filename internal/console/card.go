@@ -52,7 +52,7 @@ func FormatModelLabel(runner, provider, modelName string) string {
 	family := ""
 	switch {
 	case p == "auto":
-		family = "ModelHub/Ferry"
+		family = "ModelHub优先"
 	case p == "ferry" || strings.HasPrefix(lowerRaw, "ferry-"):
 		family = "Ferry-GPT"
 	case p == "model_hub":

@@ -516,6 +516,110 @@ func TestMultilineAndOversizeSSEDiagnostics(t *testing.T) {
 	}
 }
 
+func TestOversizeCompletedEventRemainsTerminal(t *testing.T) {
+	for _, payload := range []string{
+		"data: " + strings.Repeat("x", diagnosticLimit+10) + "\n",
+		strings.Repeat("data: "+strings.Repeat("x", 1024)+"\n", 65),
+	} {
+		stream := &streamDiagnostics{}
+		input := []byte("event: response.completed\n" + payload + "\n")
+		for len(input) > 0 {
+			count := min(4096, len(input))
+			stream.observe(input[:count])
+			input = input[count:]
+		}
+		if !stream.terminal || stream.failed {
+			t.Fatalf("oversize completed event lost its successful terminal state: %+v", stream)
+		}
+	}
+}
+
+type disconnectTransport struct {
+	body io.Reader
+}
+
+func (transport disconnectTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
+		Body: io.NopCloser(transport.body)}, nil
+}
+
+type disconnectWriter struct {
+	*httptest.ResponseRecorder
+	cancel context.CancelFunc
+	ending string
+	reject bool
+	closed bool
+}
+
+func (writer *disconnectWriter) Write(chunk []byte) (int, error) {
+	terminal := strings.HasSuffix(writer.Body.String()+string(chunk), writer.ending)
+	if writer.closed || (terminal && writer.reject) {
+		writer.cancel()
+		return 0, context.Canceled
+	}
+	count, err := writer.ResponseRecorder.Write(chunk)
+	if terminal {
+		writer.closed = true
+		writer.cancel()
+	}
+	return count, err
+}
+
+func TestCompletedStreamDisconnectPreservesSuccess(t *testing.T) {
+	created := "data: {\"type\":\"response.created\"}\n\n"
+	oversize := "event: response.completed\ndata: {\"output\":\"" + strings.Repeat("x", diagnosticLimit+10) + "\"}\n\n"
+	for _, test := range []struct {
+		name, prefix, ending, trailer string
+		reject, wantOK                bool
+	}{
+		{"prelude", completedSSE, "", "", false, true},
+		{"stream", created, completedSSE, "", false, true},
+		{"oversize", created, oversize, "", false, true},
+		{"oversize_prelude", "", oversize, "", false, true},
+		{"finish", created, strings.TrimRight(completedSSE, "\n"), "", false, true},
+		{"trailing_write_error", created, completedSSE, ": keepalive\n\n", false, true},
+		{"oversize_trailing_write_error", created, oversize, ": keepalive\n\n", false, true},
+		{"terminal_write_error", created, completedSSE, "", true, false},
+		{"incomplete", "", created, "", false, false},
+		{"failed", created, "data: {\"type\":\"response.failed\"}\n\n" + completedSSE, "", false, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			router, metrics := routerFixture(t, success, success, func(config *Config) {
+				config.RampCleanCount = 1
+			})
+			router.client = &http.Client{Transport: disconnectTransport{io.MultiReader(
+				strings.NewReader(test.prefix), strings.NewReader(test.ending), strings.NewReader(test.trailer))}}
+			router.control.status.EffectiveLimit = 1
+			router.control.stickyFerry["completed"] = &stickyEntry{lastUsed: router.config.Now()}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ending := test.ending
+			if ending == "" {
+				ending = test.prefix
+			}
+			writer := &disconnectWriter{ResponseRecorder: httptest.NewRecorder(), cancel: cancel, ending: ending, reject: test.reject}
+			request := httptest.NewRequest(http.MethodPost, router.BaseURL("completed")+"/responses", strings.NewReader(`{}`)).WithContext(ctx)
+			request.Header.Set("Authorization", "Bearer "+router.Token())
+			router.ServeHTTP(writer, request)
+			value := nextMetric(t, metrics)
+			if value.ok != test.wantOK || value.tags.Cancelled == test.wantOK || value.tags.Reason != "primary_return" {
+				t.Fatalf("completion followed by disconnect misclassified: %+v", value)
+			}
+			if router.Status().InFlightModelHub != 0 {
+				t.Fatal("request slot not released", router.Status())
+			}
+			if test.wantOK {
+				if router.Status().EffectiveLimit != 2 || router.control.stickyFerry["completed"] != nil {
+					t.Fatal("successful completion did not ramp up and unlock primary return", router.Status())
+				}
+				if writer.Body.String() != test.prefix+test.ending {
+					t.Fatal("successful stream was not fully delivered")
+				}
+			}
+		})
+	}
+}
+
 func TestFirstByteTimerDoesNotLimitStreamDuration(t *testing.T) {
 	router, metrics := routerFixture(t, func(writer http.ResponseWriter, _ *http.Request) {
 		writer.Header().Set("Content-Type", "text/event-stream")

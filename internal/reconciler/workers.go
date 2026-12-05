@@ -117,7 +117,7 @@ func operatorCancelReason(reason string) string {
 }
 
 func operatorCancelled(reason string) bool {
-	return reason == "operator_cancelled" || strings.HasPrefix(reason, "operator_cancelled: ")
+	return reason == "cancelled" || reason == "operator_cancelled" || strings.HasPrefix(reason, "operator_cancelled: ")
 }
 
 func clearWorkerMarkers(transaction *store.Tx, turnID string) error {

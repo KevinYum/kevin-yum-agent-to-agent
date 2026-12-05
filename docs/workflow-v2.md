@@ -113,7 +113,7 @@ Hub 的 deadline timer 自动唤醒，不依赖 60 秒巡检。重启扫描持�
 
 损坏的批次 JSON（含字段类型错误）在追加或重启扫描时记 `slog.Warn`，删除坏键并写 `CallbackBatchCorrupt` 事件；新 Worker 结果可重新建批，其余房间继续处理，不让单个坏键阻断 Hub wake 或无限重试。
 
-单条 prompt 保持 `[WORKER_RESULT] role=… phase=… reason=…\n<reply>`；多条以 `[WORKER_RESULTS n=N]\n` 开头，逐条结果用 `\n---\n` 分隔。DAG Worker 不进入合批。失败或 Unknown 的 `ROLE_ERROR` 红卡立即发送，绝不等批次窗口。
+单条 prompt 保持 `[WORKER_RESULT] role=… phase=… reason=…\n<reply>`；多条以 `[WORKER_RESULTS n=N]\n` 开头，逐条结果用 `\n---\n` 分隔。DAG Worker 不进入合批。明确的普通取消（`Interrupted/cancelled`）与人工取消一样，不弹红色故障卡，仍结算本轮并照常通知 Coordinator；在 DAG 中可直接重试，不要求先清空会话。真实失败、节点崩溃、超时及其他原因不明的中断仍立即发 `ROLE_ERROR` 红卡，不等批次窗口。
 
 带调用者 Turn 的 Worker `ctl dispatch` 和 `ctl say` 均被拒绝，避免手动报告与自动 `[WORKER_RESULT]` 重复；Worker 应直接结束本轮，DAG 节点由后继接续。外部 CLI（无调用者 Turn）及 Coordinator 的合法派单、同群/跨群 say 保持不变。
 

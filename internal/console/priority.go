@@ -131,11 +131,11 @@ func (room Room) State() string {
 			return "error"
 		}
 	}
+	if room.WaitingGate || room.RoomState == "NEED_INPUT" {
+		return "need_input"
+	}
 	if room.HasActiveWork() {
 		return "active"
-	}
-	if room.RoomState == "NEED_INPUT" {
-		return "need_input"
 	}
 	if room.RoomState == "DONE_PAUSED" {
 		return "done"

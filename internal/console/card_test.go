@@ -225,7 +225,7 @@ func TestErrorRateBandsAndIncompleteModelHubCoverage(t *testing.T) {
 	if got := modelLabel(ModelHealth{Runner: "codex", Provider: "ferry", Model: "ferry-gpt-6-astra-ap"}); got != "Ferry-GPT (gpt-6-astra)" {
 		t.Fatal("unexpected ferry label", got)
 	}
-	if got := modelLabel(ModelHealth{Runner: "codex", Provider: "auto", Model: "gpt-6-astra"}); got != "ModelHub/Ferry (gpt-6-astra)" {
+	if got := modelLabel(ModelHealth{Runner: "codex", Provider: "auto", Model: "gpt-6-astra"}); got != "ModelHub优先 (gpt-6-astra)" {
 		t.Fatal("unexpected auto gpt label", got)
 	}
 	if got := modelLabel(ModelHealth{Runner: "codex", Provider: "model_hub", Model: "gpt-6-astra"}); got != "ModelHub GPT (gpt-6-astra)" {
@@ -242,6 +242,23 @@ func TestErrorRateBandsAndIncompleteModelHubCoverage(t *testing.T) {
 	queued.classify()
 	if queued.ErrorRate == nil || *queued.ErrorRate != 20 || strings.Contains(ModelMetrics(queued), "max_wait") || !strings.Contains(ModelMetrics(queued), "fair_share 2") {
 		t.Fatal("fair_share not counted or max_wait leaked", queued, ModelMetrics(queued))
+	}
+}
+
+func TestAutoRoleLabelUsesObservedProvider(t *testing.T) {
+	for _, test := range []struct{ provider, model, want string }{
+		{"", "", "ModelHub优先 (gpt-6-astra)"},
+		{"model_hub", "gpt-6-astra", "ModelHub GPT (gpt-6-astra)"},
+		{"ferry", "ferry-gpt-6-astra-ap", "Ferry-GPT (gpt-6-astra)"},
+	} {
+		state := Snapshot{Rooms: []Room{{ID: "room", Name: "Task", Status: "active", Roles: []Role{{
+			ID: "worker", Enabled: true, Runner: "codex", Provider: "auto", Model: "gpt-6-astra",
+			ActiveProvider: test.provider, ActiveModel: test.model, Turns: []Turn{{Phase: "Running"}},
+		}}}}}
+		encoded, err := json.Marshal(RenderCard(state, "room", "http://console.test"))
+		if err != nil || !strings.Contains(string(encoded), test.want) || strings.Contains(string(encoded), "ModelHub/Ferry") {
+			t.Fatalf("auto provider label = %s, want %s: %v", encoded, test.want, err)
+		}
 	}
 }
 

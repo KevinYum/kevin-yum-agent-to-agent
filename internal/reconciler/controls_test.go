@@ -4,10 +4,67 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
 )
+
+func TestNewPreservesPatrolTimersWhilePauseAndCloseRemoveThem(t *testing.T) {
+	for _, command := range []string{"/new", "/pause", "/close"} {
+		t.Run(command, func(t *testing.T) {
+			harness := newWorkflowHarness(t, workerSpec())
+			timer := model.Timer{ID: "patrol", RoomID: "room", RoleID: "coordinator", CauseID: "patrol-cause",
+				Body: "periodic inspection", DueAt: time.Now().Unix() + 900, Remaining: 100, Interval: 900}
+			harness.write(func(transaction *store.Tx) error {
+				if err := transaction.PutTimer(timer); err != nil {
+					return err
+				}
+				if _, err := transaction.Exec("UPDATE agents SET session_epoch=4,session_id='old-session',step_index=12 WHERE room_id='room'"); err != nil {
+					return err
+				}
+				for _, key := range []string{"room_progress:", "callback_batch:", "milestone_last_post:"} {
+					if err := transaction.SetMeta(key+"room", "old"); err != nil {
+						return err
+					}
+				}
+				event := model.InboxEvent{MessageID: "command", RoomID: "room", Body: command, Source: "human", State: "pending"}
+				if _, err := transaction.InsertInbox(event); err != nil {
+					return err
+				}
+				var jobs []job
+				if err := harness.control.control(transaction, event, &jobs); err != nil {
+					return err
+				}
+				var count int
+				if err := transaction.QueryRow("SELECT COUNT(*) FROM timers WHERE room_id='room'").Scan(&count); err != nil {
+					return err
+				}
+				if command != "/new" {
+					if count != 0 {
+						t.Fatalf("%s left patrol timers behind", command)
+					}
+					return nil
+				}
+				timers, err := transaction.DueTimers(timer.DueAt)
+				if err != nil || count != 1 || len(timers) != 1 || timers[0] != timer {
+					t.Fatalf("/new changed the patrol timer: %+v, %v", timers, err)
+				}
+				agent, err := transaction.Agent("room", "coordinator")
+				if err != nil || agent.SessionEpoch != 5 || agent.SessionID != "" || agent.StepIndex != -1 {
+					t.Fatal("/new did not reset session context", agent, err)
+				}
+				for _, key := range []string{"room_progress:", "callback_batch:", "milestone_last_post:"} {
+					value, err := transaction.Meta(key + "room")
+					if err != nil || value != "" {
+						t.Fatal("/new retained stale context", key, value, err)
+					}
+				}
+				return nil
+			})
+		})
+	}
+}
 
 // Feishu worker aliases must enforce the same workflow fence as explicit dispatch.
 func TestWorkerAliasWorkflowFence(t *testing.T) {

@@ -39,6 +39,36 @@ func TestWorkerCheckInterval(t *testing.T) {
 	}
 }
 
+func TestCancelledWorkflowTurnSettlesWithoutCrashAlert(t *testing.T) {
+	for _, role := range []string{"coordinator", "worker-coder", "worker-auditor"} {
+		for _, evidence := range []string{"Exact", "Unknown"} {
+			t.Run(role+"/"+evidence, func(t *testing.T) {
+				harness := newWorkflowHarness(t, model.WorkflowSpec{Nodes: []model.WorkflowNode{{ID: "build", Role: role}}})
+				if role == "worker-auditor" {
+					harness.write(func(transaction *store.Tx) error {
+						return transaction.PutAgent(model.Agent{RoomID: "room", RoleID: role, RoleType: "worker", Playbook: "auditor", Node: "mac", Runner: "codex", Enabled: true})
+					})
+				}
+				if err := harness.command("activate", ""); err != nil {
+					t.Fatal(err)
+				}
+				harness.tick()
+				turn := harness.finish("build", model.Interrupted, evidence, "cancelled", "")
+				settled, err := harness.database.Turns(context.Background(), "WHERE turn_id=?", turn.TurnID)
+				if err != nil || len(settled) != 1 || settled[0].Phase != model.Interrupted || settled[0].Reason != "cancelled" || settled[0].Result == nil {
+					t.Fatal("cancelled turn was not settled normally", settled, err)
+				}
+				if alerts := harness.outbox("alert"); len(alerts) != 0 {
+					t.Fatal("clean cancellation emitted a crash alert", alerts)
+				}
+				if state := harness.workflow().State.Nodes["build"]; state.ActiveTurnID != "" || state.Status != model.NodeFailed {
+					t.Fatal("cancelled workflow step still running", state)
+				}
+			})
+		}
+	}
+}
+
 func TestLongRunningWorkerInspectionBucketsAndPileup(t *testing.T) {
 	for _, auditor := range []string{"absent", "enabled", "disabled", "self"} {
 		t.Run(auditor, func(t *testing.T) {

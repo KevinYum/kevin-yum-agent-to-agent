@@ -610,8 +610,10 @@ func (reconciler *Reconciler) control(transaction *store.Tx, event model.InboxEv
 		if _, err := transaction.Exec("UPDATE inbox_events SET state='superseded' WHERE room_id=? AND state='pending' AND message_id!=?", room.RoomID, event.MessageID); err != nil {
 			return err
 		}
-		if _, err := transaction.Exec("DELETE FROM timers WHERE room_id=?", room.RoomID); err != nil {
-			return err
+		if command != "/new" {
+			if _, err := transaction.Exec("DELETE FROM timers WHERE room_id=?", room.RoomID); err != nil {
+				return err
+			}
 		}
 	}
 	if err := transaction.PutRoom(room); err != nil {

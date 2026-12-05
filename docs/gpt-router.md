@@ -51,8 +51,9 @@ Go `Config` 同样可以直接指定上游、参数、`Now` 时钟和 `OnMetric`
 
 ## 指标与生命周期
 
-- `OnMetric(turnID, provider, modelName, ok, tags, at)` 每次上游 HTTP 尝试完成恰好调用一次；主站失败 + Ferry 成功就是两条来源独立的请求结果。主动取消也回调并标记 `Cancelled`，Node 不将其计入模型错误分母。
-- 只检查结构化 error/status/SSE 诊断字段，不扫描正常模型输出、工具参数或工具正文；支持分块、CRLF 与多行 SSE。超大诊断事件跳过解析，不无限积攒内存。
+- `OnMetric(turnID, provider, modelName, ok, tags, at)` 每次上游 HTTP 尝试完成恰好调用一次；主站失败 + Ferry 成功就是两条来源独立的请求结果。未完成时主动取消仍标记 `Cancelled`，不计入模型错误分母。如果成功结束事件已写给客户端，Codex 随即断开连接仍计为成功，不丢失成功样本，也不阻断并发恢复和回切 ModelHub。
+- 只检查结构化 error/status/SSE 诊断字段，不扫描正常模型输出、工具参数或工具正文；支持分块、CRLF 与多行 SSE。超过 64KiB 的诊断负载仍跳过解析，但保留 `event: response.completed` 表示的正常结束，不增大缓存。
+- 自动路由在首条实测请求到来前显示 `ModelHub优先 (gpt-6-astra)`；有结果后按实际来源显示 `ModelHub GPT (gpt-6-astra)` 或 `Ferry-GPT (gpt-6-astra)`，不再用 `ModelHub/Ferry` 混合标签。
 - Node 在现有内存 health buffer 内原子累加为 `(node,run_epoch,turn_id,runner,provider,model,minute)` 累积桶，复用现有 HealthReport/ACK/重连重放及 `model_request_metrics_1m` 的 MAX 幂等合并。路由 Codex Turn 禁用 Runner 的估算请求计数，避免一条请求既按真实上游计数又按 CLI 输出计数；非路由 Codex、agy、Claude 行为不变。
 - `Server.Status()` / `Node.RouterStatus()` 提供无密钥快照：`state`、`max_inflight`、`effective_limit`、`inflight_model_hub`、`inflight_ferry`、`cooldown_until`、`total_primary`、`total_overflow`、`total_failover`、`last_event`。`total_primary` 含探针；`total_overflow` 不含 breaker-open 与失败重放，后者单列 `total_failover`。
 - Node Shutdown 取消 Turn 并等待 Runner 收尾后关闭监听。Hub 断连不关闭 Router，也不杀在途请求。所有自适应状态仅驻内存，Node 重启重新从 K 开始；本次不增加持久状态、控制接口或 schema migration，不修改 `005.sql` / `006.sql` / `007.sql`。

@@ -123,6 +123,9 @@ func (stream *streamDiagnostics) dispatch() {
 		stream.event, stream.oversize = "", false
 	}()
 	if stream.oversize {
+		if stream.event == "response.completed" {
+			stream.terminal = true
+		}
 		return
 	}
 	data := bytes.TrimSpace(stream.data)

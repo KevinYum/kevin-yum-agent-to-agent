@@ -466,7 +466,8 @@ func TestWorkflowFailureExhaustionRefusalAndUnknownInterruption(t *testing.T) {
 		{"refusal", model.Failed, "claude_safeguard_refusal", "Unknown", model.NodeFailed, 1},
 		{"ordinary", model.Failed, "cli_exit", "Unknown", model.NodePending, 1},
 		{"crash", model.Interrupted, "node_crashed", "Unknown", model.NodeFailed, 0},
-		{"cancel", model.Interrupted, "cancelled", "Exact", model.NodePending, 0},
+		{"cancel", model.Interrupted, "cancelled", "Exact", model.NodeFailed, 0},
+		{"cancel-unknown", model.Interrupted, "cancelled", "Unknown", model.NodeFailed, 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			spec, _ := workflow.Template("quick-fix")
@@ -479,6 +480,14 @@ func TestWorkflowFailureExhaustionRefusalAndUnknownInterruption(t *testing.T) {
 			state := harness.workflow().State.Nodes["execute"]
 			if state.Status != test.status || state.Attempts != test.attempts || state.ActiveTurnID != "" {
 				t.Fatal(state)
+			}
+			if strings.HasPrefix(test.name, "cancel") {
+				if alerts := harness.outbox("alert"); len(alerts) != 0 {
+					t.Fatal("ordinary cancellation emitted a crash alert", alerts)
+				}
+				if err := harness.command("retry", "execute"); err != nil {
+					t.Fatal("ordinary cancellation incorrectly requires /new", err)
+				}
 			}
 			if test.name == "crash" {
 				if err := harness.command("retry", "execute"); err == nil || !strings.Contains(err.Error(), "/new") {

@@ -22,7 +22,8 @@ func TestRoomDisplayStatePrecedence(t *testing.T) {
 		{"concierge", "active", "", "", false, 0, "active"},
 		{"task", "active", "", "", true, 0, "active"},
 		{"task", "active", "", "", false, 1, "active"},
-		{"task", "paused", "NEED_INPUT", "", true, 0, "active"},
+		{"task", "paused", "NEED_INPUT", "", true, 0, "need_input"},
+		{"task", "active", "NEED_INPUT", "", false, 1, "need_input"},
 		{"task", "paused", "", "", true, 0, "active"},
 		{"task", "active", "", "", false, 0, "need_input"},
 		{"task", "paused", "", "", false, 0, "paused"},
@@ -48,6 +49,68 @@ func TestRoomDisplayStatePrecedence(t *testing.T) {
 	disabledErr := Room{Kind: "task", Status: "active", Roles: []Role{{LastOutcome: "Failed", Enabled: false}}}
 	if disabledErr.State() != "need_input" {
 		t.Fatalf("disabled failed role dragged room to %s", disabledErr.State())
+	}
+}
+
+func TestWorkflowWaitingGateOverridesBackgroundPatrol(t *testing.T) {
+	for _, test := range []struct {
+		name, status, state string
+		archived            bool
+		want                string
+	}{
+		{"draft", "draft", `{}`, false, "need_input"},
+		{"gate", "waiting_gate", `{}`, false, "need_input"},
+		{"revision", "active", `{"pending_revision":{}}`, false, "need_input"},
+		{"active", "active", `{}`, false, "active"},
+		{"null_revision", "active", `{"pending_revision":null}`, false, "active"},
+		{"archived", "draft", `{"pending_revision":{}}`, true, "active"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			view, database := setup(t, "")
+			err := database.Write(context.Background(), func(transaction *store.Tx) error {
+				if _, err := transaction.Exec("UPDATE rooms SET kind='task' WHERE room_id='active'"); err != nil {
+					return err
+				}
+				if _, err := transaction.Exec(`INSERT INTO workflows(room_id,workflow_id,seq,archived,status,spec_json,state_json,updated_at)
+VALUES('active','old',1,?,'draft','{}','{}',0),('active','latest',2,?,?,'{}',?,0),('active','archived',3,1,'draft','{}','{}',0)`, test.archived, test.archived, test.status, test.state); err != nil {
+					return err
+				}
+				return transaction.PutTimer(model.Timer{ID: "patrol", RoomID: "active", RoleID: "coordinator", Remaining: 10, Interval: 900, DueAt: view.config.Now().Unix() + 900})
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			state, err := view.Snapshot(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, room := range state.Rooms {
+				if room.ID != "active" {
+					continue
+				}
+				if room.ActiveTimers != 1 || room.State() != test.want || room.DisplayState != test.want || room.WaitingGate != (test.want == "need_input") {
+					t.Fatalf("background patrol hid workflow approval: %+v", room)
+				}
+				if test.want == "need_input" && room.Label() != "🙋 need_input" {
+					t.Fatal(room.Label())
+				}
+			}
+		})
+	}
+}
+
+func TestWaitingGateKeepsErrorAndClosedPrecedence(t *testing.T) {
+	room := Room{Status: "active", WaitingGate: true, ActiveTimers: 1}
+	if room.State() != "need_input" || room.Icon() != "🙋" || room.Priority() != 1 {
+		t.Fatal("background patrol hid the approval request", room)
+	}
+	room.Roles = []Role{{Enabled: true, LastOutcome: "Failed"}}
+	if room.State() != "error" {
+		t.Fatal("approval request hid a real error", room)
+	}
+	room.Status = "closed"
+	if room.State() != "closed" {
+		t.Fatal("approval request reopened a closed room", room)
 	}
 }
 
@@ -156,7 +219,7 @@ func TestSnapshotUnresolvedFailurePersistsUntilSameRoleSuccess(t *testing.T) {
 		want  string
 	}{
 		{"worker-test", model.Failed, false, "error"},
-		{"worker-test", model.Running, false, "active"},
+		{"worker-test", model.Running, false, "need_input"},
 		{"worker-test", model.Interrupted, false, "error"},
 		{"coordinator", model.Succeeded, false, "error"},
 		{"worker-test", model.Succeeded, false, "need_input"},
@@ -335,7 +398,7 @@ func TestCollapsedRoomHeaderSummarizesPriorityIncludingConcierge(t *testing.T) {
 			{ID: "active", Kind: "task", Status: "paused", RoomState: "NEED_INPUT",
 				Roles: []Role{{Enabled: true, Turns: []Turn{{Phase: "Running"}}}}},
 			{ID: "paused", Status: "paused"},
-		}, "任务房间 · 🙋 1 · 🟢 2"},
+		}, "任务房间 · 🙋 2 · 🟢 1"},
 		{"error", []Room{
 			{ID: "error", Status: "active", Roles: []Role{{Enabled: true, LastOutcome: "Failed"}}},
 			{ID: "waiting", Status: "active", RoomState: "NEED_INPUT"},

@@ -236,16 +236,21 @@ func (server *Server) attempt(writer http.ResponseWriter, incoming *http.Request
 	copyResponseHeaders(writer.Header(), response.Header)
 	writer.WriteHeader(response.StatusCode)
 	flusher, _ := writer.(http.Flusher)
+	terminalFlushed := false
 	write := func(chunk []byte) bool {
 		if len(chunk) == 0 {
 			return true
 		}
 		if _, err := writer.Write(chunk); err != nil {
-			tags.Cancelled = true
+			ok = terminalFlushed && !stream.failed
+			tags.Cancelled = !ok
 			return false
 		}
 		if flusher != nil {
 			flusher.Flush()
+		}
+		if isSSE && stream.terminal && !stream.failed {
+			terminalFlushed = true
 		}
 		return true
 	}
@@ -268,7 +273,8 @@ func (server *Server) attempt(writer http.ResponseWriter, incoming *http.Request
 		mergeTags(&tags, stream.tags)
 	}
 	if incoming.Context().Err() != nil {
-		tags.Cancelled = true
+		ok = (terminalFlushed || (isSSE && stream.terminal)) && !stream.failed
+		tags.Cancelled = !ok
 		return false
 	}
 	if !errors.Is(readErr, io.EOF) || (isSSE && !stream.terminal && !stream.failed) {
