@@ -79,6 +79,9 @@ func (room Room) State() string {
 			return "error"
 		}
 	}
+	if room.HasActiveWork() {
+		return "active"
+	}
 	if room.RoomState == "NEED_INPUT" {
 		return "need_input"
 	}
@@ -86,7 +89,7 @@ func (room Room) State() string {
 		return "done"
 	}
 	if room.Status == "active" {
-		if room.Kind == "concierge" || room.HasActiveWork() {
+		if room.Kind == "concierge" {
 			return "active"
 		}
 		return "need_input"

@@ -22,6 +22,8 @@ func TestRoomDisplayStatePrecedence(t *testing.T) {
 		{"concierge", "active", "", "", false, 0, "active"},
 		{"task", "active", "", "", true, 0, "active"},
 		{"task", "active", "", "", false, 1, "active"},
+		{"task", "paused", "NEED_INPUT", "", true, 0, "active"},
+		{"task", "paused", "", "", true, 0, "active"},
 		{"task", "active", "", "", false, 0, "need_input"},
 		{"task", "paused", "", "", false, 0, "paused"},
 		{"task", "paused", "NEED_INPUT", "", false, 0, "need_input"},
@@ -154,7 +156,7 @@ func TestSnapshotUnresolvedFailurePersistsUntilSameRoleSuccess(t *testing.T) {
 		want  string
 	}{
 		{"worker-test", model.Failed, false, "error"},
-		{"worker-test", model.Running, false, "need_input"},
+		{"worker-test", model.Running, false, "active"},
 		{"worker-test", model.Interrupted, false, "error"},
 		{"coordinator", model.Succeeded, false, "error"},
 		{"worker-test", model.Succeeded, false, "need_input"},

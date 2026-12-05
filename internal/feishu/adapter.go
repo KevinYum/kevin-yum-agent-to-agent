@@ -31,6 +31,7 @@ type Adapter struct {
 	ReplySent    func(roomID string, at time.Time)
 	CardAction   func(context.Context, *callback.CardActionTriggerEvent) (*callback.CardActionTriggerResponse, error)
 	FFmpeg       string
+	MediaDir     string
 	connected    atomic.Bool
 	catchup      chan struct{}
 	inbound      chan struct{}
@@ -128,7 +129,7 @@ func (adapter *Adapter) Handle(ctx context.Context, incoming *larkim.P2MessageRe
 var leadingMentions = regexp.MustCompile(`^(?:\s*@_user_[0-9]+\s*)+`)
 
 func (adapter *Adapter) Receive(ctx context.Context, id, chat, sender, kind, content, created string) error {
-	if id == "" || (kind != "text" && kind != "audio") {
+	if id == "" || (kind != "text" && kind != "audio" && kind != "image" && kind != "post") {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -141,31 +142,69 @@ func (adapter *Adapter) Receive(ctx context.Context, id, chat, sender, kind, con
 	if err != nil {
 		return err
 	}
-	var body struct {
-		Text    string `json:"text"`
-		FileKey string `json:"file_key"`
-	}
-	if err := json.Unmarshal([]byte(content), &body); err != nil {
-		return err
-	}
 	timestamp, err := strconv.ParseInt(created, 10, 64)
 	if err != nil {
 		return err
 	}
 	event := model.InboxEvent{MessageID: id, RoomID: roomID, SenderOpenID: sender,
-		Source: "human", TargetRole: "coordinator", Body: leadingMentions.ReplaceAllString(body.Text, ""), CreatedAt: timestamp}
+		Source: "human", TargetRole: "coordinator", CreatedAt: timestamp}
+	needsPrepare := false
+	switch kind {
+	case "text", "audio":
+		var body struct {
+			Text    string `json:"text"`
+			FileKey string `json:"file_key"`
+		}
+		if err := json.Unmarshal([]byte(content), &body); err != nil {
+			return err
+		}
+		if kind == "audio" {
+			event.Source, event.Body, needsPrepare = "voice", body.FileKey, true
+		} else {
+			event.Body = leadingMentions.ReplaceAllString(body.Text, "")
+		}
+	case "image":
+		var body struct {
+			ImageKey string `json:"image_key"`
+		}
+		if err := json.Unmarshal([]byte(content), &body); err != nil {
+			return err
+		}
+		if strings.TrimSpace(body.ImageKey) == "" {
+			return nil
+		}
+		encoded, err := encodePendingMedia("", []string{strings.TrimSpace(body.ImageKey)})
+		if err != nil {
+			return err
+		}
+		event.Body, needsPrepare = encoded, true
+	case "post":
+		text, imageKeys, err := parsePostContent(content)
+		if err != nil {
+			return err
+		}
+		if text == "" && len(imageKeys) == 0 {
+			return nil
+		}
+		if len(imageKeys) > 0 {
+			encoded, err := encodePendingMedia(text, imageKeys)
+			if err != nil {
+				return err
+			}
+			event.Body, needsPrepare = encoded, true
+		} else {
+			event.Body = text
+		}
+	}
 	if sender != adapter.Owner || adapter.Owner == "" {
 		event.State = "superseded"
-	}
-	if kind == "audio" {
-		event.Source, event.Body = "voice", body.FileKey
 	}
 	err = adapter.Store.Write(ctx, func(transaction *store.Tx) error {
 		inserted, err := transaction.InsertInbox(event)
 		if err != nil || !inserted {
 			return err
 		}
-		if kind == "audio" {
+		if needsPrepare && event.State != "superseded" {
 			_, err = transaction.ExecContext(ctx, "UPDATE inbox_events SET prepared=0 WHERE message_id=?", id)
 		}
 		return err
@@ -244,7 +283,7 @@ rooms:
 
 func (adapter *Adapter) Run(ctx context.Context) {
 	var workers sync.WaitGroup
-	for _, work := range []func(context.Context){adapter.messages, adapter.reactions, adapter.voices, adapter.chatNames} {
+	for _, work := range []func(context.Context){adapter.messages, adapter.reactions, adapter.voices, adapter.images, adapter.chatNames} {
 		workers.Add(1)
 		go func() { defer workers.Done(); work(ctx) }()
 	}
