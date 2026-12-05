@@ -225,7 +225,7 @@ func TestErrorRateBandsAndIncompleteModelHubCoverage(t *testing.T) {
 	if got := modelLabel(ModelHealth{Runner: "codex", Provider: "ferry", Model: "ferry-gpt-6-astra-ap"}); got != "Ferry-GPT (gpt-6-astra)" {
 		t.Fatal("unexpected ferry label", got)
 	}
-	if got := modelLabel(ModelHealth{Runner: "codex", Provider: "auto", Model: "gpt-6-astra"}); got != "ModelHub优先 (gpt-6-astra)" {
+	if got := modelLabel(ModelHealth{Runner: "codex", Provider: "auto", Model: "gpt-6-astra"}); got != "ModelHub GPT (gpt-6-astra)" {
 		t.Fatal("unexpected auto gpt label", got)
 	}
 	if got := modelLabel(ModelHealth{Runner: "codex", Provider: "model_hub", Model: "gpt-6-astra"}); got != "ModelHub GPT (gpt-6-astra)" {
@@ -247,7 +247,7 @@ func TestErrorRateBandsAndIncompleteModelHubCoverage(t *testing.T) {
 
 func TestAutoRoleLabelUsesObservedProvider(t *testing.T) {
 	for _, test := range []struct{ provider, model, want string }{
-		{"", "", "ModelHub优先 (gpt-6-astra)"},
+		{"", "", "ModelHub GPT (gpt-6-astra)"},
 		{"model_hub", "gpt-6-astra", "ModelHub GPT (gpt-6-astra)"},
 		{"ferry", "ferry-gpt-6-astra-ap", "Ferry-GPT (gpt-6-astra)"},
 	} {
