@@ -21,14 +21,23 @@ const (
 )
 
 type NodeStatus struct {
-	State          Readiness
-	LastLeaseMono  time.Time
-	StateChangedAt time.Time
-	RunEpoch       string
-	Caps           []string
+	Version            string
+	Commit             string
+	OS                 string
+	Arch               string
+	Draining           bool
+	TargetVersion      string
+	LastUpgradeErr     string
+	UpgradeOperationID string
+	State              Readiness
+	LastLeaseMono      time.Time
+	StateChangedAt     time.Time
+	RunEpoch           string
+	Caps               []string
 }
 
 const HealthRequestV1 = "health_req_v1"
+const UpgradeV1 = "upgrade_v1"
 
 type RequestMetricSnapshot struct {
 	Node      string `json:"node"`
@@ -201,16 +210,18 @@ func ModelName(name string) string {
 type MessageType string
 
 const (
-	Hello        MessageType = "hello"
-	Ping         MessageType = "ping"
-	Pong         MessageType = "pong"
-	StartTurn    MessageType = "start_turn"
-	CancelTurn   MessageType = "cancel_turn"
-	Accepted     MessageType = "accepted"
-	TurnResult   MessageType = "result"
-	ResultAck    MessageType = "result_ack"
-	HealthReport MessageType = "health_report"
-	HealthAck    MessageType = "health_ack"
+	Hello         MessageType = "hello"
+	Ping          MessageType = "ping"
+	Pong          MessageType = "pong"
+	StartTurn     MessageType = "start_turn"
+	CancelTurn    MessageType = "cancel_turn"
+	Accepted      MessageType = "accepted"
+	TurnResult    MessageType = "result"
+	ResultAck     MessageType = "result_ack"
+	HealthReport  MessageType = "health_report"
+	HealthAck     MessageType = "health_ack"
+	UpgradeNode   MessageType = "upgrade_node"
+	UpgradeStatus MessageType = "upgrade_status"
 )
 
 type Envelope struct {
@@ -257,8 +268,35 @@ type RunningTurn struct {
 }
 
 type NodeHello struct {
-	RunEpoch     string        `json:"run_epoch,omitempty"`
-	Caps         []string      `json:"caps,omitempty"`
-	RunningTurns []RunningTurn `json:"running_turns"`
-	Results      []Result      `json:"results"`
+	Version            string        `json:"version,omitempty"`
+	Commit             string        `json:"commit,omitempty"`
+	OS                 string        `json:"os,omitempty"`
+	Arch               string        `json:"arch,omitempty"`
+	Draining           bool          `json:"draining,omitempty"`
+	TargetVersion      string        `json:"target_version,omitempty"`
+	LastUpgradeErr     string        `json:"last_upgrade_err,omitempty"`
+	UpgradeOperationID string        `json:"upgrade_operation_id,omitempty"`
+	RunEpoch           string        `json:"run_epoch,omitempty"`
+	Caps               []string      `json:"caps,omitempty"`
+	RunningTurns       []RunningTurn `json:"running_turns"`
+	Results            []Result      `json:"results"`
+}
+
+type UpgradeRequest struct {
+	OperationID string `json:"operation_id"`
+	Version     string `json:"version"`
+	Commit      string `json:"commit"`
+	OS          string `json:"os"`
+	Arch        string `json:"arch"`
+	Path        string `json:"path"`
+	Size        int64  `json:"size"`
+	SHA256      string `json:"sha256"`
+	Force       bool   `json:"force"`
+}
+
+type UpgradeReport struct {
+	OperationID string `json:"operation_id"`
+	Version     string `json:"version"`
+	Phase       string `json:"phase"`
+	Error       string `json:"error,omitempty"`
 }

@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/version"
 )
 
 func main() {
@@ -25,20 +27,34 @@ func main() {
 }
 
 func run(args []string) error {
+	if len(args) > 0 && args[0] == "version" {
+		return version.Command(args[1:], os.Stdout)
+	}
 	if len(args) == 0 || (args[0] != "run" && args[0] != "ensure") {
-		return errors.New("usage: a2a-guardian run|ensure --bin-dir DIR --socket PATH --health-url URL [--webhook-file PATH] -- hub --config PATH")
+		return errors.New("usage: a2a-guardian version [--json] | run|ensure --bin-dir DIR --socket PATH [--health-url URL | --ready-file PATH] [--probation 10m] [--webhook-file PATH] -- hub|node [args]")
 	}
 	flags := flag.NewFlagSet("guardian", flag.ContinueOnError)
 	directory := flags.String("bin-dir", "bin", "Versioned binary directory")
 	socket := flags.String("socket", "tasks/guardian.sock", "Control Unix socket")
 	address := flags.String("health-url", "http://127.0.0.1:8788/healthz", "Local Hub liveness endpoint")
+	readyFile := flags.String("ready-file", "", "Node readiness JSON file (instead of HTTP)")
+	probation := flags.Duration("probation", 10*time.Minute, "Continuous healthy time before promotion")
 	webhookFile := flags.String("webhook-file", "", "0600 custom bot webhook file")
 	lockFD := flags.Int("lock-fd", -1, "Inherited ensure lock")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
+	explicitHealth := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "health-url" {
+			explicitHealth = true
+		}
+	})
+	if *probation <= 0 || (*readyFile != "" && explicitHealth) {
+		return errors.New("positive --probation and exactly one health mode required")
+	}
 	parsed, err := url.Parse(*address)
-	if err != nil || parsed.Scheme != "http" || !net.ParseIP(parsed.Hostname()).IsLoopback() {
+	if *readyFile == "" && (err != nil || parsed.Scheme != "http" || !net.ParseIP(parsed.Hostname()).IsLoopback()) {
 		return errors.New("health URL must be loopback HTTP")
 	}
 	if err := os.MkdirAll(filepath.Dir(*socket), 0700); err != nil {
@@ -103,7 +119,7 @@ func run(args []string) error {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	guard := guardian{directory: *directory, socket: *socket, healthURL: *address, webhook: webhook,
+	guard := guardian{directory: *directory, socket: *socket, healthURL: *address, webhook: webhook, readyFile: *readyFile, probation: *probation,
 		args: hubArgs, client: &http.Client{Timeout: 3 * time.Second},
 		restarts: make(chan struct{}, 1)}
 	return guard.run(ctx)

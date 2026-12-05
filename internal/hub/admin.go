@@ -19,6 +19,11 @@ import (
 )
 
 type Command struct {
+	Version   string          `json:"version,omitempty"`
+	Nodes     string          `json:"nodes,omitempty"`
+	Hub       bool            `json:"hub,omitempty"`
+	Force     bool            `json:"force,omitempty"`
+	BinDir    string          `json:"bin_dir,omitempty"`
 	Template  string          `json:"template,omitempty"`
 	Step      string          `json:"step,omitempty"`
 	Approve   string          `json:"approve,omitempty"`
@@ -81,6 +86,10 @@ func (hub *Hub) admin(writer http.ResponseWriter, request *http.Request) {
 
 func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 	switch command.Operation {
+	case "fleet status":
+		return hub.fleetStatus(ctx)
+	case "fleet upgrade":
+		return hub.fleetUpgrade(ctx, command)
 	case "hub status":
 		turns, err := hub.Store.Turns(ctx, "WHERE turn_id IN (SELECT turn_id FROM turns ORDER BY created_at DESC LIMIT 100)")
 		if err != nil {

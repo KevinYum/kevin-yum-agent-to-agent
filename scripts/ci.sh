@@ -4,6 +4,12 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$REPO_ROOT"
 
+bash -n scripts/ci.sh scripts/release.sh scripts/deploy.sh
+if [ -d .github/workflows ]; then
+  echo "FAIL: CI/Release/CD must remain local-authoritative" >&2
+  exit 1
+fi
+
 echo "[CI 1/5] Python syntax compile check"
 python3 -m py_compile src/a2a/*.py skills/agent-to-agent/scripts/*.py scripts/gen_rl_workflow.py tests/*.py
 
@@ -81,6 +87,7 @@ if [ -z "$GO_BIN" ]; then
   exit 1
 fi
 export GOTOOLCHAIN="${GOTOOLCHAIN:-go1.25.0}"
+export PATH="$(dirname "$GO_BIN"):$PATH"
 GOFMT="$("$GO_BIN" env GOROOT)/bin/gofmt"
 
 echo "[Go 1/4] Formatting check"

@@ -66,6 +66,32 @@ VALUES(?,'mac','claude',?,1,0,0,0,0,0,0,0,0,0)`, time.Now().Unix()/3600*3600, na
 	}
 }
 
+func TestFleetTagsAreQuietAndReadyOnly(t *testing.T) {
+	for _, test := range []struct {
+		hub, node       string
+		ready, draining bool
+		want            string
+	}{
+		{"v2", "v1", true, false, "版本待同步"},
+		{"v2", "v1", true, true, "升级排空中"},
+		{"v2", "v1", false, true, ""},
+		{"dev", "v1", true, false, ""},
+		{"v2", "", true, false, ""},
+		{"v2", "v2", true, false, ""},
+	} {
+		state := Snapshot{Hub: HubState{Version: test.hub}, Nodes: []Node{{Name: "mac", Version: test.node, Draining: test.draining, State: model.NotReady}}}
+		if test.ready {
+			state.Nodes[0].State = model.Ready
+		}
+		data, _ := json.Marshal(RenderCard(state, "", ""))
+		for _, tag := range []string{"版本待同步", "升级排空中"} {
+			if strings.Contains(string(data), tag) != (test.want == tag) {
+				t.Fatal(test, string(data))
+			}
+		}
+	}
+}
+
 func TestErrorRateBandsAndIncompleteModelHubCoverage(t *testing.T) {
 	for _, test := range []struct {
 		errors int64

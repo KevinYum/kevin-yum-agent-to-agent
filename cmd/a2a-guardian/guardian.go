@@ -21,6 +21,7 @@ import (
 )
 
 type monitor struct {
+	probation                     time.Duration
 	started, healthySince, wsDown time.Time
 	failures                      int
 	unhealthy                     int
@@ -41,8 +42,8 @@ func (monitor *monitor) observe(now time.Time, alive, live, connected, candidate
 	if !alive || (!live && !monitor.passed && now.Sub(monitor.started) >= 30*time.Second) || (monitor.passed && monitor.unhealthy >= 3) {
 		monitor.failures++
 		monitor.healthySince = time.Time{}
-		return decision{restart: true, rollback: candidate && !monitor.passed,
-			alert: monitor.failures >= 3 || (candidate && !monitor.passed)}
+		return decision{restart: true, rollback: candidate && !monitor.promoted,
+			alert: monitor.failures >= 3 || (candidate && !monitor.promoted)}
 	}
 	if !live {
 		return decision{}
@@ -55,7 +56,11 @@ func (monitor *monitor) observe(now time.Time, alive, live, connected, candidate
 	if now.Sub(monitor.healthySince) >= time.Minute {
 		monitor.failures = 0
 	}
-	if !monitor.promoted && now.Sub(monitor.healthySince) >= 10*time.Minute {
+	probation := monitor.probation
+	if probation <= 0 {
+		probation = 10 * time.Minute
+	}
+	if !monitor.promoted && now.Sub(monitor.healthySince) >= probation {
 		monitor.promoted = true
 		result.promote = true
 	}
@@ -113,12 +118,36 @@ func (buffer *tailBuffer) String() string {
 }
 
 type guardian struct {
+	readyFile                             string
+	probation                             time.Duration
 	directory, socket, healthURL, webhook string
 	args                                  []string
 	client                                *http.Client
 	tail                                  tailBuffer
 	pid                                   atomic.Int64
 	restarts                              chan struct{}
+}
+
+func (guard *guardian) probe(ctx context.Context, passed bool) (bool, bool) {
+	if guard.readyFile == "" {
+		return guard.health(ctx)
+	}
+	data, err := os.ReadFile(guard.readyFile)
+	var ready struct {
+		PID       int64  `json:"pid"`
+		Version   string `json:"version"`
+		Connected bool   `json:"connected"`
+		UpdatedAt int64  `json:"updated_at"`
+	}
+	if err != nil || json.Unmarshal(data, &ready) != nil || ready.PID <= 0 || ready.PID != guard.pid.Load() {
+		return false, false
+	}
+	return passed || ready.Connected, ready.Connected
+}
+
+func upgradeHandoff(err error) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == 75
 }
 
 func replaceLink(path, target string) error {
@@ -265,7 +294,7 @@ func (guard *guardian) run(ctx context.Context) error {
 		command := exec.Command(current, guard.args...)
 		command.Stdout, command.Stderr = os.Stdout, io.MultiWriter(log, &guard.tail)
 		command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		monitor := monitor{started: time.Now(), failures: failures}
+		monitor := monitor{started: time.Now(), failures: failures, probation: guard.probation}
 		done := make(chan error, 1)
 		if err := command.Start(); err != nil {
 			done <- err
@@ -286,6 +315,9 @@ func (guard *guardian) run(ctx context.Context) error {
 				manual = true
 			case err := <-done:
 				dead = true
+				if upgradeHandoff(err) {
+					manual = true
+				}
 				if err != nil {
 					guard.tail.Write([]byte(err.Error() + "\n"))
 				}
@@ -296,7 +328,7 @@ func (guard *guardian) run(ctx context.Context) error {
 			}
 			live, connected := false, false
 			if !dead {
-				live, connected = guard.health(ctx)
+				live, connected = guard.probe(ctx, monitor.passed)
 			}
 			action = monitor.observe(time.Now(), !dead, live, connected, candidate)
 			if action.promote {

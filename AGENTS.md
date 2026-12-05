@@ -46,6 +46,13 @@
 
 > 本仓库托管在个人 GitHub 且**无 GitHub Actions CI 额度**，禁止添加 `.github/workflows/`；所有验证统一走本仓 **`bash scripts/ci.sh`**（涵盖语法编译、Skill 薄壳与配置完整性、密钥/运行态卫生扫描、全量离线单测、CLI 冒烟）。
 
+### Go v2 统一 Release / CD
+
+- 唯一权威链路为 `bash scripts/ci.sh` → `bash scripts/release.sh --version <ver>` → `bash scripts/deploy.sh --version <ver> --wait`。Release 同时生成 `linux-amd64` / `darwin-arm64` 的 `a2a` 与 `a2a-guardian`、完整构建身份和校验 Manifest；不得添加 GitHub Actions 或第二套线上 CI/CD。
+- 运维通过 `a2a ctl fleet status` / `a2a ctl fleet upgrade --version <ver> [--nodes all|boe-cn,mac] [--hub] [--force]`。默认排空在途 Turn，Hub 断连不杀任务；`--force` 是明确取消在途任务的操作。Node 只有配置 `--bin-dir` 才声明 `upgrade_v1`，旧节点继续运行并报告手动 bootstrap。
+- Fleet 状态只存现有 `meta` 中的 `fleet_desired_release` 与 `fleet_node_status:<node>`；本功能不得抬升 SQLite schema 或改写 `005.sql`、`006.sql`、`007.sql`。`current` 原子切换，`last_good` 只能由 Guardian probation 晋升，完整 probation 前崩溃必须回滚。Node `upgrade.json` 保留失败 operation ID，避免回滚重试环。
+- 运行态切新仍须用户授权；当任务明确限定 feature worktree、禁止 push/生产操作时，以该任务限制为准，只做隔离 CI、Release smoke 和本地分支提交，不调用部署、生产 DB、Hub/Node 或飞书。详细步骤见 `docs/v2-operations.md`。
+
 每次改动本仓后**必须完整走完以下闭环**（改完必推、退旧重启、已有活跃 Task 全切新）：
 ```bash
 # 1. 本地 CI 全门禁（必须全绿才允许 commit & push）

@@ -94,6 +94,39 @@ func TestManualPauseClearsStaleNeedInputAndDoneState(t *testing.T) {
 	}
 }
 
+func TestDrainingNodeLeavesNewTurnsQueuedUntilConverged(t *testing.T) {
+	test := setup(t, 0)
+	peer := test.peer(t, model.NodeHello{Draining: true, Version: "old"})
+	test.dispatch(t, "upgrade-queued", "worker-one", "operator")
+	turns := test.turns(t)
+	if len(turns) != 1 || turns[0].Phase != model.Queued || turns[0].Reason != "waiting_upgrade" {
+		t.Fatal(turns)
+	}
+	select {
+	case start := <-peer.starts:
+		t.Fatal("dispatched while draining", start)
+	default:
+	}
+	test.transport.SetUpgrade("mac", "op", "", false, "")
+	start := nextStart(t, peer)
+	if start.TurnID != "upgrade-queued" {
+		t.Fatal(start)
+	}
+	// An in-flight StartTurn racing drain is explicitly deferred, not failed.
+	test.transport.SetUpgrade("mac", "op", "new", true, "")
+	if err := test.reconciler.Handle(test.ctx, "mac", model.Wrap(model.Accepted, start.TurnID, start.SessionEpoch, map[string]bool{"deferred": true})); err != nil {
+		t.Fatal(err)
+	}
+	turns = test.turns(t)
+	if turns[0].Phase != model.Queued || turns[0].Reason != "waiting_upgrade" {
+		t.Fatal(turns)
+	}
+	test.transport.SetUpgrade("mac", "op", "", false, "")
+	if nextStart(t, peer).TurnID != start.TurnID {
+		t.Fatal("deferred turn identity changed")
+	}
+}
+
 func await(t *testing.T, check func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)

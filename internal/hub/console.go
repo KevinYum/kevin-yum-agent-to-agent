@@ -20,9 +20,9 @@ type refreshContract struct {
 }
 
 func discreteFingerprint(state console.Snapshot) [32]byte {
-	fields := []any{state.Hub.PID, state.Hub.WSConnected, state.FailureRevision, state.ErrorRevision, state.DisplayLimit}
+	fields := []any{state.Hub.PID, state.Hub.WSConnected, state.Hub.Version, state.FailureRevision, state.ErrorRevision, state.DisplayLimit}
 	for _, node := range state.Nodes {
-		fields = append(fields, []any{node.Name, node.State})
+		fields = append(fields, []any{node.Name, node.State, node.Version, node.Draining})
 	}
 	rooms := slices.Clone(state.Rooms)
 	slices.SortFunc(rooms, func(left, right console.Room) int { return cmp.Compare(left.ID, right.ID) })

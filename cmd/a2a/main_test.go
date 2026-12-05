@@ -46,6 +46,8 @@ func TestCLIAdminCommandsUseOnlyUnixSocket(t *testing.T) {
 		operation string
 	}{
 		{[]string{"hub", "status"}, "hub status"},
+		{[]string{"fleet", "status"}, "fleet status"},
+		{[]string{"fleet", "upgrade", "--version", "v2", "--nodes", "mac", "--hub", "--force", "--bin-dir", "/tmp/test-bin"}, "fleet upgrade"},
 		{[]string{"hub", "restart", "--turn-id", "calling"}, "hub restart"},
 		{[]string{"room", "list"}, "room list"},
 		{[]string{"room", "create", "--room", "room", "--slug", "slug", "--chat-id", "chat", "--persistent"}, "room create"},
@@ -75,6 +77,9 @@ func TestCLIAdminCommandsUseOnlyUnixSocket(t *testing.T) {
 			}
 			command := <-received
 			if command.Operation != test.operation {
+				t.Fatal(command)
+			}
+			if command.Operation == "fleet upgrade" && (command.Version != "v2" || command.Nodes != "mac" || !command.Hub || !command.Force || command.BinDir != "/tmp/test-bin") {
 				t.Fatal(command)
 			}
 			if strings.HasPrefix(command.Operation, "workflow ") {
