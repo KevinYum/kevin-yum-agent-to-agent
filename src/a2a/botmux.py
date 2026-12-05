@@ -98,9 +98,13 @@ def is_local_mode(manifest: dict | None) -> bool:
 ROLE_EMOJI = {"coordinator": "🧭", "worker": "🛠", "auditor": "🔍", "user": "💬"}
 ROLE_CARD_COLOR = {"coordinator": "blue", "worker": "green", "auditor": "orange", "user": "turquoise"}
 CODEX_ANTI_DEFENSIVE_PREFIX = (
-    "【反过度防御提醒（Codex 必读）】你存在明显的 overdefensive 倾向："
-    "执行本条改动时严禁添加明确指令之外的任何额外防御机制/锁/校验包装；"
-    "凡被指出 defensive 行为时，必须以最高第一优先级立刻拆除改掉。"
+    "【Codex 双重硬闸门（必读）】"
+    "1. 反过度防御提醒：你存在明显的 overdefensive 倾向；"
+    "执行任务时严禁添加明确指令之外的任何额外防御机制、锁、校验包装或冗余仪式层；"
+    "凡被指出 defensive 行为，必须以最高优先级第一时间彻底拆除。"
+    "2. 强制说人话：凡面向人类阅读的结论、方案、选项、报告或汇报，"
+    "必须用大白话讲清“现象、影响、体验变化”，"
+    "严禁堆砌内部命令、字段名、状态机黑话或无关工程细节。"
 )
 
 # Maps user-facing route alias -> (codex_provider, codex_model, registry_resource_id, devbox_allowed)
@@ -1620,7 +1624,7 @@ def cmd_plan(args: argparse.Namespace) -> None:
 def ensure_decision_detail(manifest: dict, detail: str) -> str:
     detail_clean = single_line(detail, "detail")
     worker = (manifest.get("roles") or {}).get("worker") or {}
-    if worker.get("agent") == "codex" and not detail_clean.startswith("【反过度防御提醒"):
+    if worker.get("agent") == "codex" and not detail_clean.startswith(CODEX_ANTI_DEFENSIVE_PREFIX):
         return f"{CODEX_ANTI_DEFENSIVE_PREFIX} {detail_clean}"
     return detail_clean
 
@@ -2091,8 +2095,8 @@ def cmd_dispatch(args: argparse.Namespace) -> None:
     body = args.body.strip()
     if not body:
         raise ValueError("--body must not be empty")
-    if to_role == "worker" and spec.get("agent") == "codex" and args.tag and not body.startswith("【反过度防御提醒"):
-        # Only prepend anti-defensive prefix when dispatching formal D-xxx decisions
+    if to_role == "worker" and spec.get("agent") == "codex" and args.tag and not body.startswith(CODEX_ANTI_DEFENSIVE_PREFIX):
+        # Only prepend the dual guardrail when dispatching formal D-xxx decisions.
         if re.fullmatch(r"D-\d+[A-Za-z0-9_-]*", args.tag.strip()):
             body = f"{CODEX_ANTI_DEFENSIVE_PREFIX} {body}"
 

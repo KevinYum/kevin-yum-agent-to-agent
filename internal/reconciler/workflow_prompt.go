@@ -8,7 +8,10 @@ import (
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/workflow"
 )
 
-const workflowPromptBudget = 64 * 1024
+const (
+	workflowPromptBudget      = 64 * 1024
+	workflowStatePromptBudget = 2 * 1024
+)
 
 func workflowSafetyBudget(nodes int) int {
 	return max(1000, nodes*20)
@@ -16,9 +19,9 @@ func workflowSafetyBudget(nodes int) int {
 
 func workflowPrompt(wf model.Workflow, node model.WorkflowNode) string {
 	state := wf.State.Nodes[node.ID]
-	budget := workflowPromptBudget
+	budget := workflowPromptBudget - len(codexGuardrail) - 2
 	if node.Role == "coordinator" {
-		budget -= len(coordinatorGuide) + 2
+		budget -= len(coordinatorGuide) + 2 + workflowStatePromptBudget
 	}
 	var prompt strings.Builder
 	fmt.Fprintf(&prompt, "[WORKFLOW_NODE] id=%s title=%s attempt=%d/%d workflow_id=%s\n%s\n",

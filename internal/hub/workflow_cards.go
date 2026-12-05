@@ -58,6 +58,7 @@ ORDER BY CASE WHEN role_type='coordinator' THEN 0 ELSE 1 END, role_id`, room.Roo
 		template = wf.Spec.Title
 	}
 	brief := fmt.Sprintf("**模板**：`%s` · %d 节点 · 最大并发 %d", template, len(wf.Spec.Nodes), workflow.MaxParallel(wf.Spec))
+	brief += fmt.Sprintf("\n**当前阶段**：%s · v%d", wf.WorkflowID, wf.State.Revision)
 	if len(roles) > 0 {
 		brief += "\n**角色**：\n" + strings.Join(roles, "\n")
 	}

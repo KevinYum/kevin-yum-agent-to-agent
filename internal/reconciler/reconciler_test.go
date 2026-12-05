@@ -829,3 +829,51 @@ func TestInterruptedWorkerWithoutInputsDoesNotDeadlockRole(t *testing.T) {
 	}
 	test.finish(t, second, model.Succeeded, "Exact", nil)
 }
+
+// CLI relays used to acquire human provenance by merging into the same queued turn.
+func TestMergeInputsSeparatesCLIFromHumanAndVoice(t *testing.T) {
+	for _, first := range []string{"human", "voice", "cli"} {
+		for _, queued := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/queued=%t", first, queued), func(t *testing.T) {
+				h := newWorkflowHarness(t, model.WorkflowSpec{Nodes: []model.WorkflowNode{{ID: "step", Role: "coordinator"}}})
+				order := []string{first}
+				for _, source := range []string{"human", "voice", "cli"} {
+					if source != first {
+						order = append(order, source)
+					}
+				}
+				for index, source := range order {
+					h.write(func(tx *store.Tx) error {
+						_, err := tx.InsertInbox(model.InboxEvent{MessageID: source, RoomID: "room", TargetRole: "coordinator",
+							Source: source, Body: source + " text", CreatedAt: int64(index + 1)})
+						if err != nil {
+							return err
+						}
+						if queued || index == len(order)-1 {
+							var jobs []job
+							return h.control.mergeInputs(tx, &jobs)
+						}
+						return nil
+					})
+				}
+				h.write(func(tx *store.Tx) error {
+					turns, err := tx.Turns("WHERE phase='Queued'")
+					if err != nil || len(turns) != 2 {
+						t.Fatal("origins not kept in separate turns", turns, err)
+					}
+					for _, turn := range turns {
+						if reflect.DeepEqual(turn.InputIDs, []string{"cli"}) {
+							if turn.Prompt != "cli text" {
+								t.Fatal(turn)
+							}
+						} else if len(turn.InputIDs) != 2 || !strings.Contains(turn.Prompt, "human text") ||
+							!strings.Contains(turn.Prompt, "voice text") || strings.Contains(turn.Prompt, "cli text") {
+							t.Fatal("mixed or lost inputs", turn)
+						}
+					}
+					return nil
+				})
+			})
+		}
+	}
+}

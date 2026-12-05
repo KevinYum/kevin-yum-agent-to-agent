@@ -20,6 +20,49 @@ type workflowHarness struct {
 	test     *testing.T
 }
 
+func TestSoleWaitingFinalGate(t *testing.T) {
+	for _, scenario := range []string{"sole", "skipped", "archived", "checkpoint", "revision", "draft", "done", "not-human", "pending", "running", "two-gates"} {
+		t.Run(scenario, func(t *testing.T) {
+			wf, err := workflow.New("room", model.WorkflowSpec{Nodes: []model.WorkflowNode{
+				{ID: "work", Role: "worker-coder"}, {ID: "gate", Role: "coordinator", HumanGate: true},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			wf.State.Activated = true
+			wf.State.Nodes["work"].Status = model.NodeDone
+			wf.State.Nodes["gate"].Status = model.NodeWaitingGate
+			switch scenario {
+			case "skipped":
+				wf.State.Nodes["work"].Status = model.NodeSkipped
+			case "archived":
+				wf.Archived = true
+			case "checkpoint":
+				wf.Spec.Checkpoint = true
+			case "revision":
+				wf.State.PendingRevision = &model.PendingRevision{}
+			case "draft":
+				wf.State.Activated = false
+			case "done":
+				wf.State.Nodes["gate"].Status = model.NodeDone
+			case "not-human":
+				wf.Spec.Nodes[1].HumanGate = false
+			case "pending":
+				wf.State.Nodes["work"].Status = model.NodePending
+			case "running":
+				wf.State.Nodes["work"].Status = model.NodeRunning
+			case "two-gates":
+				wf.Spec.Nodes[0].HumanGate = true
+				wf.State.Nodes["work"].Status = model.NodeWaitingGate
+			}
+			gate, ok := soleWaitingFinalGate(wf)
+			if ok != (scenario == "sole" || scenario == "skipped") || (ok && gate.ID != "gate") {
+				t.Fatal(gate, ok)
+			}
+		})
+	}
+}
+
 func newWorkflowHarness(t *testing.T, spec model.WorkflowSpec) *workflowHarness {
 	t.Helper()
 	database, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "workflow.db"))
@@ -651,7 +694,8 @@ func TestWorkflowWaitingRoleControlsAndAdhocIsolation(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if len(turns) != 1 || !strings.Contains(turns[0].Prompt, "[WORKFLOW_STATE]") || !strings.Contains(turns[0].Prompt, "implement=running") {
+		if len(turns) != 1 || turns[0].Request == nil || !strings.Contains(turns[0].Request.Prompt, "[WORKFLOW_STATE]") ||
+			!strings.Contains(turns[0].Request.Prompt, "status=active") || !strings.Contains(turns[0].Request.Prompt, "done=1/3") {
 			t.Fatal(turns)
 		}
 		turn := turns[0]

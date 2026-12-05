@@ -174,7 +174,26 @@ func LiveSummary(room model.Room, wf model.Workflow, turns []model.Turn) string 
 			}
 		}
 	}
+	if roles := AdhocRoles(room.RoomID, turns); len(roles) > 0 {
+		text += "\n图外运行中：" + strings.Join(roles, ", ")
+	}
+	if wf.State.PendingRevision != nil {
+		text += fmt.Sprintf("\n待确认修订 v%d（/approve 生效）", wf.State.Revision+1)
+	}
 	return text + "\n" + BoardCommands
+}
+
+func AdhocRoles(roomID string, turns []model.Turn) []string {
+	var roles []string
+	seen := make(map[string]bool)
+	for _, turn := range turns {
+		if turn.RoomID == roomID && turn.RoleID != "coordinator" && turn.WorkflowNodeID == "" &&
+			turn.Trigger == "dispatch" && (turn.Phase == model.Running || turn.Phase == model.Queued) && !seen[turn.RoleID] {
+			seen[turn.RoleID] = true
+			roles = append(roles, turn.RoleID)
+		}
+	}
+	return roles
 }
 
 func StageStrip(stages []model.Workflow) string {

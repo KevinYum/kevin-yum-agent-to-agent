@@ -26,7 +26,44 @@ a2a ctl workflow skip --room demo --step implement
 
 群内 `/workflow` 查看，`/approve [step]` 激活草稿或批准等待节点，`/retry <step> [原因]` 重跑节点及非跳过的下游，`/skip <step>` 跳过。多门等待时必须指定 step。`activate --approve design` 可在同一事务内确认 DAG 并批准初始根门。门只修改节点状态，不暂停房间，其他就绪分支继续执行。`/pause` 是手动暂停，`/resume` 恢复；关闭房间与总控房间拒绝工作流命令。
 
-`activate`、`approve` 及 `say "/approve …"` 只接受终端操作者（空 caller TurnID）或 `trigger=human` 且非工作流的调用轮次；工作流、回调、定时器和未知 TurnID 不能自批。`--step` 是 DAG 节点，`--node` 仍表示执行主机。
+`activate`、`approve` 及 `say "/approve …"` 只接受终端操作者（空 caller TurnID）或 `trigger=human` 且非工作流、输入非空且每条都是真实飞书群主文字/语音（`source=human|voice`）的调用轮次。跨群 `ctl say` 的 `source=cli` 不算人类授权，也不与真实人类输入合并到同一轮；工作流、回调、定时器和未知 TurnID 不能自批。`--step` 是 DAG 节点，`--node` 仍表示执行主机。
+
+## 运行中修订
+
+用户中途改变目标或调整后续步骤时，先提交完整候选图，预览后再确认：
+
+```bash
+a2a ctl workflow revise --room demo --wf default --expect-rev 0 \
+  --file revised.json --approve-gate design --summary "调整后续实现与验收"
+# 群内回复 /approve，或终端执行：
+a2a ctl workflow approve --room demo
+# 不采用方案时释放暂停的步骤：
+a2a ctl workflow revise --room demo --discard
+```
+
+`--file`、`--template`、`--spec` 互斥；`--expect-rev` 可选，指定时拒绝旧版本提案。草稿改用 `workflow set`；Done 或 Archived 后的新工作改用 `workflow next`，普通问答直接回复。
+
+- Done、Running、Failed、Skipped 或有 ActiveTurnID 的节点必须保留原定义；waiting_gate 的定义与结果也保留。只调整 Pending 节点，可新增、改写、换依赖或删除。整图仍须满足 128 节点、无环、有效引用与严格上游 retry_to 规则。
+- 提案只暂停被改动、删除及其下游中当前 Pending 的节点；无关分支继续。紫色预览卡含候选 DAG 和增改删摘要；置顶仍展示已确认的图，进度卡注明待确认修订。
+- `/approve` 优先处理待确认修订，并重新检查最新执行状态；如指定 `--step`，必须与提案的 `--approve-gate` 相同。候选图、节点状态、版本号和可选 `--approve-gate` 在同一事务生效；指定门必须仍处于 waiting_gate。已经开始或结束的节点若被提案改动，拒绝确认并保留原图。修订生效先作废旧验收回执；同时放行非 checkpoint 阶段的最终门时直接完成验收，不重复发绿卡。若最终门仍在等待，等其他分支全部完成后仅补发一张新的验收绿卡，不自动放行；旧卡失效，新卡可用 👍 或 `/solved` 验收。
+- 未变节点的状态与 ActiveTurnID 原样保留，版本增加不影响原运行任务交回结果。确认后两张置顶卡直接替换为新图，不叠加旧版本。提案待确认期间不完成阶段、不验收、不进入下一阶段；取消提案即释放暂停。
+- Revision/PendingRevision 保存在 `state_json`，提案与历史分别记录到 `workflow_rev:<room>:<wf>`、`workflow_rev_history:<room>:<wf>`；确认或取消后清除提案记录，历史只保留最近 20 条，确认追加 `WorkflowRevised` 事件。保持 Schema 8，无新迁移。
+
+创建未激活草稿（含 `next` 不带 `--activate`）时发一张紫色图预览，`workflow_draft_notice:<room>:<wf>:<rev>` 去重。草稿停留至少 10 分钟，或可写派单被草稿挡住时，至多补发一次“草稿待确认 · 回复 /approve 激活”提醒。
+
+## 自由派单与每轮提示
+
+只要房间存在工作流，`ctl dispatch`、`ctl say --role worker-*` 与 `NEXT_TARGET` 都不能自由派发可写 Worker，草稿、执行中、等待确认、完成、归档均如此。CLI 和飞书中的 `/worker`、`/worker-<name>` 别名同样受限；给 Worker 的正文不会再次解析为 Hub 控制命令。草稿等待 `/approve`，执行中变更走 `workflow revise`，完成或归档后新任务走 `workflow next`。`--readonly` Worker 仍可执行图外调研/评审，包括草稿、完成和归档阶段；工作流节点轮次本身禁止任何自由派单，连只读也不例外。周期 timer 与 Hub 的 `[LONG_RUNNING_TURN]` 巡检不受影响。`NEXT_TARGET` 被拒会发操作回执，但原轮次的回复和完成记录照常保存。
+
+每个 Coordinator 轮次实际启动时都附带 `[WORKFLOW_STATE]`，包括人类消息、Worker 回报、定时巡检和工作流节点，也包括 Done/Archived 阶段。摘要包含阶段、序号、修订号、状态、归档/待确认标记、完成数、待批门与图外活跃角色，以及一句下一步提示；摘要块最多 2 KiB。64 KiB 预算仅用于工作流节点的 prompt 组装，普通用户消息和图外 Worker 输入不会从尾部截断。图外排队/运行的临时 Worker 在进度卡标为“图外运行中”，不隐藏存量工作。
+
+角色有效指南按短 SHA-256 写入 `guide_hash:<room>:<role>`，仅在 Node 确认接受执行（非 Deferred）或返回成功结果后记录。空会话或指南变化时在下一轮补发一次；未送达、连接错误或升级延期不会消耗刷新机会。既有长会话无需 `/new`，会话不变且哈希相同时不重复。
+
+### Codex 双重硬闸门
+
+所有 `runner=codex` 的角色（含 Coordinator、Worker、Reviewer）都收到两条要求：不增加明确指令之外的防御机制、锁、校验包装或冗余仪式层，被指出后立即拆除；面向人类的结论、方案与汇报必须讲清现象、影响和体验变化，不堆内部命令、字段和状态机黑话。agy/claude 不注入 Codex 专属提醒。Python v1 正式决策前缀同步两条要求。
+
+Coordinator 收到 Codex/Worker 汇报后，必须核实并翻译成大白话再向用户汇报或请用户选择，只讲体验变化与利弊，不能直接转发技术黑话。
 
 ## 执行与恢复
 
@@ -34,7 +71,7 @@ a2a ctl workflow skip --room demo --step implement
 - `Interrupted/Unknown` 失败且阻塞当前角色 epoch，先 `/new` 再 `/retry`。已知取消、暂停、换会话及本地 superseded 不扣尝试次数。
 - 任意当前工作流节点（含 worker-reviewer）可写 `NODE_RETRY: <严格上游节点> [原因]`。成功打回清零当前尝试次数，保留累计次数、跳过的下游和发起节点的 `bounces`。每个审阅节点独立计数，与 CLI `max_retries` 无关。默认前三次自动打回，第四次停在待确认并发紫色 @owner 卡，不把祖先标为失败；可 `/retry <target>` 人工重跑，或 `/approve <review>` 放行。非法目标或繁忙子树同样停在待确认，不消耗 bounce 额度。
 - 自动派发最多 1000 轮，同一 CauseID 达限明确失败并红卡告警。缺角色不失败，显示 `waiting_role`，挂载后继续。
-- 工作流轮次不走 `NEXT_TARGET` 或旧 `[WORKER_RESULT]` 回调；自由聊天与 DAG 队列隔离，不因 `TASK_STATE` 暂停工作流房间。临时人类 Coordinator 轮次附 `[WORKFLOW_STATE]`。
+- 工作流轮次不走 `NEXT_TARGET` 或旧 `[WORKER_RESULT]` 回调；自由聊天与 DAG 队列隔离，不因 `TASK_STATE` 暂停工作流房间。所有 Coordinator 轮次附 `[WORKFLOW_STATE]`。
 
 ### 长轮次巡检与显式取消
 
@@ -51,7 +88,7 @@ a2a ctl turn cancel --room demo --role worker-coder
 
 ## 看板与卡片
 
-有工作流的任务固定两张置顶卡：`📌 任务档案 · <slug>`（brief）仅两行模板/并发/启用角色及按角色着色的结构图；`📋 实时进度 · <slug>`（原 live 槽）显示同布局状态图，图下只有进度/阻塞摘要和命令行，不重复列节点。brief 不随执行状态变化；live 的运行分钟数随快照刷新。零次重试不显示。PNG 渲染或上传不可用时，live 回退文字 DAG，超过 10 节点折叠完成项；卡片序列化上限 24 KB。
+有工作流的任务固定两张置顶卡：`📌 任务档案 · <slug>`（brief）显示模板/并发/阶段版本/启用角色及按角色着色的结构图；`📋 实时进度 · <slug>`（原 live 槽）显示同布局状态图、进度/阻塞/待确认修订/图外运行摘要和命令行，不重复列节点。brief 不随执行状态变化，确认修订时更新；live 的运行分钟数随快照刷新。零次重试不显示。PNG 渲染或上传不可用时，live 回退文字 DAG，超过 10 节点折叠完成项；卡片序列化上限 24 KB。
 
 Go 纯函数生成 SVG，不压缩链，完整展示每个节点；超过 32 节点使用紧凑框，宽层每行最多 8 节点。可选 rasterizer 通过 `uv run --no-project --index-url https://bytedpypi.byted.org/simple --with resvg-py` 使用系统 Noto Sans CJK 字体，内外统一限时 10 秒，长边动态缩放到不超过 4096px，PNG 上限 8 MiB，失败不阻断卡片。文字降级在超过 20 节点时仅展示前沿就绪与运行/待批/失败节点，折叠远端待执行项；阻塞列表最多列 5 项。图片按 SVG SHA-256 缓存在 `img_cache:*`；brief 的置顶 ID/轮换状态放 `card_slot:<room>:brief`，不改 rooms 表。总控仍只有原 `🌐 A2A 全局控制台` 与控制台按钮；Console、Runner、总控展示保持基线。
 

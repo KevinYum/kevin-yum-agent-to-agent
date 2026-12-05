@@ -256,7 +256,7 @@ func TestInboxBudgetDedupOwnerVoiceAndCommands(t *testing.T) {
 	if err := control.Tick(ctx); err != nil {
 		t.Fatal(err)
 	}
-	var status, source, ownerState, body, role, stopState string
+	var status, source, ownerState, body, role, stopState, workerState, workerBody, workerPrompt string
 	var count int
 	if err := adapter.Store.ReadDB.QueryRow("SELECT status FROM rooms").Scan(&status); err != nil || status != "active" {
 		t.Fatal(status, err)
@@ -264,10 +264,14 @@ func TestInboxBudgetDedupOwnerVoiceAndCommands(t *testing.T) {
 	adapter.Store.ReadDB.QueryRow("SELECT COUNT(*) FROM inbox_events WHERE message_id='first'").Scan(&count)
 	adapter.Store.ReadDB.QueryRow("SELECT source,body FROM inbox_events WHERE message_id='voice'").Scan(&source, &body)
 	adapter.Store.ReadDB.QueryRow("SELECT state FROM inbox_events WHERE message_id='other'").Scan(&ownerState)
-	adapter.Store.ReadDB.QueryRow("SELECT target_role FROM inbox_events WHERE message_id='worker'").Scan(&role)
+	adapter.Store.ReadDB.QueryRow("SELECT state,body FROM inbox_events WHERE message_id='worker'").Scan(&workerState, &workerBody)
+	adapter.Store.ReadDB.QueryRow("SELECT role_id,prompt FROM turns WHERE turn_id='worker'").Scan(&role, &workerPrompt)
 	adapter.Store.ReadDB.QueryRow("SELECT state FROM inbox_events WHERE message_id='stop'").Scan(&stopState)
 	if count != 1 || source != "voice" || body != "/close" || ownerState != "superseded" || role != "worker-dev" || stopState != "committed" {
 		t.Fatal(count, source, body, ownerState, role, stopState)
+	}
+	if workerState != "committed" || workerBody != "/worker-dev implement" || workerPrompt != "implement" {
+		t.Fatal("worker alias must dispatch once without rewriting inbox text", workerState, workerBody, workerPrompt)
 	}
 	transaction, err := adapter.Store.WriteDB.Begin()
 	if err != nil {

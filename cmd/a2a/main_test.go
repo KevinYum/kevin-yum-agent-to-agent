@@ -65,6 +65,9 @@ func TestCLIAdminCommandsUseOnlyUnixSocket(t *testing.T) {
 		{[]string{"workflow", "approve", "--room", "room", "--step", "design"}, "workflow approve"},
 		{[]string{"workflow", "retry", "--room", "room", "--step", "build", "--text", "fix"}, "workflow retry"},
 		{[]string{"workflow", "skip", "--room", "room", "--step", "build"}, "workflow skip"},
+		{[]string{"workflow", "revise", "--room", "room", "--wf", "stage-1", "--file", specPath, "--expect-rev", "2", "--approve-gate", "design", "--summary", "change"}, "workflow revise"},
+		{[]string{"workflow", "revise", "--room", "room", "--discard"}, "workflow revise"},
+		{[]string{"workflow", "revise", "--room", "room", "--template", "quick-fix"}, "workflow revise"},
 		{[]string{"room", "pause", "--room", "room"}, "room pause"},
 		{[]string{"room", "resume", "--room", "room"}, "room resume"},
 		{[]string{"room", "close", "--room", "room"}, "room close"},
@@ -88,6 +91,16 @@ func TestCLIAdminCommandsUseOnlyUnixSocket(t *testing.T) {
 				t.Fatal(command)
 			}
 			if strings.HasPrefix(command.Operation, "workflow ") {
+				if command.Operation == "workflow revise" {
+					if command.Discard || command.Template != "" {
+						if command.ExpectRev != -1 || len(command.Spec) != 0 {
+							t.Fatal(command)
+						}
+					} else if command.ExpectRev != 2 || command.ApproveGate != "design" || command.Summary != "change" ||
+						command.WorkflowID != "stage-1" || !json.Valid(command.Spec) || command.Path != "" {
+						t.Fatal(command)
+					}
+				}
 				if command.Operation == "workflow next" && (command.WorkflowID != "stage-2" || !command.Activate || !json.Valid(command.Spec) || command.Path != "") {
 					t.Fatal(command)
 				}

@@ -249,6 +249,7 @@ type Start struct {
 	Agent          Agent    `json:"agent"`
 	Prompt         string   `json:"prompt"`
 	InputIDs       []string `json:"input_ids"`
+	GuideHash      string   `json:"guide_hash,omitempty"`
 }
 
 type Result struct {

@@ -186,6 +186,10 @@ func runCtl(ctx context.Context, args []string) error {
 	flags.StringVar(&command.WorkflowID, "wf", "", "Workflow stage ID (default: current)")
 	flags.BoolVar(&command.Activate, "activate", false, "Atomically activate the next workflow stage")
 	flags.StringVar(&command.Approve, "approve", "", "Atomically approve an initial root gate on activation")
+	flags.IntVar(&command.ExpectRev, "expect-rev", -1, "Expected current workflow revision")
+	flags.StringVar(&command.ApproveGate, "approve-gate", "", "Approve a waiting gate when the revision is confirmed")
+	flags.StringVar(&command.Summary, "summary", "", "Workflow revision summary")
+	flags.BoolVar(&command.Discard, "discard", false, "Discard the pending workflow revision")
 	spec := flags.String("spec", "", "Workflow spec JSON")
 	flags.StringVar(&command.Room.RoomID, "room", os.Getenv("A2A_ROOM_ID"), "Room ID")
 	flags.StringVar(&command.Room.RoomID, "room-id", os.Getenv("A2A_ROOM_ID"), "Alias for --room")
@@ -221,7 +225,7 @@ func runCtl(ctx context.Context, args []string) error {
 	if command.Path == "" && len(flags.Args()) == 1 {
 		command.Path = flags.Args()[0]
 	}
-	if operation == "workflow set" || operation == "workflow next" {
+	if operation == "workflow set" || operation == "workflow next" || operation == "workflow revise" {
 		if *spec != "" {
 			command.Spec = json.RawMessage(*spec)
 		}

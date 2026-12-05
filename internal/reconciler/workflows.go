@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
@@ -84,6 +85,12 @@ func WorkflowStageControl(transaction *store.Tx, roomID, workflowID, action, ste
 	}
 	if wf.Archived || wf.WorkflowID != currentID {
 		return "", errors.New("archived workflows are read-only")
+	}
+	if action == "approve" && wf.State.PendingRevision != nil {
+		if step != "" && step != wf.State.PendingRevision.ApproveGate {
+			return "", errors.New("step does not match the pending revision's approve_gate")
+		}
+		return approveRevision(transaction, wf)
 	}
 	previousStatus := workflow.DeriveStatus(wf.Spec, wf.State)
 	approvedGate := false
@@ -183,6 +190,9 @@ AND (reason='Unknown' OR json_extract(result_json,'$.input_evidence')='Unknown')
 	if err := saveWorkflow(transaction, wf); err != nil {
 		return "", err
 	}
+	if (action == "skip" || action == "approve") && workflow.DeriveStatus(wf.Spec, wf.State) != model.WorkflowDone {
+		return "Workflow " + action + " " + step, ensureFinalGateCompletionReceipt(transaction, wf, model.Turn{RoomID: roomID, TurnID: uuid.NewString()})
+	}
 	if approvedGate && !wf.Spec.Checkpoint && workflow.DeriveStatus(wf.Spec, wf.State) == model.WorkflowDone {
 		if err := acceptSolved(transaction, roomID, "", "approve"); err != nil {
 			return "", err
@@ -203,6 +213,11 @@ func (reconciler *Reconciler) reconcileWorkflows(transaction *store.Tx, jobs *[]
 		}
 		if wf.Archived || wf.WorkflowID != current.WorkflowID {
 			continue
+		}
+		if !wf.State.Activated && time.Since(time.UnixMilli(wf.UpdatedAt)) >= 10*time.Minute {
+			if err := DraftNotice(transaction, wf, true); err != nil {
+				return err
+			}
 		}
 		for _, node := range wf.Spec.Nodes {
 			state := wf.State.Nodes[node.ID]
@@ -277,6 +292,9 @@ func (reconciler *Reconciler) reconcileWorkflows(transaction *store.Tx, jobs *[]
 		dirty := false
 		for _, node := range order {
 			state := wf.State.Nodes[node.ID]
+			if pending := wf.State.PendingRevision; pending != nil && slices.Contains(pending.HeldNodes, node.ID) {
+				continue
+			}
 			ready := state.Status == model.NodePending
 			for _, parent := range node.DependsOn {
 				ready = ready && workflow.Complete(wf.State.Nodes[parent])
@@ -451,7 +469,7 @@ func (reconciler *Reconciler) settleWorkflowTurn(transaction *store.Tx, turn mod
 		cardKind := ""
 		if node.HumanGate || meta.State == "NEED_INPUT" {
 			state.Status, cardKind = model.NodeWaitingGate, "gate"
-			if terminal && meta.State != "NEED_INPUT" && !wf.Spec.Checkpoint {
+			if terminal && meta.State != "NEED_INPUT" && !wf.Spec.Checkpoint && wf.State.PendingRevision == nil {
 				cardKind = "done"
 			}
 		} else {
@@ -506,7 +524,47 @@ func (reconciler *Reconciler) settleWorkflowTurn(transaction *store.Tx, turn mod
 			}
 		}
 	}
-	return saveWorkflow(transaction, wf)
+	if err := saveWorkflow(transaction, wf); err != nil {
+		return err
+	}
+	if state.Status == model.NodeDone {
+		return ensureFinalGateCompletionReceipt(transaction, wf, turn)
+	}
+	return nil
+}
+
+func soleWaitingFinalGate(wf model.Workflow) (model.WorkflowNode, bool) {
+	if wf.Archived || wf.Spec.Checkpoint || wf.State.PendingRevision != nil ||
+		workflow.DeriveStatus(wf.Spec, wf.State) != model.WorkflowWaitingGate {
+		return model.WorkflowNode{}, false
+	}
+	var gate model.WorkflowNode
+	for _, node := range wf.Spec.Nodes {
+		state := wf.State.Nodes[node.ID]
+		if workflow.Complete(state) {
+			continue
+		}
+		if gate.ID != "" || state.Status != model.NodeWaitingGate || !node.HumanGate {
+			return model.WorkflowNode{}, false
+		}
+		gate = node
+	}
+	return gate, gate.ID != ""
+}
+
+func ensureFinalGateCompletionReceipt(transaction *store.Tx, wf model.Workflow, turn model.Turn) error {
+	gate, ok := soleWaitingFinalGate(wf)
+	if !ok {
+		return nil
+	}
+	solve, err := transaction.SolveState(wf.RoomID)
+	// PutOutbox records SolveState atomically, so this also deduplicates unsent cards.
+	if err != nil || solve.Solved || solve.OutboxID != "" {
+		return err
+	}
+	// The finishing branch may already have its own milestone reply.
+	turn.TurnID += ":final_gate"
+	return workflowCard(transaction, turn, "done", gate.Title, wf.State.Nodes[gate.ID].LastSummary)
 }
 
 func workflowCompletionSummary(wf model.Workflow) string {
@@ -540,6 +598,9 @@ func enqueueWorkflowCheckpoint(transaction *store.Tx, wf *model.Workflow) error 
 }
 
 func completeWorkflow(transaction *store.Tx, wf *model.Workflow, turn model.Turn) error {
+	if wf.State.PendingRevision != nil {
+		return nil
+	}
 	room, err := transaction.Room(wf.RoomID)
 	if err != nil {
 		return err
