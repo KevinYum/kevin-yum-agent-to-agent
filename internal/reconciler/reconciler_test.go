@@ -774,3 +774,25 @@ func TestNotReadyNoticeRespectsStartupGrace(t *testing.T) {
 		t.Fatalf("expected 1 NotReady card after grace window, got %d", count)
 	}
 }
+
+func TestInterruptedWorkerWithoutInputsDoesNotDeadlockRole(t *testing.T) {
+	test := setup(t, 20)
+	peer := test.peer(t, model.NodeHello{})
+	test.dispatch(t, "w1", "worker-one", "cause-1")
+	first := nextStart(t, peer)
+	// Node restart interrupts worker with InputEvidence=Unknown and zero human inbox inputs.
+	result := model.Result{TurnID: first.TurnID, Phase: model.Interrupted, Reason: "node_crashed", InputEvidence: "Unknown"}
+	if err := test.reconciler.Handle(test.ctx, "mac", model.Wrap(model.TurnResult, first.TurnID, 0, result)); err != nil {
+		t.Fatal(err)
+	}
+	// Drain coordinator callback turn.
+	cb := nextStart(t, peer)
+	test.finish(t, cb, model.Succeeded, "Exact", nil)
+	// Dispatching a new turn to the same worker must start immediately without waiting for /new.
+	test.dispatch(t, "w2", "worker-one", "cause-2")
+	second := nextStart(t, peer)
+	if second.TurnID != "w2" || second.Agent.RoleID != "worker-one" {
+		t.Fatalf("expected worker-one to start w2 immediately, got %+v", second)
+	}
+	test.finish(t, second, model.Succeeded, "Exact", nil)
+}

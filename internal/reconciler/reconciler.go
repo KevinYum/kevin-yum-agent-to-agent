@@ -632,7 +632,7 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 	if err != nil || !changed {
 		return err
 	}
-	if unknown {
+	if unknown && len(turn.InputIDs) > 0 {
 		if _, err := transaction.Exec("UPDATE turns SET reason='Unknown' WHERE turn_id=?", turn.TurnID); err != nil {
 			return err
 		}
@@ -838,7 +838,7 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 			turn.Reason = "paused"
 		} else {
 			busy, err := transaction.Turns(`WHERE room_id=? AND role_id=? AND
-(phase='Running' OR (session_epoch=? AND phase='Interrupted' AND reason='Unknown'))`, turn.RoomID, turn.RoleID, turn.SessionEpoch)
+(phase='Running' OR (session_epoch=? AND phase='Interrupted' AND reason='Unknown' AND input_ids_json NOT IN ('','null','[]')))`, turn.RoomID, turn.RoleID, turn.SessionEpoch)
 			if err != nil {
 				return err
 			}
