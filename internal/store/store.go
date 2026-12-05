@@ -318,7 +318,7 @@ WHERE turn_id=? AND session_epoch=? AND result_json IS NULL`,
 
 func (transaction *Tx) AutomaticCount(causeID string) (int, error) {
 	var count int
-	err := transaction.QueryRow("SELECT COUNT(*) FROM turns WHERE cause_id=? AND trigger!='human'", causeID).Scan(&count)
+	err := transaction.QueryRow("SELECT COUNT(*) FROM turns WHERE cause_id=? AND trigger NOT IN ('human','timer')", causeID).Scan(&count)
 	return count, err
 }
 

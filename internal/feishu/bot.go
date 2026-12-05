@@ -154,6 +154,13 @@ type Button struct {
 	URL  string `json:"url"`
 }
 
+var beijingZone = time.FixedZone("CST", 8*3600)
+
+// FormatBeijingTime formats a timestamp in Beijing Time (UTC+8).
+func FormatBeijingTime(at time.Time) string {
+	return at.In(beijingZone).Format("2006-01-02 15:04:05") + " 北京时间"
+}
+
 func Card(title, text, color string, buttons ...Button) map[string]any {
 	elements := []any{map[string]string{"tag": "markdown", "content": text}}
 	for _, button := range buttons {

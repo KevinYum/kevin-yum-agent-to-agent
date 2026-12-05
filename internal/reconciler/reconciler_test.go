@@ -3,6 +3,7 @@ package reconciler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -693,5 +694,24 @@ func TestWorkerCallbacksPreserveEveryTerminalOutcome(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBudgetDefaultEnvAndZeroUnlimited(t *testing.T) {
+	t.Setenv("A2A_AUTO_BUDGET", "")
+	if got := defaultBudget(); got != 1000 {
+		t.Fatalf("defaultBudget=%d want 1000", got)
+	}
+	t.Setenv("A2A_AUTO_BUDGET", "0")
+	if got := defaultBudget(); got != 0 {
+		t.Fatalf("defaultBudget env=0 got %d", got)
+	}
+	test := setup(t, 0)
+	for index := range 5 {
+		test.dispatch(t, fmt.Sprintf("unlimited-%d", index), "worker-one", "cause-unlimited")
+	}
+	var status string
+	if err := test.database.ReadDB.QueryRow("SELECT status FROM rooms WHERE room_id='room'").Scan(&status); err != nil || status != "active" {
+		t.Fatalf("budget=0 paused room: %s %v", status, err)
 	}
 }

@@ -718,3 +718,21 @@ func TestSolvedOnlyForOneOffDoneAndResumeRemovesPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestReplyCardAndPinnedTimeUseBeijingZone(t *testing.T) {
+	utc := time.Date(2026, 12, 5, 1, 8, 9, 0, time.UTC)
+	expected := "2026-12-05 09:08:09 北京时间"
+	if got := FormatBeijingTime(utc); got != expected {
+		t.Fatalf("FormatBeijingTime=%q want %q", got, expected)
+	}
+	raw, _ := json.Marshal("hello world")
+	card := ReplyCardAt(raw, "reply", "ou_owner", utc)
+	elements := card["body"].(map[string]any)["elements"].([]any)
+	if len(elements) != 2 {
+		t.Fatalf("expected 2 elements (body + timestamp), got %d: %v", len(elements), elements)
+	}
+	footer := elements[1].(map[string]string)["content"]
+	if !strings.Contains(footer, expected) {
+		t.Fatalf("footer=%q missing %q", footer, expected)
+	}
+}

@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -46,8 +48,17 @@ type Reconciler struct {
 	stopped      chan struct{}
 }
 
+func defaultBudget() int {
+	if raw := strings.TrimSpace(os.Getenv("A2A_AUTO_BUDGET")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil {
+			return parsed
+		}
+	}
+	return 1000
+}
+
 func New(database *store.Store, transport *broker.Broker, owner string) *Reconciler {
-	reconciler := &Reconciler{Store: database, Broker: transport, OwnerOpenID: owner, Budget: 20,
+	reconciler := &Reconciler{Store: database, Broker: transport, OwnerOpenID: owner, Budget: defaultBudget(),
 		RestartReady: make(chan struct{}, 1), requests: make(chan request, 128), wake: make(chan struct{}, 1), stopped: make(chan struct{})}
 	transport.Handle = reconciler.Handle
 	transport.Changed = reconciler.Wake
@@ -453,7 +464,7 @@ func (reconciler *Reconciler) automatic(transaction *store.Tx, turn model.Turn) 
 	if err != nil {
 		return err
 	}
-	if count >= reconciler.Budget {
+	if reconciler.Budget > 0 && count >= reconciler.Budget {
 		if _, err := transaction.Exec("UPDATE rooms SET status='paused' WHERE room_id=?", turn.RoomID); err != nil {
 			return err
 		}
@@ -464,7 +475,9 @@ func (reconciler *Reconciler) automatic(transaction *store.Tx, turn model.Turn) 
 			return err
 		}
 		return notice(transaction, turn.RoomID, turn.CauseID, "alert", "budget", map[string]string{
-			"tag": "BudgetExceeded", "to_role": "user", "owner_open_id": reconciler.OwnerOpenID})
+			"tag": "BudgetExceeded", "role_id": turn.RoleID, "phase": "Paused",
+			"reason":  fmt.Sprintf("单条指令连续自动轮次已达上限 (%d)，房间已自动暂停以防死循环；发送 /resume 可继续", reconciler.Budget),
+			"to_role": "user", "owner_open_id": reconciler.OwnerOpenID})
 	}
 	return transaction.PutTurn(turn)
 }

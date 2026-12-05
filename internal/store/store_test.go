@@ -179,6 +179,13 @@ func TestSettlementBudgetWorkdirOutboxAndHealth(t *testing.T) {
 		if count, err := transaction.AutomaticCount("cause"); err != nil || count != 1 {
 			t.Fatalf("count=%d %v", count, err)
 		}
+		if err := transaction.PutTurn(model.Turn{TurnID: "timer-turn", RoomID: "room", RoleID: agent.RoleID, Phase: model.Queued,
+			Trigger: "timer", CauseID: "cause"}); err != nil {
+			return err
+		}
+		if count, err := transaction.AutomaticCount("cause"); err != nil || count != 1 {
+			t.Fatalf("timer turn must not consume automatic budget: count=%d %v", count, err)
+		}
 		for attempt := range 2 {
 			changed, err := transaction.Settle(model.Result{TurnID: "turn", Phase: model.Succeeded})
 			if err != nil || changed != (attempt == 0) {

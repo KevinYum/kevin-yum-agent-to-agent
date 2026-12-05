@@ -62,7 +62,7 @@ const element = (tag, className, text) => {
   return node;
 };
 const byID = id => document.getElementById(id);
-const date = value => value ? new Date(value).toLocaleString(undefined, {hour12: false}) : 'N/A';
+const date = value => value ? new Date(value).toLocaleString('zh-CN', {timeZone: 'Asia/Shanghai', hour12: false}) : 'N/A';
 const duration = seconds => {
   const total = Math.max(0, Math.floor(seconds));
   const days = Math.floor(total / 86400);

@@ -187,7 +187,7 @@ func (publisher *ArtifactPublisher) Publish(ctx context.Context, source, name st
 		}
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-	date := day.Format("2006-01-02")
+	date := day.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02")
 	markdown := strings.EqualFold(filepath.Ext(source), ".md")
 	if name == "" {
 		name = filepath.Base(source)

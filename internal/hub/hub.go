@@ -337,10 +337,10 @@ func (hub *Hub) snapshots(ctx context.Context) error {
 			continue
 		}
 		nodes := hub.Broker.States()
-		global := fmt.Sprintf("Hub PID %d | started %s | WS %t\n", os.Getpid(), hub.Started.Format(time.RFC3339), hub.Feishu.Connected())
+		global := fmt.Sprintf("Hub PID %d | started %s | WS %t\n", os.Getpid(), feishu.FormatBeijingTime(hub.Started), hub.Feishu.Connected())
 		for _, name := range []string{"boe-cn", "mac"} {
 			if state, exists := nodes[name]; exists {
-				global += fmt.Sprintf("%s: %s | since %s\n", name, state.State, state.StateChangedAt.Format(time.RFC3339))
+				global += fmt.Sprintf("%s: %s | since %s\n", name, state.State, feishu.FormatBeijingTime(state.StateChangedAt))
 			}
 		}
 		var count, failures, fair, queue, reconnect, slow, httpErrors, timeouts int
@@ -378,7 +378,7 @@ FROM model_health WHERE hour>=?`, time.Now().Add(-24*time.Hour).Unix()/3600*3600
 			for _, turn := range turns {
 				if room.Kind == "concierge" || turn.RoomID == room.RoomID {
 					body += fmt.Sprintf("%s/%s: %s (%s) | %s\n", turn.RoomID, turn.RoleID, turn.Phase,
-						turn.Reason, time.UnixMilli(turn.CreatedAt).Format(time.RFC3339))
+						turn.Reason, feishu.FormatBeijingTime(time.UnixMilli(turn.CreatedAt)))
 				}
 			}
 			hub.Cards.Request(room.RoomID, title, strings.TrimSpace(body), time.Now(), buttons...)

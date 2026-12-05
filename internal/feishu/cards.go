@@ -156,7 +156,7 @@ func (cards *Cards) Update(ctx context.Context, roomID, title, body string, now 
 	}
 	digest := sha256.Sum256([]byte(fingerprint))
 	hash := hex.EncodeToString(digest[:])
-	card := Card(title, body+"\n\n快照于 "+now.Format(time.RFC3339), "blue", buttons...)
+	card := Card(title, body+"\n\n快照于 "+FormatBeijingTime(now), "blue", buttons...)
 	expired := now.Sub(time.Unix(room.PinnedCardCreatedAt, 0)) > 13*24*time.Hour
 	rotate := room.PinnedCardID == "" || expired || receipt.Candidate != ""
 	if !rotate && receipt.Hash != hash {

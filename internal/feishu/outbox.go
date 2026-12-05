@@ -27,6 +27,10 @@ func enqueue(transaction *store.Tx, roomID, key, kind string, body any) error {
 }
 
 func ReplyCard(payload json.RawMessage, kind, owner string) map[string]any {
+	return ReplyCardAt(payload, kind, owner, time.Now())
+}
+
+func ReplyCardAt(payload json.RawMessage, kind, owner string, at time.Time) map[string]any {
 	var text string
 	color, title := "blue", "A2A"
 	if json.Unmarshal(payload, &text) != nil {
@@ -71,7 +75,17 @@ func ReplyCard(payload json.RawMessage, kind, owner string) map[string]any {
 	if state == "NEED_INPUT" || state == "DONE_PAUSED" || kind == "alert" {
 		text = "<at id=" + html.EscapeString(owner) + "></at>\n" + text
 	}
-	return Card(title, text, color)
+	card := Card(title, text, color)
+	if !at.IsZero() {
+		body := card["body"].(map[string]any)
+		elements := body["elements"].([]any)
+		elements = append(elements, map[string]string{
+			"tag":     "markdown",
+			"content": "🕒 " + FormatBeijingTime(at),
+		})
+		body["elements"] = elements
+	}
+	return card
 }
 
 func (adapter *Adapter) FlushMessages(ctx context.Context) error {
@@ -94,7 +108,7 @@ func (adapter *Adapter) FlushMessages(ctx context.Context) error {
 		if err := adapter.Store.ReadDB.QueryRowContext(ctx, "SELECT chat_id FROM rooms WHERE room_id=?", item.RoomID).Scan(&chat); err != nil {
 			return err
 		}
-		id, failure := adapter.Bot.send(ctx, chat, item.FeishuUUID, ReplyCard(item.Payload, item.Kind, adapter.Owner))
+		id, failure := adapter.Bot.send(ctx, chat, item.FeishuUUID, ReplyCardAt(item.Payload, item.Kind, adapter.Owner, time.Now()))
 		if err := adapter.Store.Write(ctx, func(transaction *store.Tx) error {
 			state, retry := "sent", int64(0)
 			if failure != nil {
