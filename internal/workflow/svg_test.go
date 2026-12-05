@@ -81,7 +81,7 @@ func TestExternalSpecAndRetryToValidation(t *testing.T) {
 	if err := json.Unmarshal(data, &spec); err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateSpec(&spec); err != nil || MaxParallel(spec) != 3 || len(spec.Nodes) != 29 {
+	if err := ValidateSpec(&spec); err != nil || MaxParallel(spec) != 3 || len(spec.Nodes) != 35 {
 		t.Fatal(spec, err)
 	}
 	if _, err := Template(spec.Template); err == nil {

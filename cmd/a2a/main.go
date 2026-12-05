@@ -183,6 +183,8 @@ func runCtl(ctx context.Context, args []string) error {
 	flags.StringVar(&command.BinDir, "bin-dir", "", "Stage Hub release in versioned binary directory")
 	flags.StringVar(&command.Template, "template", "", "dev-ship, batch-case, quick-fix or none")
 	flags.StringVar(&command.Step, "step", "", "Workflow step ID")
+	flags.StringVar(&command.WorkflowID, "wf", "", "Workflow stage ID (default: current)")
+	flags.BoolVar(&command.Activate, "activate", false, "Atomically activate the next workflow stage")
 	flags.StringVar(&command.Approve, "approve", "", "Atomically approve an initial root gate on activation")
 	spec := flags.String("spec", "", "Workflow spec JSON")
 	flags.StringVar(&command.Room.RoomID, "room", os.Getenv("A2A_ROOM_ID"), "Room ID")
@@ -219,7 +221,7 @@ func runCtl(ctx context.Context, args []string) error {
 	if command.Path == "" && len(flags.Args()) == 1 {
 		command.Path = flags.Args()[0]
 	}
-	if operation == "workflow set" {
+	if operation == "workflow set" || operation == "workflow next" {
 		if *spec != "" {
 			command.Spec = json.RawMessage(*spec)
 		}

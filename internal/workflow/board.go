@@ -57,10 +57,21 @@ func RenderBoard(room model.Room, wf model.Workflow, activeTurns []model.Turn) s
 		phases[turn.TurnID] = turn.Phase
 	}
 	order, _ := TopoOrder(wf.Spec)
-	folded := 0
+	folded, distant := 0, 0
+	hidden := make(map[string]bool)
 	for _, node := range order {
-		if state := wf.State.Nodes[node.ID]; total > 10 && state != nil && state.Status == model.NodeDone {
+		state := wf.State.Nodes[node.ID]
+		if total > 10 && Complete(state) {
 			folded++
+			hidden[node.ID] = true
+		} else if total > 20 && (state == nil || state.Status == model.NodePending) {
+			for _, parent := range node.DependsOn {
+				if !Complete(wf.State.Nodes[parent]) {
+					distant++
+					hidden[node.ID] = true
+					break
+				}
+			}
 		}
 	}
 	if folded > 0 {
@@ -71,7 +82,7 @@ func RenderBoard(room model.Room, wf model.Workflow, activeTurns []model.Turn) s
 		if state == nil {
 			state = &model.WorkflowNodeState{Status: model.NodePending}
 		}
-		if total > 10 && state.Status == model.NodeDone {
+		if hidden[node.ID] {
 			continue
 		}
 		icon, label := "⏳", "待执行"
@@ -114,6 +125,9 @@ func RenderBoard(room model.Room, wf model.Workflow, activeTurns []model.Turn) s
 			fmt.Fprintf(&body, "\n  %s", Truncate(state.LastError, 100))
 		}
 	}
+	if distant > 0 {
+		fmt.Fprintf(&body, "\n\n⏳ 另有 %d 项后续待执行", distant)
+	}
 	return body.String()
 }
 
@@ -123,7 +137,7 @@ func LiveSummary(room model.Room, wf model.Workflow, turns []model.Turn) string 
 	done, total := Progress(wf)
 	running := 0
 	for _, turn := range turns {
-		if turn.RoomID == room.RoomID && turn.WorkflowNodeID != "" && turn.Phase == model.Running {
+		if turn.RoomID == room.RoomID && turn.WorkflowID == wf.WorkflowID && turn.WorkflowNodeID != "" && turn.Phase == model.Running {
 			running++
 		}
 	}
@@ -132,6 +146,7 @@ func LiveSummary(room model.Room, wf model.Workflow, turns []model.Turn) string 
 		text += " · ⏸️ 已手动暂停"
 	}
 	var gates, failed, waiting []string
+	waitingRoles := make(map[string]bool)
 	for _, node := range wf.Spec.Nodes {
 		state := wf.State.Nodes[node.ID]
 		if state == nil {
@@ -143,8 +158,9 @@ func LiveSummary(room model.Room, wf model.Workflow, turns []model.Turn) string 
 		case model.NodeFailed:
 			failed = append(failed, node.ID)
 		}
-		if strings.HasPrefix(state.LastError, "waiting_role:") {
+		if strings.HasPrefix(state.LastError, "waiting_role:") && !waitingRoles[node.Role] {
 			waiting = append(waiting, node.Role)
+			waitingRoles[node.Role] = true
 		}
 	}
 	for _, group := range []struct {
@@ -152,8 +168,35 @@ func LiveSummary(room model.Room, wf model.Workflow, turns []model.Turn) string 
 		steps []string
 	}{{"🙋 待拍板", gates}, {"❌ 失败", failed}, {"⏳ 待角色", waiting}} {
 		if len(group.steps) > 0 {
-			text += " · " + group.label + ": " + strings.Join(group.steps, ", ")
+			text += " · " + group.label + ": " + strings.Join(group.steps[:min(5, len(group.steps))], ", ")
+			if len(group.steps) > 5 {
+				text += fmt.Sprintf(" 等 %d 项", len(group.steps))
+			}
 		}
 	}
 	return text + "\n" + BoardCommands
+}
+
+func StageStrip(stages []model.Workflow) string {
+	var parts []string
+	if len(stages) > 4 {
+		parts = append(parts, fmt.Sprintf("共 %d 阶段", len(stages)))
+		stages = stages[len(stages)-4:]
+	}
+	for _, stage := range stages {
+		icon := "⏳"
+		switch stage.Status {
+		case model.WorkflowDone:
+			icon = "✅"
+		case model.WorkflowActive:
+			icon = "🔄"
+		case model.WorkflowWaitingGate:
+			icon = "🙋"
+		case model.WorkflowFailed:
+			icon = "❌"
+		}
+		done, total := Progress(stage)
+		parts = append(parts, fmt.Sprintf("%s %s(%d/%d)", icon, stage.WorkflowID, done, total))
+	}
+	return strings.Join(parts, " → ")
 }

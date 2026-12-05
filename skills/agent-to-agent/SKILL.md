@@ -52,7 +52,9 @@ description: Coordinate multi-role engineering tasks and persistent Devbox conci
 
 ### 1. Go v2 生产命令（`a2a` 位于 `~/.local/bin/a2a`）
 
-工作流感知版本（Schema 6）默认给 task 创建 `dev-ship` 草稿；自由派单用 `--template none`，concierge 无 DAG。`a2a ctl workflow show|set|activate|approve|retry|skip --room <id>` 用 `--step` 指定步骤；`set` 仅草稿可用。人类批准门，Agent 严禁自批或借 `say "/approve"`、`say "/solved"` 自验收；门不暂停其他分支。挂载模板所需角色，Worker 默认静默，由 DAG 驱动下游，不用 `NEXT_TARGET`。任意工作流节点可发 `NODE_RETRY: <严格上游step> <原因>`；每节点 `max_bounces` 默认 3，独立于 CLI 重试，第四次转紫卡人工拍板，不标祖先失败。生产须独立部署验收，不得因文档更新自行切流。
+工作流感知版本（Schema 8）默认给 task 创建 `dev-ship` 草稿；自由派单用 `--template none`，concierge 无 DAG。每阶段 1–128 节点，每房间最多 16 阶段，单节点 prompt ≤16 KiB、Spec ≤2 MiB。`a2a ctl workflow show|set|activate|approve|retry|skip --room <id>` 用 `--step` 指定步骤、`--wf` 指定阶段，省略为当前；`set` 仅编辑当前草稿。人类批准门，Agent 严禁自批或借 `say "/approve"`、`say "/solved"` 自验收；门不暂停其他分支。挂载模板所需角色，Worker 默认静默，由 DAG 驱动下游，不用 `NEXT_TARGET`，工作流节点禁止 `ctl dispatch`。任意节点可发 `NODE_RETRY: <严格上游step> <原因>`；每节点 max_bounces 默认 3，独立于 CLI 重试，第四次转紫卡人工拍板。生产须独立部署验收，不得因文档更新自行切流。
+
+多阶段用 `workflow list`、`workflow next --wf stage-2 --file stage-2.json [--activate]`、`workflow archive`；next 原子归档 Done/Archived 且无在途 DAG turn 的当前阶段并创建下一阶段，不接受 `--approve`。中间 JSON 标 `checkpoint:true`，完成发青卡并唤醒精确的 `[WORKFLOW_CHECKPOINT]` Coordinator turn，只有该原始 turn 或人类可 next --activate，子轮次无权继承。最终阶段 checkpoint=false，Done 后才允许人类 `[SOLVED]`。归档只读，`/workflow <stage_id>` 可查历史图，置顶仍严格两张并显示阶段条。`scripts/gen_rl_workflow.py --split-stages auto --max-nodes-per-stage 128` 自动按题组拆分且保持 K 路；release 21 题输出 112/123 节点两阶段，explore 21 题为单阶段 107 节点。
 
 任务双置顶：静态 `📌 任务档案`（两行模板/角色 + 结构图）与动态 `📋 实时进度`（状态图 + 进度/命令两行）；无渲染能力时回退文字 DAG。采购出题等业务只放外部 JSON；[三路并发示例](skill-playbooks/rl-case-creator.workflow.json) 冷启动：
 

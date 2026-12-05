@@ -19,24 +19,26 @@ import (
 )
 
 type Command struct {
-	Version   string          `json:"version,omitempty"`
-	Nodes     string          `json:"nodes,omitempty"`
-	Hub       bool            `json:"hub,omitempty"`
-	Force     bool            `json:"force,omitempty"`
-	BinDir    string          `json:"bin_dir,omitempty"`
-	Template  string          `json:"template,omitempty"`
-	Step      string          `json:"step,omitempty"`
-	Approve   string          `json:"approve,omitempty"`
-	Spec      json.RawMessage `json:"spec,omitempty"`
-	Operation string          `json:"operation"`
-	Room      model.Room      `json:"room"`
-	Agent     model.Agent     `json:"agent"`
-	Timer     model.Timer     `json:"timer"`
-	TurnID    string          `json:"turn_id"`
-	MessageID string          `json:"message_id"`
-	Text      string          `json:"text"`
-	Path      string          `json:"path"`
-	Name      string          `json:"name"`
+	WorkflowID string          `json:"workflow_id,omitempty"`
+	Activate   bool            `json:"activate,omitempty"`
+	Version    string          `json:"version,omitempty"`
+	Nodes      string          `json:"nodes,omitempty"`
+	Hub        bool            `json:"hub,omitempty"`
+	Force      bool            `json:"force,omitempty"`
+	BinDir     string          `json:"bin_dir,omitempty"`
+	Template   string          `json:"template,omitempty"`
+	Step       string          `json:"step,omitempty"`
+	Approve    string          `json:"approve,omitempty"`
+	Spec       json.RawMessage `json:"spec,omitempty"`
+	Operation  string          `json:"operation"`
+	Room       model.Room      `json:"room"`
+	Agent      model.Agent     `json:"agent"`
+	Timer      model.Timer     `json:"timer"`
+	TurnID     string          `json:"turn_id"`
+	MessageID  string          `json:"message_id"`
+	Text       string          `json:"text"`
+	Path       string          `json:"path"`
+	Name       string          `json:"name"`
 }
 
 func DefaultAgent(agent model.Agent) model.Agent {
@@ -71,7 +73,7 @@ func DefaultAgent(agent model.Agent) model.Agent {
 func (hub *Hub) admin(writer http.ResponseWriter, request *http.Request) {
 	var command Command
 	writer.Header().Set("Content-Type", "application/json")
-	if err := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1024*1024)).Decode(&command); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 4<<20)).Decode(&command); err != nil {
 		http.Error(writer, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -189,6 +191,20 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 		hub.Reconciler.Wake()
 		return room, err
 	case "dispatch":
+		if command.TurnID != "" {
+			if err := hub.Store.Write(ctx, func(transaction *store.Tx) error {
+				caller, err := transaction.Turn(command.TurnID)
+				if err != nil {
+					return err
+				}
+				if caller.WorkflowNodeID != "" {
+					return errors.New("workflow node turns cannot dispatch; use DAG dependencies or NODE_RETRY")
+				}
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+		}
 		if command.MessageID == "" {
 			command.MessageID = uuid.NewString()
 		}
@@ -321,7 +337,7 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 		return hub.Artifacts.Publish(ctx, command.Path, command.Name, time.Now())
 	case "migrate-v1":
 		return hub.MigrateV1(ctx, command.Path)
-	case "workflow show", "workflow set", "workflow activate", "workflow approve", "workflow retry", "workflow skip":
+	case "workflow show", "workflow set", "workflow activate", "workflow approve", "workflow retry", "workflow skip", "workflow next", "workflow list", "workflow archive":
 		return hub.workflowCommand(ctx, command)
 	case "turn cancel":
 		err := hub.Reconciler.Cancel(ctx, command.Room.RoomID, command.TurnID, command.Agent.RoleID, command.Text)
@@ -353,24 +369,74 @@ func (hub *Hub) workflowCommand(ctx context.Context, command Command) (any, erro
 			return errors.New("workflow commands require a non-closed task room")
 		}
 		action := strings.TrimPrefix(command.Operation, "workflow ")
+		if action == "list" {
+			result, err = transaction.RoomWorkflows(room.RoomID)
+			return err
+		}
+		current, err := transaction.Workflow(room.RoomID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		existing := current
+		if command.WorkflowID != "" {
+			existing, err = transaction.WorkflowByID(room.RoomID, command.WorkflowID)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		newStage := action == "next" || (action == "set" && command.WorkflowID != "" && errors.Is(err, sql.ErrNoRows) && current.WorkflowID != "")
+		if action != "show" && !newStage && existing.WorkflowID != "" && (existing.Archived || existing.WorkflowID != current.WorkflowID) {
+			return errors.New("archived workflows are read-only")
+		}
 		if action == "activate" || action == "approve" {
 			if err := requireHumanApprovalOrigin(transaction, command.TurnID); err != nil {
 				return err
 			}
 		}
-		if action == "set" {
-			existing, err := transaction.Workflow(room.RoomID)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return err
+		if action == "set" || action == "next" {
+			if command.Approve != "" {
+				return errors.New("set/next never accepts --approve")
 			}
-			if existing.State.Activated {
+			if action == "set" && command.Activate {
+				return errors.New("use workflow next for atomic activation")
+			}
+			if !newStage && existing.State.Activated {
 				return errors.New("workflow set is draft-only")
+			}
+			if newStage {
+				if current.WorkflowID == "" || !workflow.ValidID(command.WorkflowID) {
+					return errors.New("next requires an existing stage and a valid new --wf ID")
+				}
+				if existing.WorkflowID != "" {
+					return errors.New("workflow ID already exists")
+				}
+				stages, err := transaction.RoomWorkflows(room.RoomID)
+				if err != nil {
+					return err
+				}
+				if len(stages) >= workflow.MaxWorkflowStages {
+					return errors.New("room requires at most 16 stages")
+				}
+				if current.Status != model.WorkflowDone && !current.Archived {
+					return errors.New("current stage must be done or archived")
+				}
+				if err := requireSettledStage(transaction, current); err != nil {
+					return err
+				}
+				if command.Activate {
+					if err := requireNextActivationOrigin(transaction, current, command.TurnID); err != nil {
+						return err
+					}
+				}
 			}
 			if command.Template != "" && len(command.Spec) != 0 {
 				return errors.New("choose template or spec, not both")
 			}
 			if command.Template == "none" {
-				_, err := transaction.Exec("DELETE FROM workflows WHERE room_id=?", room.RoomID)
+				if newStage || current.Seq > 1 {
+					return errors.New("cannot remove stages from workflow history")
+				}
+				_, err := transaction.Exec("DELETE FROM workflows WHERE room_id=? AND workflow_id=?", room.RoomID, current.WorkflowID)
 				result = "none"
 				return err
 			}
@@ -383,11 +449,43 @@ func (hub *Hub) workflowCommand(ctx context.Context, command Command) (any, erro
 			if err != nil {
 				return err
 			}
+			if command.WorkflowID != "" && !workflow.ValidID(command.WorkflowID) {
+				return errors.New("invalid workflow ID")
+			}
 			wf, err := workflow.New(room.RoomID, spec)
 			if err != nil {
 				return err
 			}
+			if existing.WorkflowID != "" {
+				wf.WorkflowID, wf.Seq = existing.WorkflowID, existing.Seq
+			} else if command.WorkflowID != "" {
+				wf.WorkflowID = command.WorkflowID
+			}
+			if newStage {
+				current.Archived = true
+				if err := transaction.PutWorkflow(current); err != nil {
+					return err
+				}
+				wf.Seq = current.Seq + 1
+				if command.Activate {
+					wf.State.Activated, wf.State.CauseID = true, uuid.NewString()
+				}
+				if err := transaction.InvalidateSolved(room.RoomID); err != nil {
+					return err
+				}
+			}
 			if err := transaction.PutWorkflow(wf); err != nil {
+				return err
+			}
+		} else if action == "archive" {
+			if err != nil {
+				return err
+			}
+			if err := requireSettledStage(transaction, existing); err != nil {
+				return err
+			}
+			existing.Archived = true
+			if err := transaction.PutWorkflow(existing); err != nil {
 				return err
 			}
 		} else if action != "show" {
@@ -395,7 +493,7 @@ func (hub *Hub) workflowCommand(ctx context.Context, command Command) (any, erro
 			if action == "activate" {
 				step = command.Approve
 			}
-			receipt, err := reconciler.WorkflowControl(transaction, room.RoomID, action, step, command.Text)
+			receipt, err := reconciler.WorkflowStageControl(transaction, room.RoomID, command.WorkflowID, action, step, command.Text)
 			if err != nil {
 				return err
 			}
@@ -406,6 +504,9 @@ func (hub *Hub) workflowCommand(ctx context.Context, command Command) (any, erro
 			}
 		}
 		wf, err := transaction.Workflow(room.RoomID)
+		if command.WorkflowID != "" {
+			wf, err = transaction.WorkflowByID(room.RoomID, command.WorkflowID)
+		}
 		result = wf
 		return err
 	})
@@ -413,6 +514,30 @@ func (hub *Hub) workflowCommand(ctx context.Context, command Command) (any, erro
 		hub.Reconciler.Wake()
 	}
 	return result, err
+}
+
+func requireSettledStage(transaction *store.Tx, wf model.Workflow) error {
+	turns, err := transaction.Turns("WHERE room_id=? AND workflow_id=? AND phase IN ('Queued','Running')", wf.RoomID, wf.WorkflowID)
+	if err != nil {
+		return err
+	}
+	if len(turns) != 0 {
+		return errors.New("stage has unsettled turns")
+	}
+	return nil
+}
+
+func requireNextActivationOrigin(transaction *store.Tx, previous model.Workflow, callerTurnID string) error {
+	if err := requireHumanApprovalOrigin(transaction, callerTurnID); err == nil {
+		return nil
+	}
+	caller, err := transaction.Turn(callerTurnID)
+	if err == nil && callerTurnID != "" && callerTurnID == previous.State.CheckpointTurnID &&
+		caller.RoomID == previous.RoomID && caller.RoleID == "coordinator" &&
+		previous.Status == model.WorkflowDone && previous.Spec.Checkpoint {
+		return nil
+	}
+	return errors.New("next --activate requires human origin or the exact persisted checkpoint turn")
 }
 
 func (hub *Hub) restartCommand(ctx context.Context, command Command) (any, error) {

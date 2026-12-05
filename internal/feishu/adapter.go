@@ -24,6 +24,7 @@ import (
 )
 
 type Adapter struct {
+	Images       *Cards
 	AcceptSolved func(context.Context, string, string, string) error
 	Store        *store.Store
 	Bot          *Bot
@@ -42,6 +43,7 @@ type Adapter struct {
 
 func New(database *store.Store, bot *Bot, owner string, wake func()) *Adapter {
 	return &Adapter{Store: database, Bot: bot, Owner: owner, Wake: wake, FFmpeg: "ffmpeg",
+		Images:       NewCards(database, bot),
 		AcceptSolved: (&reconciler.Reconciler{Store: database}).AcceptSolved,
 		catchup:      make(chan struct{}, 1), inbound: make(chan struct{}, 1), outbound: make(chan struct{}, 1)}
 }

@@ -21,7 +21,7 @@ import (
 //go:embed migrations/*.sql
 var migrations embed.FS
 
-const SchemaVersion = 7
+const SchemaVersion = 8
 
 type Store struct {
 	WriteDB *sql.DB
@@ -294,6 +294,9 @@ func (transaction *Tx) InputState(ids []string, state, turnID string) error {
 }
 
 func (transaction *Tx) PutTurn(turn model.Turn) error {
+	if turn.WorkflowNodeID != "" && turn.WorkflowID == "" {
+		turn.WorkflowID = "default"
+	}
 	var request, result any
 	if turn.Request != nil {
 		request = encode(turn.Request)
@@ -301,11 +304,11 @@ func (transaction *Tx) PutTurn(turn model.Turn) error {
 	if turn.Result != nil {
 		result = encode(turn.Result)
 	}
-	_, err := transaction.Exec(`INSERT INTO turns(turn_id,room_id,role_id,phase,reason,cause_id,parent_turn_id,session_epoch,trigger,preemptible,input_ids_json,prompt,created_at,request_json,result_json,workflow_node_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	_, err := transaction.Exec(`INSERT INTO turns(turn_id,room_id,role_id,phase,reason,cause_id,parent_turn_id,session_epoch,trigger,preemptible,input_ids_json,prompt,created_at,request_json,result_json,workflow_node_id,workflow_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(turn_id) DO UPDATE SET phase=excluded.phase,reason=excluded.reason,cause_id=excluded.cause_id,parent_turn_id=excluded.parent_turn_id,input_ids_json=excluded.input_ids_json,
 prompt=excluded.prompt,preemptible=excluded.preemptible,request_json=excluded.request_json,result_json=excluded.result_json`,
 		turn.TurnID, turn.RoomID, turn.RoleID, turn.Phase, turn.Reason, turn.CauseID, turn.ParentTurnID,
-		turn.SessionEpoch, turn.Trigger, turn.Preemptible, encode(turn.InputIDs), turn.Prompt, turn.CreatedAt, request, result, turn.WorkflowNodeID)
+		turn.SessionEpoch, turn.Trigger, turn.Preemptible, encode(turn.InputIDs), turn.Prompt, turn.CreatedAt, request, result, turn.WorkflowNodeID, turn.WorkflowID)
 	return err
 }
 
@@ -313,7 +316,7 @@ func (transaction *Tx) Turns(where string, args ...any) ([]model.Turn, error) {
 	return scanTurns(transaction.Query(turnQuery+where+" ORDER BY created_at,rowid", args...))
 }
 
-const turnQuery = "SELECT turn_id,room_id,role_id,phase,reason,cause_id,parent_turn_id,session_epoch,trigger,preemptible,input_ids_json,prompt,created_at,request_json,result_json,workflow_node_id FROM turns "
+const turnQuery = "SELECT turn_id,room_id,role_id,phase,reason,cause_id,parent_turn_id,session_epoch,trigger,preemptible,input_ids_json,prompt,created_at,request_json,result_json,workflow_node_id,workflow_id FROM turns "
 
 func (store *Store) Turns(ctx context.Context, where string, args ...any) ([]model.Turn, error) {
 	return scanTurns(store.ReadDB.QueryContext(ctx, turnQuery+where+" ORDER BY created_at,rowid", args...))
@@ -331,7 +334,7 @@ func scanTurns(rows *sql.Rows, err error) ([]model.Turn, error) {
 		var request, result sql.NullString
 		if err = rows.Scan(&turn.TurnID, &turn.RoomID, &turn.RoleID, &turn.Phase, &turn.Reason, &turn.CauseID,
 			&turn.ParentTurnID, &turn.SessionEpoch, &turn.Trigger, &turn.Preemptible, &inputs, &turn.Prompt,
-			&turn.CreatedAt, &request, &result, &turn.WorkflowNodeID); err != nil {
+			&turn.CreatedAt, &request, &result, &turn.WorkflowNodeID, &turn.WorkflowID); err != nil {
 			return nil, err
 		}
 		if err = json.Unmarshal([]byte(inputs), &turn.InputIDs); err != nil {

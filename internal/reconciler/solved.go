@@ -2,9 +2,11 @@ package reconciler
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"time"
 
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
 	"github.com/google/uuid"
 )
@@ -23,6 +25,13 @@ func acceptSolved(transaction *store.Tx, roomID, messageID, source string) error
 		return err
 	}
 	if room.Status == "closed" || room.Kind != "task" {
+		return errNoCompletion
+	}
+	current, err := transaction.Workflow(roomID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err == nil && (current.Status != model.WorkflowDone || current.Spec.Checkpoint) {
 		return errNoCompletion
 	}
 	state, err := transaction.SolveState(roomID)

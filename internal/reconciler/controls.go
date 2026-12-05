@@ -2,13 +2,16 @@ package reconciler
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/workflow"
+	"github.com/google/uuid"
 )
 
 const Help = "/help /status /workflow /approve [step] /solved /retry <step> [reason] /skip <step> /cancel <role> [reason] /new /pause /resume /stop /close /worker <message> /worker-<name> <message>"
@@ -66,7 +69,10 @@ func (reconciler *Reconciler) controls(transaction *store.Tx, jobs *[]job) error
 			}
 			action := strings.TrimPrefix(fields[0], "/")
 			if action == "workflow" {
-				action = "show"
+				if err := workflowReceipt(transaction, event, step); err != nil {
+					return err
+				}
+				continue
 			}
 			reply, failure := WorkflowControl(transaction, event.RoomID, action, step, reason)
 			if failure != nil {
@@ -124,6 +130,53 @@ func (reconciler *Reconciler) controls(transaction *store.Tx, jobs *[]job) error
 		}
 	}
 	return nil
+}
+
+func workflowReceipt(transaction *store.Tx, event model.InboxEvent, stageID string) error {
+	room, err := transaction.Room(event.RoomID)
+	if err != nil {
+		return err
+	}
+	reply, svg := "", ""
+	if room.Status == "closed" || room.Kind != "task" {
+		reply = "workflow commands require a non-closed task room"
+	} else if stageID == "list" {
+		stages, err := transaction.RoomWorkflows(event.RoomID)
+		if err != nil {
+			return err
+		}
+		for _, stage := range stages {
+			done, total := workflow.Progress(stage)
+			reply += fmt.Sprintf("%s · %s · %d/%d · archived=%t\n", stage.WorkflowID, stage.Status, done, total, stage.Archived)
+		}
+	} else {
+		wf, err := transaction.Workflow(event.RoomID)
+		if stageID != "" {
+			wf, err = transaction.WorkflowByID(event.RoomID, stageID)
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			reply = "workflow unavailable"
+		} else if err != nil {
+			return err
+		} else {
+			turns, err := transaction.Turns("WHERE room_id=? AND workflow_id=? AND phase IN ('Queued','Running')", wf.RoomID, wf.WorkflowID)
+			if err != nil {
+				return err
+			}
+			reply = "[" + wf.WorkflowID + "]\n" + workflow.RenderBoard(room, wf, turns)
+			svg = workflow.RenderSVG(wf, true, turns, time.Now())
+		}
+	}
+	payload, _ := json.Marshal(reply)
+	meta, _ := json.Marshal(map[string]string{"image_svg": svg})
+	if err := transaction.PutOutbox(model.OutboxItem{
+		OutboxID: uuid.NewString(), RoomID: event.RoomID, Kind: "status_card",
+		FeishuUUID: uuid.NewSHA1(uuid.NameSpaceOID, []byte(event.MessageID+":workflow")).String(),
+		Payload:    payload, Meta: meta, State: "pending",
+	}); err != nil {
+		return err
+	}
+	return transaction.InputState([]string{event.MessageID}, "committed", "")
 }
 
 type ReplyMeta struct {

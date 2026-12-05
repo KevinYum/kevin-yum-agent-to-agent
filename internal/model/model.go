@@ -115,6 +115,7 @@ func (phase Phase) Terminal() bool {
 
 type Turn struct {
 	WorkflowNodeID string   `json:"workflow_node_id"`
+	WorkflowID     string   `json:"workflow_id"`
 	TurnID         string   `json:"turn_id"`
 	RoomID         string   `json:"room_id"`
 	RoleID         string   `json:"role_id"`

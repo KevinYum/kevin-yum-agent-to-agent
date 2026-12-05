@@ -10,7 +10,7 @@ import re
 import sys
 
 
-HUB_MAX_NODES = 32
+HUB_MAX_NODES = 128
 CASE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,15}\Z")
 GOLDEN_RULE = (
     "Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; "
@@ -23,7 +23,7 @@ READONLY = (
 
 
 def generate_workflow(cases: list[str], mode: str = "release", lanes: int = 3) -> dict:
-    """Return a WorkflowSpec; large graphs are contracts for manual dispatch."""
+    """Return a complete WorkflowSpec before optional case-group splitting."""
     if not cases or any(not isinstance(case, str) or not CASE_ID.fullmatch(case) for case in cases):
         raise ValueError("cases must contain 1..N IDs of 1..16 ASCII letters, digits, '_' or '-'")
     if len({case.casefold() for case in cases}) != len(cases):
@@ -86,11 +86,8 @@ def generate_workflow(cases: list[str], mode: str = "release", lanes: int = 3) -
             "rewrites-sha256.json plus independently validated schema 2.0 QC evidence "
             "to Coordinator. Never modify executor worktrees or approve your own drafts. "
             "Coordinator verifies validate_scope_result.py exit=0 before authorizing copy-back. "
-            "Before successful completion, explicitly request this check with "
-            "a2a ctl dispatch --role coordinator --text '<case, stage, snapshot, QC paths; "
-            "verify and record a decision in decisions.md>'. "
-            "The current room is inherited from A2A_ROOM_ID. Wait for the version-bound "
-            "decision before completing this node; DAG completion is not approval. "
+            "Return the case, stage, snapshot and QC paths in your result; the DAG "
+            "schedules Coordinator verification separately. DAG completion is not approval. "
         )
         dependencies = ["plan"]
         if lane in lane_tail:
@@ -110,6 +107,15 @@ def generate_workflow(cases: list[str], mode: str = "release", lanes: int = 3) -
                 retry_to=(previous,), retries=1,
             )
             previous = f"{prefix}_s2r"
+            add(
+                f"{prefix}_s2_decide", f"{case} S2R 总控核验", "coordinator", [previous],
+                context + "Run validate_scope_result.py on the exact S2R snapshot and QC evidence; "
+                "require exit=0 and record the version-bound copy-back decision in decisions.md. "
+                f"On invalid review emit NODE_RETRY: {prefix}_s2r; "
+                f"on source defects emit NODE_RETRY: {prefix}_s12. Never wait in place.",
+                retry_to=(previous, f"{prefix}_s12"), retries=1,
+            )
+            previous = f"{prefix}_s2_decide"
         add(
             f"{prefix}_s3", f"{case} S3 判据与S2锁版", executor, [previous],
             context + (
@@ -128,7 +134,15 @@ def generate_workflow(cases: list[str], mode: str = "release", lanes: int = 3) -
                 retry_to=(previous,), retries=1,
             )
             add(
-                f"{prefix}_s3_lock", f"{case} S3R 定稿回写核验", executor, [f"{prefix}_s3r"],
+                f"{prefix}_s3_decide", f"{case} S3R 总控核验", "coordinator", [f"{prefix}_s3r"],
+                context + "Run validate_scope_result.py on the exact S3R snapshot and QC evidence; "
+                "require exit=0 and record the version-bound copy-back decision in decisions.md. "
+                f"On invalid review emit NODE_RETRY: {prefix}_s3r; "
+                f"on source defects emit NODE_RETRY: {prefix}_s3. Never wait in place.",
+                retry_to=(f"{prefix}_s3r", f"{prefix}_s3"), retries=1,
+            )
+            add(
+                f"{prefix}_s3_lock", f"{case} S3R 定稿回写核验", executor, [f"{prefix}_s3_decide"],
                 context + "After Coordinator approval, copy all S3R rewrites byte-for-byte, "
                 "verify rewrites-sha256.json and run native --validate-case/tests. "
                 "Record the exact snapshot digest for Auditor; no S4 execution yet. "
@@ -143,8 +157,7 @@ def generate_workflow(cases: list[str], mode: str = "release", lanes: int = 3) -
             "and reverse-audit Coordinator decisions against the Golden Rule. "
             "Return per-case PASS/REJECT with snapshot digest (typically 3-5 minutes). "
             "This gate is mandatory even in explore mode and never substitutes for S3R. "
-            "On risk, explicitly notify Coordinator via a2a ctl dispatch --role coordinator "
-            "--text '<case, snapshot, severity, audit path>'; never dispatch to Executor. "
+            "Include case, snapshot, severity and audit path in the result; never dispatch other roles. "
             f"On rejection emit NODE_RETRY: {prefix}_s3. Any later material change invalidates PASS.",
             retry_to=(f"{prefix}_s3",), retries=1,
         )
@@ -171,7 +184,6 @@ def generate_workflow(cases: list[str], mode: str = "release", lanes: int = 3) -
                if mode == "explore" else "Return the complete frozen evidence to independent S5R."),
             retry_to=(f"{prefix}_s4",),
         )
-        lane_tail[lane] = f"{prefix}_s5"
         final = f"{prefix}_s5"
         if mode == "release":
             add(
@@ -185,6 +197,7 @@ def generate_workflow(cases: list[str], mode: str = "release", lanes: int = 3) -
                 retry_to=(final, f"{prefix}_s3"), retries=1, milestone=True,
             )
             final = f"{prefix}_s5r"
+        lane_tail[lane] = final
         final_nodes.append(final)
     add(
         "release" if mode == "release" else "explore_summary",
@@ -206,27 +219,68 @@ def generate_workflow(cases: list[str], mode: str = "release", lanes: int = 3) -
     }
 
 
+def generate_stages(
+    cases: list[str], mode: str = "release", lanes: int = 3,
+    split_stages: str = "auto", max_nodes: int = HUB_MAX_NODES,
+) -> list[dict]:
+    spec = generate_workflow(cases, mode, lanes)
+    if split_stages not in ("auto", "none") or not 1 <= max_nodes <= HUB_MAX_NODES:
+        raise ValueError("split-stages must be auto/none; max-nodes-per-stage must be 1..128")
+    if len(spec["nodes"]) <= max_nodes:
+        return [spec]
+    if split_stages == "none":
+        raise ValueError(f"{len(spec['nodes'])} nodes exceed the stage limit ({max_nodes})")
+    cases_per_stage = (max_nodes - 2) // (11 if mode == "release" else 5)
+    if cases_per_stage < min(lanes, len(cases)):
+        raise ValueError("stage limit is too small to preserve all parallel lanes")
+    count = (len(cases) + cases_per_stage - 1) // cases_per_stage
+    if count > 16:
+        raise ValueError("workflow requires more than 16 stages")
+    size, extra = divmod(len(cases), count)
+    if size < min(lanes, len(cases)):
+        raise ValueError("stage limit cannot preserve all parallel lanes")
+    stages, offset = [], 0
+    for index in range(count):
+        length = size + (index >= count - extra)
+        stage = generate_workflow(cases[offset:offset + length], mode, lanes)
+        stage["checkpoint"] = index < count - 1
+        stages.append(stage)
+        offset += length
+    return stages
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cases", required=True, help="Comma-separated real case IDs")
     parser.add_argument("--mode", choices=("release", "explore"), default="release")
     parser.add_argument("--lanes", type=int, default=3, help="Concurrent executor worktrees (K)")
     parser.add_argument("--out", type=Path, help="Output JSON file; default: stdout")
+    parser.add_argument("--split-stages", choices=("auto", "none"), default="auto")
+    parser.add_argument("--max-nodes-per-stage", type=int, default=HUB_MAX_NODES)
     args = parser.parse_args(argv)
     try:
-        spec = generate_workflow([case.strip() for case in args.cases.split(",")], args.mode, args.lanes)
+        stages = generate_stages(
+            [case.strip() for case in args.cases.split(",")], args.mode, args.lanes,
+            args.split_stages, args.max_nodes_per_stage,
+        )
     except ValueError as error:
         parser.error(str(error))
-    if len(spec["nodes"]) > HUB_MAX_NODES:
-        print(
-            f"Warning: {len(spec['nodes'])} nodes exceed the Hub limit ({HUB_MAX_NODES}); "
-            "use --template none and K-lane dispatch with this graph as the gate contract, "
-            "not workflow set.",
-            file=sys.stderr,
-        )
-    text = json.dumps(spec, ensure_ascii=False, indent=2) + "\n"
+    output = stages[0] if len(stages) == 1 else {
+        "stages": [{"workflow_id": f"stage-{index}", "spec": stage}
+                   for index, stage in enumerate(stages, 1)]
+    }
+    text = json.dumps(output, ensure_ascii=False, indent=2) + "\n"
     if args.out:
-        args.out.write_text(text, encoding="utf-8")
+        if len(stages) == 1 and not args.out.is_dir():
+            args.out.write_text(text, encoding="utf-8")
+        else:
+            directory = args.out.is_dir() or not args.out.suffix
+            if directory:
+                args.out.mkdir(parents=True, exist_ok=True)
+            for index, stage in enumerate(stages, 1):
+                path = (args.out / f"stage-{index}.json" if directory else
+                        args.out.with_name(f"{args.out.stem}-stage-{index}.json"))
+                path.write_text(json.dumps(stage, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     else:
         print(text, end="")
     return 0

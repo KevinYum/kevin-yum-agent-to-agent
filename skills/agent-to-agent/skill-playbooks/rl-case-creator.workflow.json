@@ -38,8 +38,25 @@
       "max_bounces": 3,
       "notify": "silent",
       "human_gate": false,
-      "prompt": "Case 1, lane 1. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only review/round-N/; return reports, rewrites/ and rewrites-sha256.json plus independently validated schema 2.0 QC evidence to Coordinator. Never modify executor worktrees or approve your own drafts. Coordinator verifies validate_scope_result.py exit=0 before authorizing copy-back. Before successful completion, explicitly request this check with a2a ctl dispatch --role coordinator --text '<case, stage, snapshot, QC paths; verify and record a decision in decisions.md>'. The current room is inherited from A2A_ROOM_ID. Wait for the version-bound decision before completing this node; DAG completion is not approval. Perform S2R leakage checks, non-GPT rewriting and question QC. On rejection emit NODE_RETRY: case1_s12 with file-level evidence.",
+      "prompt": "Case 1, lane 1. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only review/round-N/; return reports, rewrites/ and rewrites-sha256.json plus independently validated schema 2.0 QC evidence to Coordinator. Never modify executor worktrees or approve your own drafts. Coordinator verifies validate_scope_result.py exit=0 before authorizing copy-back. Return the case, stage, snapshot and QC paths in your result; the DAG schedules Coordinator verification separately. DAG completion is not approval. Perform S2R leakage checks, non-GPT rewriting and question QC. On rejection emit NODE_RETRY: case1_s12 with file-level evidence.",
       "retry_to": [
+        "case1_s12"
+      ]
+    },
+    {
+      "id": "case1_s2_decide",
+      "title": "1 S2R 总控核验",
+      "role": "coordinator",
+      "depends_on": [
+        "case1_s2r"
+      ],
+      "max_retries": 1,
+      "max_bounces": 3,
+      "notify": "silent",
+      "human_gate": false,
+      "prompt": "Case 1, lane 1. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Run validate_scope_result.py on the exact S2R snapshot and QC evidence; require exit=0 and record the version-bound copy-back decision in decisions.md. On invalid review emit NODE_RETRY: case1_s2r; on source defects emit NODE_RETRY: case1_s12. Never wait in place.",
+      "retry_to": [
+        "case1_s2r",
         "case1_s12"
       ]
     },
@@ -48,7 +65,7 @@
       "title": "1 S3 判据与S2锁版",
       "role": "worker-exec-1",
       "depends_on": [
-        "case1_s2r"
+        "case1_s2_decide"
       ],
       "max_retries": 2,
       "max_bounces": 3,
@@ -67,8 +84,25 @@
       "max_bounces": 3,
       "notify": "silent",
       "human_gate": false,
-      "prompt": "Case 1, lane 1. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only review/round-N/; return reports, rewrites/ and rewrites-sha256.json plus independently validated schema 2.0 QC evidence to Coordinator. Never modify executor worktrees or approve your own drafts. Coordinator verifies validate_scope_result.py exit=0 before authorizing copy-back. Before successful completion, explicitly request this check with a2a ctl dispatch --role coordinator --text '<case, stage, snapshot, QC paths; verify and record a decision in decisions.md>'. The current room is inherited from A2A_ROOM_ID. Wait for the version-bound decision before completing this node; DAG completion is not approval. Perform non-GPT rubric rewriting, rubrics QC and readability review. On rejection emit NODE_RETRY: case1_s3; do not modify S2.",
+      "prompt": "Case 1, lane 1. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only review/round-N/; return reports, rewrites/ and rewrites-sha256.json plus independently validated schema 2.0 QC evidence to Coordinator. Never modify executor worktrees or approve your own drafts. Coordinator verifies validate_scope_result.py exit=0 before authorizing copy-back. Return the case, stage, snapshot and QC paths in your result; the DAG schedules Coordinator verification separately. DAG completion is not approval. Perform non-GPT rubric rewriting, rubrics QC and readability review. On rejection emit NODE_RETRY: case1_s3; do not modify S2.",
       "retry_to": [
+        "case1_s3"
+      ]
+    },
+    {
+      "id": "case1_s3_decide",
+      "title": "1 S3R 总控核验",
+      "role": "coordinator",
+      "depends_on": [
+        "case1_s3r"
+      ],
+      "max_retries": 1,
+      "max_bounces": 3,
+      "notify": "silent",
+      "human_gate": false,
+      "prompt": "Case 1, lane 1. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Run validate_scope_result.py on the exact S3R snapshot and QC evidence; require exit=0 and record the version-bound copy-back decision in decisions.md. On invalid review emit NODE_RETRY: case1_s3r; on source defects emit NODE_RETRY: case1_s3. Never wait in place.",
+      "retry_to": [
+        "case1_s3r",
         "case1_s3"
       ]
     },
@@ -77,7 +111,7 @@
       "title": "1 S3R 定稿回写核验",
       "role": "worker-exec-1",
       "depends_on": [
-        "case1_s3r"
+        "case1_s3_decide"
       ],
       "max_retries": 2,
       "max_bounces": 3,
@@ -99,7 +133,7 @@
       "max_bounces": 3,
       "notify": "silent",
       "human_gate": false,
-      "prompt": "Case 1, lane 1. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only audit/. Independently inspect the actual post-copy-back code/initial state for leakage, defensive false positives, AF-01..AF-08 and reverse-audit Coordinator decisions against the Golden Rule. Return per-case PASS/REJECT with snapshot digest (typically 3-5 minutes). This gate is mandatory even in explore mode and never substitutes for S3R. On risk, explicitly notify Coordinator via a2a ctl dispatch --role coordinator --text '<case, snapshot, severity, audit path>'; never dispatch to Executor. On rejection emit NODE_RETRY: case1_s3. Any later material change invalidates PASS.",
+      "prompt": "Case 1, lane 1. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only audit/. Independently inspect the actual post-copy-back code/initial state for leakage, defensive false positives, AF-01..AF-08 and reverse-audit Coordinator decisions against the Golden Rule. Return per-case PASS/REJECT with snapshot digest (typically 3-5 minutes). This gate is mandatory even in explore mode and never substitutes for S3R. Include case, snapshot, severity and audit path in the result; never dispatch other roles. On rejection emit NODE_RETRY: case1_s3. Any later material change invalidates PASS.",
       "retry_to": [
         "case1_s3"
       ]
@@ -147,7 +181,7 @@
       "max_bounces": 3,
       "notify": "milestone",
       "human_gate": false,
-      "prompt": "Case 1, lane 1. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only review/round-N/; return reports, rewrites/ and rewrites-sha256.json plus independently validated schema 2.0 QC evidence to Coordinator. Never modify executor worktrees or approve your own drafts. Coordinator verifies validate_scope_result.py exit=0 before authorizing copy-back. Before successful completion, explicitly request this check with a2a ctl dispatch --role coordinator --text '<case, stage, snapshot, QC paths; verify and record a decision in decisions.md>'. The current room is inherited from A2A_ROOM_ID. Wait for the version-bound decision before completing this node; DAG completion is not approval. Blind-review all card fields and original reward evidence; apply the business skill's case-level <=5% misjudgment rule and same-version release criteria. Quality-passing high weak-model scores remain in table one with hardening advice; table two is only real defects or pending decisions. Draft catalog updates only in review/. Attribution defects: NODE_RETRY: case1_s5; rubric defects: NODE_RETRY: case1_s3.",
+      "prompt": "Case 1, lane 1. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only review/round-N/; return reports, rewrites/ and rewrites-sha256.json plus independently validated schema 2.0 QC evidence to Coordinator. Never modify executor worktrees or approve your own drafts. Coordinator verifies validate_scope_result.py exit=0 before authorizing copy-back. Return the case, stage, snapshot and QC paths in your result; the DAG schedules Coordinator verification separately. DAG completion is not approval. Blind-review all card fields and original reward evidence; apply the business skill's case-level <=5% misjudgment rule and same-version release criteria. Quality-passing high weak-model scores remain in table one with hardening advice; table two is only real defects or pending decisions. Draft catalog updates only in review/. Attribution defects: NODE_RETRY: case1_s5; rubric defects: NODE_RETRY: case1_s3.",
       "retry_to": [
         "case1_s5",
         "case1_s3"
@@ -177,8 +211,25 @@
       "max_bounces": 3,
       "notify": "silent",
       "human_gate": false,
-      "prompt": "Case 2, lane 2. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only review/round-N/; return reports, rewrites/ and rewrites-sha256.json plus independently validated schema 2.0 QC evidence to Coordinator. Never modify executor worktrees or approve your own drafts. Coordinator verifies validate_scope_result.py exit=0 before authorizing copy-back. Before successful completion, explicitly request this check with a2a ctl dispatch --role coordinator --text '<case, stage, snapshot, QC paths; verify and record a decision in decisions.md>'. The current room is inherited from A2A_ROOM_ID. Wait for the version-bound decision before completing this node; DAG completion is not approval. Perform S2R leakage checks, non-GPT rewriting and question QC. On rejection emit NODE_RETRY: case2_s12 with file-level evidence.",
+      "prompt": "Case 2, lane 2. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only review/round-N/; return reports, rewrites/ and rewrites-sha256.json plus independently validated schema 2.0 QC evidence to Coordinator. Never modify executor worktrees or approve your own drafts. Coordinator verifies validate_scope_result.py exit=0 before authorizing copy-back. Return the case, stage, snapshot and QC paths in your result; the DAG schedules Coordinator verification separately. DAG completion is not approval. Perform S2R leakage checks, non-GPT rewriting and question QC. On rejection emit NODE_RETRY: case2_s12 with file-level evidence.",
       "retry_to": [
+        "case2_s12"
+      ]
+    },
+    {
+      "id": "case2_s2_decide",
+      "title": "2 S2R 总控核验",
+      "role": "coordinator",
+      "depends_on": [
+        "case2_s2r"
+      ],
+      "max_retries": 1,
+      "max_bounces": 3,
+      "notify": "silent",
+      "human_gate": false,
+      "prompt": "Case 2, lane 2. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Run validate_scope_result.py on the exact S2R snapshot and QC evidence; require exit=0 and record the version-bound copy-back decision in decisions.md. On invalid review emit NODE_RETRY: case2_s2r; on source defects emit NODE_RETRY: case2_s12. Never wait in place.",
+      "retry_to": [
+        "case2_s2r",
         "case2_s12"
       ]
     },
@@ -187,7 +238,7 @@
       "title": "2 S3 判据与S2锁版",
       "role": "worker-exec-2",
       "depends_on": [
-        "case2_s2r"
+        "case2_s2_decide"
       ],
       "max_retries": 2,
       "max_bounces": 3,
@@ -206,8 +257,25 @@
       "max_bounces": 3,
       "notify": "silent",
       "human_gate": false,
-      "prompt": "Case 2, lane 2. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only review/round-N/; return reports, rewrites/ and rewrites-sha256.json plus independently validated schema 2.0 QC evidence to Coordinator. Never modify executor worktrees or approve your own drafts. Coordinator verifies validate_scope_result.py exit=0 before authorizing copy-back. Before successful completion, explicitly request this check with a2a ctl dispatch --role coordinator --text '<case, stage, snapshot, QC paths; verify and record a decision in decisions.md>'. The current room is inherited from A2A_ROOM_ID. Wait for the version-bound decision before completing this node; DAG completion is not approval. Perform non-GPT rubric rewriting, rubrics QC and readability review. On rejection emit NODE_RETRY: case2_s3; do not modify S2.",
+      "prompt": "Case 2, lane 2. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only review/round-N/; return reports, rewrites/ and rewrites-sha256.json plus independently validated schema 2.0 QC evidence to Coordinator. Never modify executor worktrees or approve your own drafts. Coordinator verifies validate_scope_result.py exit=0 before authorizing copy-back. Return the case, stage, snapshot and QC paths in your result; the DAG schedules Coordinator verification separately. DAG completion is not approval. Perform non-GPT rubric rewriting, rubrics QC and readability review. On rejection emit NODE_RETRY: case2_s3; do not modify S2.",
       "retry_to": [
+        "case2_s3"
+      ]
+    },
+    {
+      "id": "case2_s3_decide",
+      "title": "2 S3R 总控核验",
+      "role": "coordinator",
+      "depends_on": [
+        "case2_s3r"
+      ],
+      "max_retries": 1,
+      "max_bounces": 3,
+      "notify": "silent",
+      "human_gate": false,
+      "prompt": "Case 2, lane 2. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Run validate_scope_result.py on the exact S3R snapshot and QC evidence; require exit=0 and record the version-bound copy-back decision in decisions.md. On invalid review emit NODE_RETRY: case2_s3r; on source defects emit NODE_RETRY: case2_s3. Never wait in place.",
+      "retry_to": [
+        "case2_s3r",
         "case2_s3"
       ]
     },
@@ -216,7 +284,7 @@
       "title": "2 S3R 定稿回写核验",
       "role": "worker-exec-2",
       "depends_on": [
-        "case2_s3r"
+        "case2_s3_decide"
       ],
       "max_retries": 2,
       "max_bounces": 3,
@@ -238,7 +306,7 @@
       "max_bounces": 3,
       "notify": "silent",
       "human_gate": false,
-      "prompt": "Case 2, lane 2. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only audit/. Independently inspect the actual post-copy-back code/initial state for leakage, defensive false positives, AF-01..AF-08 and reverse-audit Coordinator decisions against the Golden Rule. Return per-case PASS/REJECT with snapshot digest (typically 3-5 minutes). This gate is mandatory even in explore mode and never substitutes for S3R. On risk, explicitly notify Coordinator via a2a ctl dispatch --role coordinator --text '<case, snapshot, severity, audit path>'; never dispatch to Executor. On rejection emit NODE_RETRY: case2_s3. Any later material change invalidates PASS.",
+      "prompt": "Case 2, lane 2. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only audit/. Independently inspect the actual post-copy-back code/initial state for leakage, defensive false positives, AF-01..AF-08 and reverse-audit Coordinator decisions against the Golden Rule. Return per-case PASS/REJECT with snapshot digest (typically 3-5 minutes). This gate is mandatory even in explore mode and never substitutes for S3R. Include case, snapshot, severity and audit path in the result; never dispatch other roles. On rejection emit NODE_RETRY: case2_s3. Any later material change invalidates PASS.",
       "retry_to": [
         "case2_s3"
       ]
@@ -286,7 +354,7 @@
       "max_bounces": 3,
       "notify": "milestone",
       "human_gate": false,
-      "prompt": "Case 2, lane 2. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only review/round-N/; return reports, rewrites/ and rewrites-sha256.json plus independently validated schema 2.0 QC evidence to Coordinator. Never modify executor worktrees or approve your own drafts. Coordinator verifies validate_scope_result.py exit=0 before authorizing copy-back. Before successful completion, explicitly request this check with a2a ctl dispatch --role coordinator --text '<case, stage, snapshot, QC paths; verify and record a decision in decisions.md>'. The current room is inherited from A2A_ROOM_ID. Wait for the version-bound decision before completing this node; DAG completion is not approval. Blind-review all card fields and original reward evidence; apply the business skill's case-level <=5% misjudgment rule and same-version release criteria. Quality-passing high weak-model scores remain in table one with hardening advice; table two is only real defects or pending decisions. Draft catalog updates only in review/. Attribution defects: NODE_RETRY: case2_s5; rubric defects: NODE_RETRY: case2_s3.",
+      "prompt": "Case 2, lane 2. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only review/round-N/; return reports, rewrites/ and rewrites-sha256.json plus independently validated schema 2.0 QC evidence to Coordinator. Never modify executor worktrees or approve your own drafts. Coordinator verifies validate_scope_result.py exit=0 before authorizing copy-back. Return the case, stage, snapshot and QC paths in your result; the DAG schedules Coordinator verification separately. DAG completion is not approval. Blind-review all card fields and original reward evidence; apply the business skill's case-level <=5% misjudgment rule and same-version release criteria. Quality-passing high weak-model scores remain in table one with hardening advice; table two is only real defects or pending decisions. Draft catalog updates only in review/. Attribution defects: NODE_RETRY: case2_s5; rubric defects: NODE_RETRY: case2_s3.",
       "retry_to": [
         "case2_s5",
         "case2_s3"
@@ -316,8 +384,25 @@
       "max_bounces": 3,
       "notify": "silent",
       "human_gate": false,
-      "prompt": "Case 3, lane 3. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only review/round-N/; return reports, rewrites/ and rewrites-sha256.json plus independently validated schema 2.0 QC evidence to Coordinator. Never modify executor worktrees or approve your own drafts. Coordinator verifies validate_scope_result.py exit=0 before authorizing copy-back. Before successful completion, explicitly request this check with a2a ctl dispatch --role coordinator --text '<case, stage, snapshot, QC paths; verify and record a decision in decisions.md>'. The current room is inherited from A2A_ROOM_ID. Wait for the version-bound decision before completing this node; DAG completion is not approval. Perform S2R leakage checks, non-GPT rewriting and question QC. On rejection emit NODE_RETRY: case3_s12 with file-level evidence.",
+      "prompt": "Case 3, lane 3. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only review/round-N/; return reports, rewrites/ and rewrites-sha256.json plus independently validated schema 2.0 QC evidence to Coordinator. Never modify executor worktrees or approve your own drafts. Coordinator verifies validate_scope_result.py exit=0 before authorizing copy-back. Return the case, stage, snapshot and QC paths in your result; the DAG schedules Coordinator verification separately. DAG completion is not approval. Perform S2R leakage checks, non-GPT rewriting and question QC. On rejection emit NODE_RETRY: case3_s12 with file-level evidence.",
       "retry_to": [
+        "case3_s12"
+      ]
+    },
+    {
+      "id": "case3_s2_decide",
+      "title": "3 S2R 总控核验",
+      "role": "coordinator",
+      "depends_on": [
+        "case3_s2r"
+      ],
+      "max_retries": 1,
+      "max_bounces": 3,
+      "notify": "silent",
+      "human_gate": false,
+      "prompt": "Case 3, lane 3. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Run validate_scope_result.py on the exact S2R snapshot and QC evidence; require exit=0 and record the version-bound copy-back decision in decisions.md. On invalid review emit NODE_RETRY: case3_s2r; on source defects emit NODE_RETRY: case3_s12. Never wait in place.",
+      "retry_to": [
+        "case3_s2r",
         "case3_s12"
       ]
     },
@@ -326,7 +411,7 @@
       "title": "3 S3 判据与S2锁版",
       "role": "worker-exec-3",
       "depends_on": [
-        "case3_s2r"
+        "case3_s2_decide"
       ],
       "max_retries": 2,
       "max_bounces": 3,
@@ -345,8 +430,25 @@
       "max_bounces": 3,
       "notify": "silent",
       "human_gate": false,
-      "prompt": "Case 3, lane 3. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only review/round-N/; return reports, rewrites/ and rewrites-sha256.json plus independently validated schema 2.0 QC evidence to Coordinator. Never modify executor worktrees or approve your own drafts. Coordinator verifies validate_scope_result.py exit=0 before authorizing copy-back. Before successful completion, explicitly request this check with a2a ctl dispatch --role coordinator --text '<case, stage, snapshot, QC paths; verify and record a decision in decisions.md>'. The current room is inherited from A2A_ROOM_ID. Wait for the version-bound decision before completing this node; DAG completion is not approval. Perform non-GPT rubric rewriting, rubrics QC and readability review. On rejection emit NODE_RETRY: case3_s3; do not modify S2.",
+      "prompt": "Case 3, lane 3. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only review/round-N/; return reports, rewrites/ and rewrites-sha256.json plus independently validated schema 2.0 QC evidence to Coordinator. Never modify executor worktrees or approve your own drafts. Coordinator verifies validate_scope_result.py exit=0 before authorizing copy-back. Return the case, stage, snapshot and QC paths in your result; the DAG schedules Coordinator verification separately. DAG completion is not approval. Perform non-GPT rubric rewriting, rubrics QC and readability review. On rejection emit NODE_RETRY: case3_s3; do not modify S2.",
       "retry_to": [
+        "case3_s3"
+      ]
+    },
+    {
+      "id": "case3_s3_decide",
+      "title": "3 S3R 总控核验",
+      "role": "coordinator",
+      "depends_on": [
+        "case3_s3r"
+      ],
+      "max_retries": 1,
+      "max_bounces": 3,
+      "notify": "silent",
+      "human_gate": false,
+      "prompt": "Case 3, lane 3. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Run validate_scope_result.py on the exact S3R snapshot and QC evidence; require exit=0 and record the version-bound copy-back decision in decisions.md. On invalid review emit NODE_RETRY: case3_s3r; on source defects emit NODE_RETRY: case3_s3. Never wait in place.",
+      "retry_to": [
+        "case3_s3r",
         "case3_s3"
       ]
     },
@@ -355,7 +457,7 @@
       "title": "3 S3R 定稿回写核验",
       "role": "worker-exec-3",
       "depends_on": [
-        "case3_s3r"
+        "case3_s3_decide"
       ],
       "max_retries": 2,
       "max_bounces": 3,
@@ -377,7 +479,7 @@
       "max_bounces": 3,
       "notify": "silent",
       "human_gate": false,
-      "prompt": "Case 3, lane 3. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only audit/. Independently inspect the actual post-copy-back code/initial state for leakage, defensive false positives, AF-01..AF-08 and reverse-audit Coordinator decisions against the Golden Rule. Return per-case PASS/REJECT with snapshot digest (typically 3-5 minutes). This gate is mandatory even in explore mode and never substitutes for S3R. On risk, explicitly notify Coordinator via a2a ctl dispatch --role coordinator --text '<case, snapshot, severity, audit path>'; never dispatch to Executor. On rejection emit NODE_RETRY: case3_s3. Any later material change invalidates PASS.",
+      "prompt": "Case 3, lane 3. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only audit/. Independently inspect the actual post-copy-back code/initial state for leakage, defensive false positives, AF-01..AF-08 and reverse-audit Coordinator decisions against the Golden Rule. Return per-case PASS/REJECT with snapshot digest (typically 3-5 minutes). This gate is mandatory even in explore mode and never substitutes for S3R. Include case, snapshot, severity and audit path in the result; never dispatch other roles. On rejection emit NODE_RETRY: case3_s3. Any later material change invalidates PASS.",
       "retry_to": [
         "case3_s3"
       ]
@@ -425,7 +527,7 @@
       "max_bounces": 3,
       "notify": "milestone",
       "human_gate": false,
-      "prompt": "Case 3, lane 3. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only review/round-N/; return reports, rewrites/ and rewrites-sha256.json plus independently validated schema 2.0 QC evidence to Coordinator. Never modify executor worktrees or approve your own drafts. Coordinator verifies validate_scope_result.py exit=0 before authorizing copy-back. Before successful completion, explicitly request this check with a2a ctl dispatch --role coordinator --text '<case, stage, snapshot, QC paths; verify and record a decision in decisions.md>'. The current room is inherited from A2A_ROOM_ID. Wait for the version-bound decision before completing this node; DAG completion is not approval. Blind-review all card fields and original reward evidence; apply the business skill's case-level <=5% misjudgment rule and same-version release criteria. Quality-passing high weak-model scores remain in table one with hardening advice; table two is only real defects or pending decisions. Draft catalog updates only in review/. Attribution defects: NODE_RETRY: case3_s5; rubric defects: NODE_RETRY: case3_s3.",
+      "prompt": "Case 3, lane 3. Never set rubric-count, type-ratio, pass/fail-count or add/delete quotas; derive atomic checks only from real business requirements. Read all worktrees without writes; use PYTHONDONTWRITEBYTECODE=1 python3 -B and keep caches and outputs in your own write scope. Write only review/round-N/; return reports, rewrites/ and rewrites-sha256.json plus independently validated schema 2.0 QC evidence to Coordinator. Never modify executor worktrees or approve your own drafts. Coordinator verifies validate_scope_result.py exit=0 before authorizing copy-back. Return the case, stage, snapshot and QC paths in your result; the DAG schedules Coordinator verification separately. DAG completion is not approval. Blind-review all card fields and original reward evidence; apply the business skill's case-level <=5% misjudgment rule and same-version release criteria. Quality-passing high weak-model scores remain in table one with hardening advice; table two is only real defects or pending decisions. Draft catalog updates only in review/. Attribution defects: NODE_RETRY: case3_s5; rubric defects: NODE_RETRY: case3_s3.",
       "retry_to": [
         "case3_s5",
         "case3_s3"

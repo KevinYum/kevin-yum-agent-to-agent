@@ -159,7 +159,7 @@ func TestWorkflowDevShipGatesSilentHandoffAndRetries(t *testing.T) {
 	}
 	harness.tick()
 	wf = harness.workflow()
-	if len([]rune(wf.State.Nodes["implement"].LastSummary)) != 2000 {
+	if len([]rune(wf.State.Nodes["implement"].LastSummary)) != 1000 {
 		t.Fatal("summary not bounded")
 	}
 	harness.write(func(transaction *store.Tx) error {
@@ -181,8 +181,9 @@ func TestWorkflowDevShipGatesSilentHandoffAndRetries(t *testing.T) {
 	if err := harness.command("approve", "verify"); err != nil {
 		t.Fatal(err)
 	}
-	if harness.workflow().Status != model.WorkflowDone || len(harness.outbox("reply")) != 2 {
-		t.Fatal("approval duplicated completion card")
+	if harness.workflow().Status != model.WorkflowDone || len(harness.outbox("reply")) != 3 ||
+		!strings.Contains(string(harness.outbox("reply")[2].Meta), "image_svg") {
+		t.Fatal("approval did not preserve final stage diagram")
 	}
 	harness.write(func(transaction *store.Tx) error {
 		var jobs []job
@@ -513,7 +514,7 @@ func TestWorkflowMilestoneDoneNeedInputAndSafetyFuse(t *testing.T) {
 					if err != nil {
 						return err
 					}
-					for index := range workflowSafetyBudget {
+					for index := range workflowSafetyBudget(len(wf.Spec.Nodes)) {
 						if err := transaction.PutTurn(model.Turn{TurnID: fmt.Sprint(index), RoomID: "room", RoleID: "worker-coder",
 							Trigger: "dispatch", Phase: model.Succeeded, CauseID: wf.State.CauseID}); err != nil {
 							return err

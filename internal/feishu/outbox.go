@@ -35,6 +35,7 @@ func ReplyCardAt(payload json.RawMessage, kind, owner string, at time.Time) map[
 }
 
 type CardContext struct {
+	ImageKey string
 	RoomKind string
 	RoomSlug string
 	Owner    string
@@ -125,7 +126,7 @@ func ReplyCardWithContext(payload json.RawMessage, kind string, context CardCont
 	if mention && context.Owner != "" {
 		text = "<at id=" + html.EscapeString(context.Owner) + "></at>\n" + text
 	}
-	card := Card(title, text, color)
+	card := CardWithImage(title, text, color, context.ImageKey)
 	if !context.At.IsZero() {
 		body := card["body"].(map[string]any)
 		elements := body["elements"].([]any)
@@ -158,8 +159,20 @@ func (adapter *Adapter) FlushMessages(ctx context.Context) error {
 		if err := adapter.Store.ReadDB.QueryRowContext(ctx, "SELECT chat_id,kind,slug FROM rooms WHERE room_id=?", item.RoomID).Scan(&chat, &roomKind, &slug); err != nil {
 			return err
 		}
+		var image struct {
+			SVG      string `json:"image_svg"`
+			Key      string `json:"img_key"`
+			Fallback string `json:"image_fallback"`
+		}
+		_ = json.Unmarshal(item.Meta, &image)
+		if image.Key == "" && adapter.Images != nil {
+			image.Key = adapter.Images.imageKey(ctx, image.SVG)
+		}
+		if image.Key == "" && image.Fallback != "" {
+			item.Payload, _ = json.Marshal(image.Fallback)
+		}
 		id, failure := adapter.Bot.send(ctx, chat, item.FeishuUUID, ReplyCardWithContext(item.Payload, item.Kind,
-			CardContext{RoomKind: roomKind, RoomSlug: slug, Owner: adapter.Owner, Meta: item.Meta, At: time.Now()}))
+			CardContext{RoomKind: roomKind, RoomSlug: slug, Owner: adapter.Owner, Meta: item.Meta, ImageKey: image.Key, At: time.Now()}))
 		checkCompletion := false
 		if err := adapter.Store.Write(ctx, func(transaction *store.Tx) error {
 			state, retry := "sent", int64(0)

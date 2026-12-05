@@ -43,8 +43,21 @@ func RenderSVG(wf model.Workflow, live bool, turns []model.Turn, now time.Time) 
 	if len(layers) == 0 {
 		return ""
 	}
-	const boxWidth, boxHeight, gapX, gapY = 236, 56, 36, 44
-	width := max(580, MaxParallel(wf.Spec)*(boxWidth+gapX)-gapX+88)
+	boxWidth, boxHeight, gapX, gapY, titleLimit := 236, 56, 36, 44, 16
+	if len(wf.Spec.Nodes) > 32 {
+		boxWidth, boxHeight, gapX, gapY, titleLimit = 204, 46, 20, 24, 12
+	}
+	const maxColsPerRow = 8
+	var rows [][]model.WorkflowNode
+	for _, layer := range layers {
+		for len(layer) > 0 {
+			count := min(len(layer), maxColsPerRow)
+			rows = append(rows, layer[:count])
+			layer = layer[count:]
+		}
+	}
+	layers = rows
+	width := max(580, min(maxColsPerRow, MaxParallel(wf.Spec))*(boxWidth+gapX)-gapX+88)
 	height := 32 + len(layers)*(boxHeight+gapY) - gapY + 36
 	type point struct{ left, top int }
 	positions := make(map[string]point)
@@ -67,8 +80,14 @@ func RenderSVG(wf model.Workflow, live bool, turns []model.Turn, now time.Time) 
 		target := positions[node.ID]
 		for _, parent := range node.DependsOn {
 			source := positions[parent]
-			fmt.Fprintf(&svg, `<path class="edge" d="M%d %dV%dH%dV%d"/>`, source.left+boxWidth/2, source.top+boxHeight,
-				target.top-gapY/2, target.left+boxWidth/2, target.top-2)
+			if target.top-source.top > boxHeight+gapY {
+				fmt.Fprintf(&svg, `<path class="edge" d="M%d %dV%dH%dV%dH%dV%d"/>`,
+					source.left+boxWidth/2, source.top+boxHeight, source.top+boxHeight+gapY/2,
+					source.left+boxWidth+gapX/2, target.top-gapY/2, target.left+boxWidth/2, target.top-2)
+			} else {
+				fmt.Fprintf(&svg, `<path class="edge" d="M%d %dV%dH%dV%d"/>`, source.left+boxWidth/2, source.top+boxHeight,
+					target.top-gapY/2, target.left+boxWidth/2, target.top-2)
+			}
 		}
 		for index, parent := range node.RetryTo {
 			source := positions[parent]
@@ -134,13 +153,15 @@ func RenderSVG(wf model.Workflow, live bool, turns []model.Turn, now time.Time) 
 			title = node.ID
 		}
 		label := icon + node.ID
-		if title != node.ID {
-			label += " · " + Truncate(title, 16)
+		if len(wf.Spec.Nodes) > 32 {
+			label = icon + Truncate(title, titleLimit)
+		} else if title != node.ID {
+			label += " · " + Truncate(title, titleLimit)
 		}
 		fmt.Fprintf(&svg, `<g id="%s"><rect x="%d" y="%d" width="%d" height="%d" rx="8" fill="%s" stroke="%s" stroke-width="1.5"/><text x="%d" y="%d" text-anchor="middle" class="head">%s</text><text x="%d" y="%d" text-anchor="middle" class="meta">%s</text></g>`,
 			html.EscapeString(node.ID), position.left, position.top, boxWidth, boxHeight, fill, stroke,
-			position.left+boxWidth/2, position.top+23, html.EscapeString(label),
-			position.left+boxWidth/2, position.top+42, html.EscapeString(metadata))
+			position.left+boxWidth/2, position.top+boxHeight/2-5, html.EscapeString(label),
+			position.left+boxWidth/2, position.top+boxHeight-10, html.EscapeString(metadata))
 	}
 	svg.WriteString("</svg>\n")
 	return svg.String()

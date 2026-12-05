@@ -14,7 +14,7 @@ func TestValidationAndTopology(t *testing.T) {
 		edit func(*model.WorkflowSpec)
 	}{
 		{"empty", func(spec *model.WorkflowSpec) { spec.Nodes = nil }},
-		{"too_many", func(spec *model.WorkflowSpec) { spec.Nodes = make([]model.WorkflowNode, 33) }},
+		{"too_many", func(spec *model.WorkflowSpec) { spec.Nodes = make([]model.WorkflowNode, 129) }},
 		{"id", func(spec *model.WorkflowSpec) { spec.Nodes[0].ID = "Bad" }},
 		{"duplicate", func(spec *model.WorkflowSpec) { spec.Nodes[1].ID = "design" }},
 		{"cycle", func(spec *model.WorkflowSpec) { spec.Nodes[0].DependsOn = []string{"verify"} }},

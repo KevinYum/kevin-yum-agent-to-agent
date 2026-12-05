@@ -31,7 +31,7 @@ Hub 配置文件要求仅本人可读（`0600`），示意如下；密钥占位�
 
 ## CLI
 
-Schema 6 任务 DAG、`--template`、`ctl workflow`、七类语义卡片与隔离试验见 [RFC-002 操作说明](workflow-v2.md)。以下自由派单命令仍可用于临时轮次；新任务的默认 DAG 在人类批准前保持草稿。
+Schema 8 的 128 节点顺序多阶段 DAG、`ctl workflow next|list|archive --wf`、双置顶与历史阶段图见 [工作流操作说明](workflow-v2.md)。以下自由派单命令仍可用于临时轮次，但工作流节点禁止 dispatch 绕过依赖；新任务默认 DAG 在人类批准前保持草稿。
 
 全局 `--socket` 放在 `ctl` 后、具体命令前；其余参数放在命令后：
 
@@ -114,6 +114,7 @@ a2a-guardian ensure --bin-dir /private/node-bin --socket /private/node/guardian.
 - Schema 7 请求级探针需 Node 声明 `health_req_v1`；旧 Node 保持连接但显示 `待升级 node 探针`，旧 turn 数据只在 24h 独立标注，不混入实时分母。Hub 按累积计数 MAX 幂等合并，`compat_min=7`，不可回退到 Schema 6 写入器。仅在用户批准部署时迁移生产库及切换 Hub/Node，隔离验收须以只读连接一致性备份生产库，在 `/tmp/test-mig-v7.db` 副本迁移、检查完整性后删除；禁止启动第二个生产 Hub 或修改生产置顶卡。
 - Guardian 每秒采样本地 liveness，30 秒启动窗口；通过检查后连续 3 次失败才重启，连续健康 60 秒清零失败计数，默认 10 分钟晋升 `last_good`（`--probation` 可配置）。晋升之前崩溃始终回滚，不因首个探针成功解除保护。Hub stderr 同时进入 `<bin-dir>/hub.stderr.log` 和告警尾部；Webhook 遵循默认代理和 `NO_PROXY`。二进制目录使用 `a2a-<version>` 和 `current` / `last_good` 软链。WS 断连只告警，不重启 Hub；无限重试退避上限 300 秒。
 - schema v3 仅新增 Agent `provider` 列，保留 v1 `codex_provider` 并传入 Codex CLI，`compat_min=1`；迁移前沿用 Phase 1A 的 `VACUUM INTO` 一致性备份。
+- Schema 8 只追加 `008.sql`，旧阶段迁为 default/seq=1，`compat_min=8`。回退到旧 Hub 前须经授权停写、恢复相应迁移前 `a2a.db.pre-*`（连同正确处理 WAL/SHM），再启动匹配的旧二进制；不得降低 compat_min 强行复用多阶段库。恢复备份会丢失之后的进度，先另存当前库。生产迁移 dry-run 仅通过只读一致性备份到 `/tmp/a2a-008-dryrun.db`，副本迁移后检查 integrity/FK 与关键房间并删除，不重启生产服务。
 
 ## 离线验收
 
