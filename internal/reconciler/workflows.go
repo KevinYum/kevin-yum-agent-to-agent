@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
@@ -84,6 +85,9 @@ func WorkflowStageControl(transaction *store.Tx, roomID, workflowID, action, ste
 	}
 	if wf.Archived || wf.WorkflowID != currentID {
 		return "", errors.New("archived workflows are read-only")
+	}
+	if action == "approve" && wf.State.PendingRevision != nil {
+		return approveRevision(transaction, wf)
 	}
 	previousStatus := workflow.DeriveStatus(wf.Spec, wf.State)
 	approvedGate := false
@@ -204,6 +208,11 @@ func (reconciler *Reconciler) reconcileWorkflows(transaction *store.Tx, jobs *[]
 		if wf.Archived || wf.WorkflowID != current.WorkflowID {
 			continue
 		}
+		if !wf.State.Activated && time.Since(time.UnixMilli(wf.UpdatedAt)) >= 10*time.Minute {
+			if err := DraftNotice(transaction, wf, true); err != nil {
+				return err
+			}
+		}
 		for _, node := range wf.Spec.Nodes {
 			state := wf.State.Nodes[node.ID]
 			if state.Status != model.NodeRunning {
@@ -277,6 +286,9 @@ func (reconciler *Reconciler) reconcileWorkflows(transaction *store.Tx, jobs *[]
 		dirty := false
 		for _, node := range order {
 			state := wf.State.Nodes[node.ID]
+			if pending := wf.State.PendingRevision; pending != nil && slices.Contains(pending.HeldNodes, node.ID) {
+				continue
+			}
 			ready := state.Status == model.NodePending
 			for _, parent := range node.DependsOn {
 				ready = ready && workflow.Complete(wf.State.Nodes[parent])
@@ -451,7 +463,7 @@ func (reconciler *Reconciler) settleWorkflowTurn(transaction *store.Tx, turn mod
 		cardKind := ""
 		if node.HumanGate || meta.State == "NEED_INPUT" {
 			state.Status, cardKind = model.NodeWaitingGate, "gate"
-			if terminal && meta.State != "NEED_INPUT" && !wf.Spec.Checkpoint {
+			if terminal && meta.State != "NEED_INPUT" && !wf.Spec.Checkpoint && wf.State.PendingRevision == nil {
 				cardKind = "done"
 			}
 		} else {
@@ -540,6 +552,9 @@ func enqueueWorkflowCheckpoint(transaction *store.Tx, wf *model.Workflow) error 
 }
 
 func completeWorkflow(transaction *store.Tx, wf *model.Workflow, turn model.Turn) error {
+	if wf.State.PendingRevision != nil {
+		return nil
+	}
 	room, err := transaction.Room(wf.RoomID)
 	if err != nil {
 		return err

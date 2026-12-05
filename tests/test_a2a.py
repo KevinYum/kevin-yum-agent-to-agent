@@ -127,6 +127,10 @@ class TestA2ABotmux(unittest.TestCase):
             core.init_task_files_locally(tdir, manifest)
             detail = core.ensure_decision_detail(manifest, "Run unit tests")
             self.assertIn("反过度防御提醒", detail)
+            self.assertIn("Codex 双重硬闸门", detail)
+            self.assertIn("强制说人话", detail)
+            self.assertIn("现象、影响、体验变化", detail)
+            self.assertEqual(core.ensure_decision_detail(manifest, detail), detail)
             core.append_decision_row(tdir / "decisions.md", "D-001", "Init", detail)
 
             # Rename folder manually -> resolve by task_id and chat_id still works

@@ -59,8 +59,9 @@ func seed(t *testing.T, config Config) {
 	}
 	defer control.Close()
 	if _, err := control.Execute(context.Background(), Command{Operation: "room create",
-		Room:  model.Room{RoomID: "room", Slug: "room", ChatID: "chat"},
-		Agent: model.Agent{Node: "boe-cn", Runner: "agy", Workdir: config.Root}}); err != nil {
+		Template: "none",
+		Room:     model.Room{RoomID: "room", Slug: "room", ChatID: "chat"},
+		Agent:    model.Agent{Node: "boe-cn", Runner: "agy", Workdir: config.Root}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := control.Execute(context.Background(), Command{Operation: "role attach", Room: model.Room{RoomID: "room"},
@@ -427,7 +428,7 @@ func TestCoordinatorWorkerRoundTrip(t *testing.T) {
 				defer cancel()
 				for _, command := range []Command{
 					{Operation: "room create", Room: model.Room{RoomID: "room", Slug: "roundtrip", ChatID: "chat"},
-						Agent: model.Agent{Node: "mac", Workdir: config.Root}},
+						Template: "none", Agent: model.Agent{Node: "mac", Workdir: config.Root}},
 					{Operation: "role attach", Room: model.Room{RoomID: "room"},
 						Agent: model.Agent{RoleID: "worker-1", Node: "mac", Runner: "agy", Workdir: config.Root, Readonly: true}},
 				} {
@@ -665,6 +666,14 @@ func TestSayToCoordinatorIgnoresInheritedCallingTurn(t *testing.T) {
 				t.Fatal("say bypassed normal ingest", target, source, err)
 			}
 		}
+	}
+	relays, err := control.Store.Turns(ctx, "WHERE room_id='other' AND trigger='human'")
+	if err != nil || len(relays) != 1 {
+		t.Fatal(relays, err)
+	}
+	if _, err := control.Execute(ctx, Command{Operation: "workflow activate", Room: model.Room{RoomID: "other"},
+		TurnID: relays[0].TurnID}); err == nil || !strings.Contains(err.Error(), "CLI relays cannot approve") {
+		t.Fatal("cross-room say acquired human approval authority", err)
 	}
 	id, err := control.Execute(ctx, Command{Operation: "say", Room: model.Room{RoomID: "room"},
 		Agent: model.Agent{RoleID: "worker"}, TurnID: parents[0].TurnID, Text: "explicit worker"})

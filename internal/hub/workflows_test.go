@@ -52,7 +52,10 @@ func TestWorkflowNextAfterNonCheckpointCompletion(t *testing.T) {
 					return err
 				}
 				if origin != "" {
-					return transaction.PutTurn(model.Turn{TurnID: origin, RoomID: room.RoomID, RoleID: "coordinator", Trigger: "human", Phase: model.Succeeded})
+					if _, err := transaction.InsertInbox(model.InboxEvent{MessageID: origin, RoomID: room.RoomID, Source: "human"}); err != nil {
+						return err
+					}
+					return transaction.PutTurn(model.Turn{TurnID: origin, RoomID: room.RoomID, RoleID: "coordinator", Trigger: "human", Phase: model.Succeeded, InputIDs: []string{origin}})
 				}
 				return nil
 			}); err != nil {
@@ -131,7 +134,10 @@ func TestWorkflowAdminDefaultsDraftEditingAndApprovalOrigins(t *testing.T) {
 		{"workflow", "dispatch", "root"}, {"callback", "dispatch_result", ""}, {"timer", "timer", ""}, {"dispatch", "dispatch", ""}, {"human-workflow", "human", "root"}, {"human", "human", ""},
 	} {
 		err := control.Store.Write(ctx, func(transaction *store.Tx) error {
-			return transaction.PutTurn(model.Turn{TurnID: test.id, RoomID: "task", RoleID: "coordinator", Trigger: test.trigger, Phase: model.Succeeded, WorkflowNodeID: test.step})
+			if _, err := transaction.InsertInbox(model.InboxEvent{MessageID: test.id, RoomID: "task", Source: "human"}); err != nil {
+				return err
+			}
+			return transaction.PutTurn(model.Turn{TurnID: test.id, RoomID: "task", RoleID: "coordinator", Trigger: test.trigger, Phase: model.Succeeded, WorkflowNodeID: test.step, InputIDs: []string{test.id}})
 		})
 		if err != nil {
 			t.Fatal(err)

@@ -2,6 +2,7 @@ package reconciler
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -201,6 +202,7 @@ func (reconciler *Reconciler) Run(ctx context.Context) error {
 		states := reconciler.Broker.States()
 		var decisions []job
 		restartReady := false
+		var rejected error
 		err := reconciler.Store.Write(ctx, func(transaction *store.Tx) error {
 			for name, status := range states {
 				old, exists := previous[name]
@@ -211,7 +213,11 @@ func (reconciler *Reconciler) Run(ctx context.Context) error {
 				}
 			}
 			if err := reconciler.apply(transaction, input, &decisions); err != nil {
-				return err
+				if input.kind != "dispatch" || !errors.Is(err, errWorkflowDispatch) {
+					return err
+				}
+				// Keep the draft reminder while returning the rejection to the caller.
+				rejected = err
 			}
 			if err := reconciler.reconcile(transaction, states, &decisions); err != nil {
 				return err
@@ -249,6 +255,9 @@ func (reconciler *Reconciler) Run(ctx context.Context) error {
 			}
 		}
 		if input.reply != nil {
+			if err == nil {
+				err = rejected
+			}
 			input.reply <- err
 		} else if err != nil {
 			return err
@@ -597,6 +606,8 @@ func (reconciler *Reconciler) automatic(transaction *store.Tx, turn model.Turn) 
 	return transaction.PutTurn(turn)
 }
 
+var errWorkflowDispatch = errors.New("workflow dispatch blocked")
+
 func (reconciler *Reconciler) dispatch(transaction *store.Tx, turn model.Turn) error {
 	if turn.Trigger != "dispatch" || turn.CauseID == "" || turn.TurnID == "" {
 		return errors.New("dispatch requires turn_id, cause_id and trigger=dispatch")
@@ -629,12 +640,29 @@ func (reconciler *Reconciler) dispatch(transaction *store.Tx, turn model.Turn) e
 			return errors.New("dispatch must stay in the originating room")
 		}
 		if parent.WorkflowNodeID != "" {
-			return errors.New("workflow node turns cannot dispatch ad-hoc worker turns; use NODE_RETRY or TASK_STATE: NEED_INPUT")
+			return fmt.Errorf("%w: workflow node turns cannot dispatch ad-hoc worker turns; use NODE_RETRY or TASK_STATE: NEED_INPUT", errWorkflowDispatch)
 		}
 		if parent.RoleID == "coordinator" && agent.RoleType == "coordinator" {
 			return errors.New("coordinator cannot dispatch to itself")
 		}
 		turn.CauseID = parent.CauseID
+	}
+	wf, err := transaction.Workflow(turn.RoomID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err == nil && agent.RoleType != "coordinator" && !agent.Readonly {
+		hint := "use workflow revise and await /approve"
+		switch {
+		case wf.Archived || wf.Status == model.WorkflowDone:
+			hint = "use workflow next"
+		case wf.Status == model.WorkflowDraft:
+			hint = "await /approve to activate the draft"
+			if err := DraftNotice(transaction, wf, true); err != nil {
+				return err
+			}
+		}
+		return fmt.Errorf("%w: writable worker %s must run through the DAG; %s", errWorkflowDispatch, agent.RoleID, hint)
 	}
 	turn.Phase, turn.SessionEpoch, turn.CreatedAt = model.Queued, agent.SessionEpoch, time.Now().UnixMilli()
 	turn.Preemptible = false
@@ -804,7 +832,14 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 					CauseID: turn.CauseID, ParentTurnID: turn.TurnID, Trigger: "dispatch",
 					Prompt: body}
 				if err := reconciler.dispatch(transaction, child); err != nil {
-					return err
+					if !errors.Is(err, errWorkflowDispatch) {
+						return err
+					}
+					if err := notice(transaction, turn.RoomID, turn.TurnID, "status_card", "dispatch:"+role,
+						fmt.Sprintf("未派发给 %s：%s", role, err)); err != nil {
+						return err
+					}
+					continue
 				}
 				if _, err := transaction.Turn(child.TurnID); err == nil {
 					dispatched = append(dispatched, role)
@@ -978,10 +1013,38 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 				}
 				if agent.RoleType == "coordinator" {
 					turn.Request.TimeoutSeconds = 900
-					if agent.SessionID == "" {
-						turn.Request.Prompt = coordinatorGuide + "\n\n" + turn.Prompt
+					state, err := workflowStatePrompt(transaction, turn.RoomID)
+					if err != nil {
+						return err
+					}
+					turn.Request.Prompt = state + turn.Request.Prompt
+				}
+				guide := ""
+				if agent.RoleType == "coordinator" {
+					guide = coordinatorGuide
+				}
+				if agent.Runner == "codex" {
+					if guide != "" {
+						guide += "\n\n"
+					}
+					guide += codexGuardrail
+				}
+				hash := sha256.Sum256([]byte(guide))
+				guideHash := fmt.Sprintf("%x", hash[:8])
+				key := "guide_hash:" + turn.RoomID + ":" + agent.RoleID
+				previous, err := transaction.Meta(key)
+				if err != nil {
+					return err
+				}
+				if agent.SessionID == "" || previous != guideHash {
+					if guide != "" {
+						turn.Request.Prompt = guide + "\n\n" + turn.Request.Prompt
+					}
+					if err := transaction.SetMeta(key, guideHash); err != nil {
+						return err
 					}
 				}
+				turn.Request.Prompt = workflow.TruncateBytes(turn.Request.Prompt, workflowPromptBudget)
 				*jobs = append(*jobs, job{kind: model.StartTurn, start: *turn.Request})
 				if err := addEvent(transaction, turn.RoomID, turn.TurnID, "TurnStarted", agent.Node); err != nil {
 					return err
@@ -1002,12 +1065,47 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 
 const coordinatorGuide = `你是唯一向用户发声的角色；收到指令先简短、及时回复用户。
 回复可用独立行 CARD_TITLE: <24字内标题>、TASK_STATE: NEED_INPUT|DONE_PAUSED|ACTIVE。
-工作流由 DAG 自动调度；用 a2a ctl workflow show|list|set|next|archive|retry|skip 管理（--wf 阶段）。工作流节点禁止 ctl dispatch；用 NODE_RETRY 打回上游。activate/approve、/solved 仅可转达人类确认，禁止自批；仅收到 [WORKFLOW_CHECKPOINT] 的原始轮次可 workflow next --wf <id> --file <spec> --activate 推进下一阶段，禁止自批门禁。
-[WORKFLOW_NODE] 验收需打回时用 NODE_RETRY: <上游step> <原因>；工作流轮次不要使用 NEXT_TARGET 或自行派单。
-fork worker 用 a2a ctl role attach --role worker-<name> --workdir <dir>；异步派单用 a2a ctl dispatch --role worker-<name> --text "..."，或回复末尾独立行 NEXT_TARGET: @worker-<name>。
+工作流四个触发：开工先 workflow set 草稿预览等 /approve；done/archived 后新任务用 workflow next；执行中转向或用户重塑用 workflow revise 预览等 /approve；工作流房间永不自由派发可写 Worker，只读调研可用 --readonly。普通问答直接回复。命令前缀 a2a ctl，阶段用 --wf。
+activate/approve、/solved 仅可转达人类确认，禁止自批；仅 [WORKFLOW_CHECKPOINT] 原始轮次可 workflow next --wf <id> --file <spec> --activate。[WORKFLOW_NODE] 禁止派单（含只读），打回用 NODE_RETRY: <上游step> <原因>，需拍板用 TASK_STATE: NEED_INPUT。
+挂载用 a2a ctl role attach --role worker-<name> --workdir <dir>；无工作流房间可 ctl dispatch 或 NEXT_TARGET: @worker-<name>。对外人话翻译闸门：收到 Codex/Worker 评审或汇报，向用户汇报或请其拍板必须翻译成大白话，只讲体验变化与利弊，严禁甩内部命令和黑话。
 独立子任务群用 a2a ctl room create --room-id t_<id> --slug "<name>" --workdir <dir>。
 自由派单 Worker 完工或失败后以 [WORKER_RESULT] 唤醒你；[LONG_RUNNING_TURN] 只检查进展，确认卡死才用 a2a ctl turn cancel --room <room> --turn-id <turn>，不可因耗时长盲杀。
 长报告用 a2a ctl artifact publish --room "$A2A_ROOM_ID" --file <md> 发布飞书云文档；Hub 重启一律由总控群统一统筹，子任务群调用 a2a ctl hub restart --text "<原因>" 将自动转交总控群处理。`
+
+const codexGuardrail = `【Codex 双重硬闸门（必读）】
+1. 反过度防御：你存在明显的 overdefensive 倾向；执行任务时严禁添加明确指令之外的任何额外防御机制、锁、校验包装或冗余仪式层；凡被指出 defensive 行为，必须以最高优先级第一时间彻底拆除。
+2. 强制说人话：凡面向人类阅读的结论、方案、选项、报告或汇报，必须用大白话讲清“现象、影响、体验变化”，严禁堆砌内部命令、字段名、状态机黑话或无关工程细节。`
+
+func workflowStatePrompt(transaction *store.Tx, roomID string) (string, error) {
+	wf, err := transaction.Workflow(roomID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	turns, err := transaction.Turns("WHERE room_id=? AND phase IN ('Queued','Running')", roomID)
+	if err != nil {
+		return "", err
+	}
+	var gates []string
+	for _, node := range wf.Spec.Nodes {
+		if wf.State.Nodes[node.ID].Status == model.NodeWaitingGate {
+			gates = append(gates, node.ID)
+		}
+	}
+	hint := "执行中调整用 workflow revise 预览，等 /approve；禁止自由派发可写 Worker。"
+	switch {
+	case wf.Archived || wf.Status == model.WorkflowDone:
+		hint = "普通问答直接回复；新任务用 workflow next。"
+	case wf.Status == model.WorkflowDraft:
+		hint = "草稿等待 /approve 激活；禁止自由派发可写 Worker。"
+	}
+	done, total := workflow.Progress(wf)
+	return fmt.Sprintf("[WORKFLOW_STATE]\nwf=%s seq=%d rev=%d status=%s archived=%t pending_rev=%t done=%d/%d gates=[%s] adhoc_running=[%s]\n%s\n\n",
+		wf.WorkflowID, wf.Seq, wf.State.Revision, wf.Status, wf.Archived, wf.State.PendingRevision != nil,
+		done, total, strings.Join(gates, ","), workflow.Truncate(strings.Join(workflow.AdhocRoles(roomID, turns), ","), 1000), hint), nil
+}
 
 func (reconciler *Reconciler) mergeInputs(transaction *store.Tx, jobs *[]job) error {
 	pending, err := transaction.PendingInbox()
@@ -1092,24 +1190,6 @@ func (reconciler *Reconciler) mergeInputs(transaction *store.Tx, jobs *[]job) er
 		for _, parent := range parents {
 			if len(queued.InputIDs) > 0 && slices.Contains(parent.InputIDs, queued.InputIDs[0]) {
 				queued.ParentTurnID, queued.CauseID = parent.TurnID, parent.CauseID
-			}
-		}
-		if agent.RoleType == "coordinator" {
-			wf, err := transaction.Workflow(first.RoomID)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-			if err == nil && (wf.Status == model.WorkflowActive || wf.Status == model.WorkflowDraft || wf.Status == model.WorkflowWaitingGate) {
-				done, total := workflow.Progress(wf)
-				var steps []string
-				for _, node := range wf.Spec.Nodes {
-					state := wf.State.Nodes[node.ID]
-					if !workflow.Complete(state) {
-						steps = append(steps, node.ID+"="+string(state.Status))
-					}
-				}
-				queued.Prompt = fmt.Sprintf("[WORKFLOW_STATE]\ntemplate=%s status=%s done=%d/%d\n%s\n\n",
-					wf.Template, wf.Status, done, total, strings.Join(steps, " ")) + queued.Prompt
 			}
 		}
 		if err := transaction.PutTurn(*queued); err != nil {

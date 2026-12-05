@@ -651,7 +651,8 @@ func TestWorkflowWaitingRoleControlsAndAdhocIsolation(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if len(turns) != 1 || !strings.Contains(turns[0].Prompt, "[WORKFLOW_STATE]") || !strings.Contains(turns[0].Prompt, "implement=running") {
+		if len(turns) != 1 || turns[0].Request == nil || !strings.Contains(turns[0].Request.Prompt, "[WORKFLOW_STATE]") ||
+			!strings.Contains(turns[0].Request.Prompt, "status=active") || !strings.Contains(turns[0].Request.Prompt, "done=1/3") {
 			t.Fatal(turns)
 		}
 		turn := turns[0]

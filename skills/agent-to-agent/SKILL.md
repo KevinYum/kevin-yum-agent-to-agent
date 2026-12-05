@@ -54,9 +54,15 @@ description: Coordinate multi-role engineering tasks and persistent Devbox conci
 
 工作流感知版本（Schema 8）默认给 task 创建 `dev-ship` 草稿；自由派单用 `--template none`，concierge 无 DAG。每阶段 1–128 节点，每房间最多 16 阶段，单节点 prompt ≤16 KiB、Spec ≤2 MiB。`a2a ctl workflow show|set|activate|approve|retry|skip --room <id>` 用 `--step` 指定步骤、`--wf` 指定阶段，省略为当前；`set` 仅编辑当前草稿。人类批准门，Agent 严禁自批或借 `say "/approve"`、`say "/solved"` 自验收；门不暂停其他分支。挂载模板所需角色，Worker 默认静默，由 DAG 驱动下游，不用 `NEXT_TARGET`，工作流节点禁止 `ctl dispatch` 和 `ctl say --role worker-…` 自由派单。任意节点可发 `NODE_RETRY: <严格上游step> <原因>`；每节点 max_bounces 默认 3，独立于 CLI 重试，第四次转紫卡人工拍板。生产须独立部署验收，不得因文档更新自行切流。
 
+生命周期四个触发：开工先草稿预览等 `/approve`；完成/归档后新任务用 `workflow next`；运行中转向或用户重塑用 `workflow revise --room <id> [--wf <id>] [--expect-rev <N>] --file <候选图.json> [--approve-gate <等待门>] [--summary "..."]`，紫卡预览后 `/approve` 原子生效；工作流房间永不自由派发可写 Worker。修订只改 Pending 节点，冻结已运行/结束/失败/跳过及 waiting_gate 定义，只暂停受影响的 Pending 下游，无关分支照跑；`workflow revise --discard` 取消并释放。待确认期间不能结项、验收或 next。两个置顶槽直接换新图，不叠版本。草稿创建发一次紫卡，超过 10 分钟或被可写派单撞到时最多再提醒一次。
+
+2A 派单边界：只要房间有工作流，任何阶段都拒绝 `dispatch`、`say --role worker-*` 和 `NEXT_TARGET` 派发可写 Worker；只读调研/评审须挂载 `--readonly`，草稿、完成、归档阶段也允许。工作流节点轮次仍连只读都不能派发；timer 与 Hub 长轮次巡检不受影响。派单被拒不回滚原回复。审批来源必须是实际飞书群主人类/语音输入，跨群 CLI 转述不能冒充人类；空 caller TurnID 的终端操作仍受信任。
+
+所有 Coordinator 轮次（含回报、巡检、Done/Archived）都收到最新 `[WORKFLOW_STATE]`，含版本、待确认修订、门与图外活跃角色；普通问答直接回复，新任务再建下一阶段。指南通过 `guide_hash:<room>:<role>` 自动更新，长会话下一轮生效，无须 `/new`。所有 Codex 角色强制双重硬闸门：不得添加指令之外的防御机制/锁/校验包装/冗余仪式层，被指出后立即拆除；面向人类说清现象、影响、体验变化，不堆内部命令与黑话。Coordinator 收到 Codex/Worker 汇报必须先核实、翻译成大白话再汇报或请用户拍板。Python v1 正式决策前缀同样执行双闸门。
+
 多阶段用 `workflow list`、`workflow next --wf stage-2 --file stage-2.json [--activate]`、`workflow archive`；next 原子归档 Done/Archived 且无在途 DAG turn 的当前阶段并创建下一阶段，不接受 `--approve`。中间 JSON 标 `checkpoint:true`，完成发青卡并唤醒精确的 `[WORKFLOW_CHECKPOINT]` Coordinator turn，只有该原始 turn 或人类可 next --activate，子轮次无权继承。`/retry` 立即作废旧 checkpoint 授权，再完成发新唤醒与历史卡；房间 active 时仅对尚无执行请求、因 `/pause`、`/new` 或 superseded 中断的排队 checkpoint 补建一次新唤醒，不重复历史卡；显式取消、Unknown 原因或输入证据、Failed/Succeeded 均不自动重建。最终阶段未归档且 checkpoint=false，已 Done 或仅剩唯一 waiting_gate 终门时可由人类验收，验收原子完成终门并标 `[SOLVED]`；`/approve` 终门不重复发绿卡。归档只读，`/workflow <stage_id>` 可查历史图，置顶仍严格两张并显示阶段条。`scripts/gen_rl_workflow.py --split-stages auto --max-nodes-per-stage 128` 自动按题组拆分且保持 K 路；release 21 题输出 112/123 节点两阶段，explore 21 题为单阶段 107 节点。
 
-任务双置顶：静态 `📌 任务档案`（两行模板/角色 + 结构图）与动态 `📋 实时进度`（状态图 + 进度/命令两行）；无渲染能力时回退文字 DAG。采购出题等业务只放外部 JSON；[三路并发示例](skill-playbooks/rl-case-creator.workflow.json) 冷启动：
+任务双置顶：静态 `📌 任务档案`（模板/阶段版本/角色 + 结构图）与动态 `📋 实时进度`（状态图 + 进度/待确认修订/图外运行摘要）；无渲染能力时回退文字 DAG。采购出题等业务只放外部 JSON；[三路并发示例](skill-playbooks/rl-case-creator.workflow.json) 冷启动：
 
 ```bash
 a2a ctl workflow set --room <id> --file skills/agent-to-agent/skill-playbooks/rl-case-creator.workflow.json
@@ -78,7 +84,7 @@ a2a ctl role attach --room <room_id> --role worker-1 --workdir <dir>
 # 挂载 Neon Reviewer / Auditor
 a2a ctl role attach --room <room_id> --role worker-reviewer --runner agy --model gemini-4-neon-high --workdir <dir>
 
-# 异步派发给 Worker（Coordinator 内自动继承 A2A_ROOM_ID / A2A_TURN_ID；Agent App 本地也可直接调用）
+# 无工作流房间异步派发；工作流房间仅限 --readonly 角色（继承 A2A_ROOM_ID / A2A_TURN_ID）
 a2a ctl dispatch --room <room_id> --role worker-1 --text "<具体任务指令>"
 
 # 配置周期巡检（例如每 15 分钟唤醒 worker-auditor）

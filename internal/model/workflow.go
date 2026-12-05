@@ -64,11 +64,22 @@ type WorkflowNodeState struct {
 }
 
 type WorkflowState struct {
+	Revision         int                           `json:"revision,omitempty"`
+	PendingRevision  *PendingRevision              `json:"pending_revision,omitempty"`
 	CheckpointTurnID string                        `json:"checkpoint_turn_id,omitempty"`
 	Activated        bool                          `json:"activated"`
 	CauseID          string                        `json:"cause_id,omitempty"`
 	Bounces          int                           `json:"bounces"`
 	Nodes            map[string]*WorkflowNodeState `json:"nodes"`
+}
+
+type PendingRevision struct {
+	BaseRevision int          `json:"base_revision"`
+	Spec         WorkflowSpec `json:"spec"`
+	HeldNodes    []string     `json:"held_nodes"`
+	ApproveGate  string       `json:"approve_gate,omitempty"`
+	Summary      string       `json:"summary"`
+	ProposedAt   int64        `json:"proposed_at"`
 }
 
 type Workflow struct {

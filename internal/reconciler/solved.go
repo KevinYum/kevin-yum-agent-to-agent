@@ -34,7 +34,7 @@ func acceptSolved(transaction *store.Tx, roomID, messageID, source string) error
 	}
 	var terminalGate *model.WorkflowNodeState
 	if err == nil {
-		if current.Archived || current.Spec.Checkpoint {
+		if current.Archived || current.Spec.Checkpoint || current.State.PendingRevision != nil {
 			return errNoCompletion
 		}
 		if current.Status != model.WorkflowDone {

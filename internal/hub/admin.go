@@ -19,26 +19,30 @@ import (
 )
 
 type Command struct {
-	WorkflowID string          `json:"workflow_id,omitempty"`
-	Activate   bool            `json:"activate,omitempty"`
-	Version    string          `json:"version,omitempty"`
-	Nodes      string          `json:"nodes,omitempty"`
-	Hub        bool            `json:"hub,omitempty"`
-	Force      bool            `json:"force,omitempty"`
-	BinDir     string          `json:"bin_dir,omitempty"`
-	Template   string          `json:"template,omitempty"`
-	Step       string          `json:"step,omitempty"`
-	Approve    string          `json:"approve,omitempty"`
-	Spec       json.RawMessage `json:"spec,omitempty"`
-	Operation  string          `json:"operation"`
-	Room       model.Room      `json:"room"`
-	Agent      model.Agent     `json:"agent"`
-	Timer      model.Timer     `json:"timer"`
-	TurnID     string          `json:"turn_id"`
-	MessageID  string          `json:"message_id"`
-	Text       string          `json:"text"`
-	Path       string          `json:"path"`
-	Name       string          `json:"name"`
+	ExpectRev   int             `json:"expect_rev"`
+	ApproveGate string          `json:"approve_gate,omitempty"`
+	Summary     string          `json:"summary,omitempty"`
+	Discard     bool            `json:"discard,omitempty"`
+	WorkflowID  string          `json:"workflow_id,omitempty"`
+	Activate    bool            `json:"activate,omitempty"`
+	Version     string          `json:"version,omitempty"`
+	Nodes       string          `json:"nodes,omitempty"`
+	Hub         bool            `json:"hub,omitempty"`
+	Force       bool            `json:"force,omitempty"`
+	BinDir      string          `json:"bin_dir,omitempty"`
+	Template    string          `json:"template,omitempty"`
+	Step        string          `json:"step,omitempty"`
+	Approve     string          `json:"approve,omitempty"`
+	Spec        json.RawMessage `json:"spec,omitempty"`
+	Operation   string          `json:"operation"`
+	Room        model.Room      `json:"room"`
+	Agent       model.Agent     `json:"agent"`
+	Timer       model.Timer     `json:"timer"`
+	TurnID      string          `json:"turn_id"`
+	MessageID   string          `json:"message_id"`
+	Text        string          `json:"text"`
+	Path        string          `json:"path"`
+	Name        string          `json:"name"`
 }
 
 func DefaultAgent(agent model.Agent) model.Agent {
@@ -75,7 +79,7 @@ func DefaultAgent(agent model.Agent) model.Agent {
 }
 
 func (hub *Hub) admin(writer http.ResponseWriter, request *http.Request) {
-	var command Command
+	command := Command{ExpectRev: -1}
 	writer.Header().Set("Content-Type", "application/json")
 	if err := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 4<<20)).Decode(&command); err != nil {
 		http.Error(writer, err.Error(), http.StatusBadRequest)
@@ -217,7 +221,10 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 				if err != nil {
 					return err
 				}
-				return transaction.PutWorkflow(wf)
+				if err := transaction.PutWorkflow(wf); err != nil {
+					return err
+				}
+				return reconciler.DraftNotice(transaction, wf, false)
 			}
 			return nil
 		})
@@ -253,7 +260,7 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 		if command.MessageID == "" {
 			command.MessageID = uuid.NewString()
 		}
-		if command.Operation == "say" && command.TurnID != "" && command.Agent.RoleID != "" && command.Agent.RoleID != "coordinator" {
+		if command.Operation == "say" && command.Agent.RoleID != "" && command.Agent.RoleID != "coordinator" {
 			return command.MessageID, hub.Reconciler.Dispatch(ctx, model.Turn{TurnID: command.MessageID,
 				RoomID: command.Room.RoomID, RoleID: command.Agent.RoleID, CauseID: command.MessageID, ParentTurnID: command.TurnID,
 				Trigger: "dispatch", Prompt: text})
@@ -392,7 +399,7 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 		return hub.Artifacts.Publish(ctx, command.Path, command.Name, time.Now())
 	case "migrate-v1":
 		return hub.MigrateV1(ctx, command.Path)
-	case "workflow show", "workflow set", "workflow activate", "workflow approve", "workflow retry", "workflow skip", "workflow next", "workflow list", "workflow archive":
+	case "workflow show", "workflow set", "workflow activate", "workflow approve", "workflow retry", "workflow skip", "workflow next", "workflow list", "workflow archive", "workflow revise":
 		return hub.workflowCommand(ctx, command)
 	case "turn cancel":
 		err := hub.Reconciler.Cancel(ctx, command.Room.RoomID, command.TurnID, command.Agent.RoleID, command.Text)
@@ -410,7 +417,17 @@ func requireHumanApprovalOrigin(transaction *store.Tx, callerTurnID string) erro
 	if err != nil || turn.Trigger != "human" || turn.WorkflowNodeID != "" {
 		return errors.New("workflow approval requires an ad-hoc human turn or terminal operator")
 	}
-	return nil
+	for _, id := range turn.InputIDs {
+		var real bool
+		if err := transaction.QueryRow(`SELECT EXISTS(SELECT 1 FROM inbox_events
+WHERE message_id=? AND room_id=? AND source IN ('human','voice'))`, id, turn.RoomID).Scan(&real); err != nil {
+			return err
+		}
+		if real {
+			return nil
+		}
+	}
+	return errors.New("workflow approval requires a real Feishu human turn or terminal operator; CLI relays cannot approve")
 }
 
 func (hub *Hub) workflowCommand(ctx context.Context, command Command) (any, error) {
@@ -459,6 +476,9 @@ func (hub *Hub) workflowCommand(ctx context.Context, command Command) (any, erro
 				return errors.New("workflow set is draft-only")
 			}
 			if newStage {
+				if current.State.PendingRevision != nil {
+					return errors.New("pending workflow revision: /approve or workflow revise --discard before workflow next")
+				}
 				if current.WorkflowID == "" || !workflow.ValidID(command.WorkflowID) {
 					return errors.New("next requires an existing stage and a valid new --wf ID")
 				}
@@ -513,6 +533,7 @@ func (hub *Hub) workflowCommand(ctx context.Context, command Command) (any, erro
 			}
 			if existing.WorkflowID != "" {
 				wf.WorkflowID, wf.Seq = existing.WorkflowID, existing.Seq
+				wf.State.Revision = existing.State.Revision + 1
 			} else if command.WorkflowID != "" {
 				wf.WorkflowID = command.WorkflowID
 			}
@@ -530,6 +551,30 @@ func (hub *Hub) workflowCommand(ctx context.Context, command Command) (any, erro
 				}
 			}
 			if err := transaction.PutWorkflow(wf); err != nil {
+				return err
+			}
+			if err := reconciler.DraftNotice(transaction, wf, false); err != nil {
+				return err
+			}
+		} else if action == "revise" {
+			if err != nil {
+				return err
+			}
+			var spec model.WorkflowSpec
+			if !command.Discard {
+				if command.Template != "" && len(command.Spec) != 0 {
+					return errors.New("choose template or spec, not both")
+				}
+				if command.Template != "" {
+					spec, err = workflow.Template(command.Template)
+				} else {
+					err = json.Unmarshal(command.Spec, &spec)
+				}
+				if err != nil {
+					return err
+				}
+			}
+			if err := reconciler.ReviseWorkflow(transaction, existing, spec, command.ExpectRev, command.ApproveGate, command.Summary, command.Discard); err != nil {
 				return err
 			}
 		} else if action == "archive" {
@@ -567,11 +612,15 @@ func (hub *Hub) workflowCommand(ctx context.Context, command Command) (any, erro
 	})
 	if err == nil {
 		hub.Reconciler.Wake()
+		hub.wakeSnapshots()
 	}
 	return result, err
 }
 
 func requireSettledStage(transaction *store.Tx, wf model.Workflow) error {
+	if wf.State.PendingRevision != nil {
+		return errors.New("pending workflow revision: /approve or workflow revise --discard first")
+	}
 	turns, err := transaction.Turns("WHERE room_id=? AND workflow_id=? AND phase IN ('Queued','Running')", wf.RoomID, wf.WorkflowID)
 	if err != nil {
 		return err

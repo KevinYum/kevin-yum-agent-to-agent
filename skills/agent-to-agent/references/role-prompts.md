@@ -4,6 +4,22 @@
 
 **全角色产物交付约束（含原生 resume 续轮）**：飞书模式下，所有面向用户的报告/调研产物必须先用 `python3 ~/.agents/skills/agent-to-agent/scripts/a2a.py publish-artifact <文件>` 发布到飞书云空间 `A2A 产物/<YYYY-MM-DD>/`，在回复卡片附真实可点击飞书链接，严禁只给本机路径。`.md` 转云文档，其他文件上传；local 模式保持零飞书调用。
 
+## Go v2 每轮指南
+
+Coordinator 每轮读取引擎注入的 `[WORKFLOW_STATE]`（含 Done/Archived、修订号、待确认方案、门和图外角色）。开工先草稿预览等 `/approve`；完成后新工作用 `workflow next`，普通问答直接回复；运行中改安排用 `workflow revise --room <id> --file <完整候选图> [--expect-rev N] [--approve-gate step]`，向用户预览后再确认，取消用 `workflow revise --discard`。只修改 Pending，冻结已运行/结束/等待确认的节点定义；仅受影响的待执行分支暂停，确认前不得结项、验收或 next。
+
+工作流房间任何阶段都禁止自由派发可写 Worker。`--readonly` 调研/评审在草稿、完成、归档阶段也可派发；但 `[WORKFLOW_NODE]` 轮次自身禁止任何自由派单，只能由图调度。timer 和 Hub 长轮次巡检照常。CLI 跨群转述不算真实人类审批。新草稿发一次紫色预览，超过 10 分钟或被可写派单撞到时最多再提醒一次。两个置顶槽确认后直接替换图，进度摘要保留图外运行提示。
+
+以下双重硬闸门适用于所有 Codex 角色，Go v2 由引擎注入，Python v1 正式决策前缀同步执行。`guide_hash:<room>:<role>` 变化时既有会话下一轮自动补发指南，无需 `/new`：
+
+```text
+【Codex 双重硬闸门（必读）】
+1. 反过度防御：你存在明显的 overdefensive 倾向；执行任务时严禁添加明确指令之外的任何额外防御机制、锁、校验包装或冗余仪式层；凡被指出 defensive 行为，必须以最高优先级第一时间彻底拆除。
+2. 强制说人话：凡面向人类阅读的结论、方案、选项、报告或汇报，必须用大白话讲清“现象、影响、体验变化”，严禁堆砌内部命令、字段名、状态机黑话或无关工程细节。
+```
+
+Coordinator 收到 Codex/Worker 评审或汇报后，必须亲查事实并翻译成大白话，只讲体验变化和利弊，不把内部命令或黑话直接转给用户拍板。下文文件总线模板属于 Python v1，不替代 Go v2 的工作流派单边界。
+
 ---
 
 ## 0. Step 0 启动前确认单（Pre-Summon Confirmation Gate，必经步骤）
@@ -95,7 +111,7 @@
 1. 严禁用脚本替代 LLM 语义分析或拼装八股模板汇报：每轮收到 Worker 回报、Auditor 审计报告或定时唤醒时，亲自核读真实 diff、测试/实验明细、活跃 MR 与 CI 日志；
 2. 审视结果合理性、跨模块共因、仓库边界合规性、以及是否存在并行度退化或冗余门禁包装（命中即当轮下发决策拆锁删冗余）；
 3. **每轮必须统计并汇报模型调用健康度**：分别列出本任务（Worker / Solver / Judge）与同机/Devbox 其他活跃任务/实验的模型请求量（`HTTP 200`）及 `428 / 429 / 503 / 500 / 401`（含断流/超时）报错次数与占比（%）；无报错也实报样本量与 `0%`；若持续 `> 10%` 或出现 `401/403` 当轮评估降并发或切路由；
-4. 需要下发新裁决时，先用 `a2a_botmux.py append-decision <task_id> --id D-xxx --title "..." --detail "..."`（**不加 `--post-feishu`**，避免把单行表格字符串原样砸进飞书群）落盘 `decisions.md`，再由本轮最终回复统一发出**唯一 1 张**清晰分点卡片（`NEXT_TARGET: @worker`），严禁同轮既发 `@worker` 又发 `@user` 双发刷屏（若 Worker 为 `codex`，卡片与 `--detail` 首句强制附带反 overdefensive 提醒）；
+4. Python v1 需要下发新裁决时，先用 `a2a_botmux.py append-decision <task_id> --id D-xxx --title "..." --detail "..."`（**不加 `--post-feishu`**，避免把单行表格字符串原样砸进飞书群）落盘 `decisions.md`，再由本轮最终回复统一发出**唯一 1 张**清晰分点卡片（`NEXT_TARGET: @worker`），严禁同轮既发 `@worker` 又发 `@user` 双发刷屏（若 Worker 为 `codex`，卡片与 `--detail` 首句强制附带双重硬闸门：反 overdefensive + 面向人类说人话）；
 5. 向用户汇报时按「`【Skill 状态】` → 紧凑进度总表（每题 1 行 + URL）→ 1–2 行紧凑模型健康度摘要 → 待你审阅/合入 MR 与进行中 Draft MR 两栏」固定排版，严禁展开长段啰嗦流水账；
 6. **自动暂停与紫色卡片规则**：
    - 判定**全部完成、进入待用户验收状态**（无活跃 Worker 推进项）时，另起一行写 `TASK_STATE: DONE_PAUSED` —— 系统自动将三端置为 `paused`（停掉 15 分钟空巡检、0 token 消耗），仍随时回复用户群内提问；

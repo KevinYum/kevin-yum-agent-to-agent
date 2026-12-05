@@ -181,7 +181,7 @@ func DeriveStatus(spec model.WorkflowSpec, state model.WorkflowState) model.Work
 	if gate {
 		return model.WorkflowWaitingGate
 	}
-	if done {
+	if done && state.PendingRevision == nil {
 		return model.WorkflowDone
 	}
 	return model.WorkflowActive
