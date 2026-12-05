@@ -20,6 +20,7 @@ import (
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/broker"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/runner"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/version"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/google/uuid"
@@ -35,24 +36,31 @@ type RunRecord struct {
 }
 
 type Node struct {
-	Name        string
-	RunEpoch    string
-	HubURL      string
-	Token       string
-	Directory   string
-	Client      *http.Client
-	Runner      runner.Runner
-	Reconnect   time.Duration
-	PingEvery   time.Duration
-	ReadTimeout time.Duration
-	mu          sync.Mutex
-	records     map[string]RunRecord
-	results     map[string]model.Result
-	running     map[string]context.CancelFunc
-	notify      chan struct{}
-	failures    chan error
-	workers     sync.WaitGroup
-	health      healthBuffer
+	BinDir         string
+	GuardianSocket string
+	ReadyFile      string
+	upgrade        upgradeState
+	upgradeBusy    bool
+	connected      bool
+	upgradeWorkers sync.WaitGroup
+	Name           string
+	RunEpoch       string
+	HubURL         string
+	Token          string
+	Directory      string
+	Client         *http.Client
+	Runner         runner.Runner
+	Reconnect      time.Duration
+	PingEvery      time.Duration
+	ReadTimeout    time.Duration
+	mu             sync.Mutex
+	records        map[string]RunRecord
+	results        map[string]model.Result
+	running        map[string]context.CancelFunc
+	notify         chan struct{}
+	failures       chan error
+	workers        sync.WaitGroup
+	health         healthBuffer
 }
 
 func Open(name, directory string) (*Node, error) {
@@ -68,6 +76,9 @@ func Open(name, directory string) (*Node, error) {
 		records: make(map[string]RunRecord), results: make(map[string]model.Result),
 		running: make(map[string]context.CancelFunc), notify: make(chan struct{}, 1), failures: make(chan error, 1)}
 	if err := node.recover(); err != nil {
+		return nil, err
+	}
+	if err := node.recoverUpgrade(); err != nil {
 		return nil, err
 	}
 	return node, nil
@@ -238,6 +249,17 @@ func (node *Node) Inventory() model.NodeHello {
 	defer node.mu.Unlock()
 	inventory := model.NodeHello{RunEpoch: node.RunEpoch, Caps: []string{model.HealthRequestV1},
 		RunningTurns: []model.RunningTurn{}, Results: []model.Result{}}
+	identity := version.Info()
+	inventory.Version, inventory.Commit, inventory.OS, inventory.Arch = identity.Version, identity.Commit, identity.OS, identity.Arch
+	inventory.Draining = node.drainingLocked()
+	inventory.TargetVersion, inventory.LastUpgradeErr = node.upgrade.Request.Version, node.upgrade.Error
+	if node.upgrade.Phase == "candidate" {
+		inventory.TargetVersion = ""
+	}
+	inventory.UpgradeOperationID = node.upgrade.Request.OperationID
+	if node.BinDir != "" {
+		inventory.Caps = append(inventory.Caps, model.UpgradeV1)
+	}
 	for turnID := range node.running {
 		inventory.RunningTurns = append(inventory.RunningTurns, model.RunningTurn{TurnID: turnID, SessionEpoch: node.records[turnID].SessionEpoch})
 	}
@@ -259,6 +281,9 @@ func (node *Node) Start(ctx context.Context, start model.Start) error {
 		}
 		node.wake()
 		return nil
+	}
+	if node.drainingLocked() {
+		return ErrDraining
 	}
 	record := RunRecord{TurnID: start.TurnID, SessionEpoch: start.SessionEpoch, State: "accepted"}
 	if err := node.appendRecord(record); err != nil {
@@ -359,7 +384,8 @@ func (node *Node) Shutdown() {
 }
 
 func (node *Node) Run(ctx context.Context) error {
-	defer node.Shutdown()
+	ctx, cancel := context.WithCancel(ctx)
+	defer func() { cancel(); node.Shutdown(); node.upgradeWorkers.Wait() }()
 	address, err := url.Parse(node.HubURL)
 	if err != nil || (address.Scheme != "ws" && address.Scheme != "wss") || address.Host == "" || node.Token == "" {
 		return errors.New("hub URL and bearer token are required")
@@ -367,6 +393,7 @@ func (node *Node) Run(ctx context.Context) error {
 	query := address.Query()
 	query.Set("node", node.Name)
 	address.RawQuery = query.Encode()
+	node.resumeUpgrade(ctx)
 	for {
 		select {
 		case err := <-node.failures:
@@ -402,6 +429,11 @@ func (node *Node) connect(root context.Context, address string) error {
 		return err
 	}
 	defer connection.CloseNow()
+	defer func() {
+		if err := node.setConnected(false); err != nil {
+			node.fail(err)
+		}
+	}()
 	connection.SetReadLimit(16 * 1024 * 1024)
 	ctx, cancel := context.WithCancel(root)
 	defer cancel()
@@ -436,6 +468,8 @@ func (node *Node) connect(root context.Context, address string) error {
 	defer ticker.Stop()
 	node.health.pending(time.Now(), true)
 	healthSupported := false
+	upgradeSupported := false
+	lastUpgradeReport := ""
 	var inflight model.Envelope
 	var batch []model.RequestMetricSnapshot
 	var sentAt time.Time
@@ -456,6 +490,26 @@ func (node *Node) connect(root context.Context, address string) error {
 		return write(inflight)
 	}
 	node.wake()
+	sendUpgrade := func() error {
+		if !upgradeSupported {
+			return nil
+		}
+		report := node.upgradeReport()
+		if report.OperationID == "" || report.Phase == "" {
+			return nil
+		}
+		data, _ := json.Marshal(report)
+		if string(data) != lastUpgradeReport {
+			if err := write(model.Wrap(model.UpgradeStatus, "", 0, report)); err != nil {
+				return err
+			}
+			lastUpgradeReport = string(data)
+		}
+		if report.Phase == "restarting" {
+			return node.restart(ctx)
+		}
+		return nil
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -466,6 +520,9 @@ func (node *Node) connect(root context.Context, address string) error {
 		case err := <-readErrors:
 			return err
 		case <-ticker.C:
+			if err := sendUpgrade(); err != nil {
+				return err
+			}
 			if err := write(model.Wrap(model.Ping, "", 0, nil)); err != nil {
 				return err
 			}
@@ -473,6 +530,9 @@ func (node *Node) connect(root context.Context, address string) error {
 				return err
 			}
 		case <-node.notify:
+			if err := sendUpgrade(); err != nil {
+				return err
+			}
 			if err := sendHealth(); err != nil {
 				return err
 			}
@@ -483,6 +543,15 @@ func (node *Node) connect(root context.Context, address string) error {
 			}
 		case envelope := <-messages:
 			switch envelope.Type {
+			case model.UpgradeNode:
+				if !upgradeSupported {
+					continue
+				}
+				var request model.UpgradeRequest
+				if err := json.Unmarshal(envelope.Payload, &request); err != nil {
+					return err
+				}
+				node.beginUpgrade(root, request)
 			case model.StartTurn:
 				var start model.Start
 				if err := json.Unmarshal(envelope.Payload, &start); err != nil {
@@ -492,6 +561,12 @@ func (node *Node) connect(root context.Context, address string) error {
 					return errors.New("start envelope mismatch")
 				}
 				if err := node.Start(root, start); err != nil {
+					if errors.Is(err, ErrDraining) {
+						if err := write(model.Wrap(model.Accepted, start.TurnID, start.SessionEpoch, map[string]bool{"deferred": true})); err != nil {
+							return err
+						}
+						continue
+					}
 					return err
 				}
 				if err := write(model.Wrap(model.Accepted, start.TurnID, start.SessionEpoch, nil)); err != nil {
@@ -515,9 +590,17 @@ func (node *Node) connect(root context.Context, address string) error {
 					}
 				}
 			case model.Pong:
+				if err := node.setConnected(true); err != nil {
+					node.fail(err)
+					return err
+				}
 				var capabilities model.NodeHello
-				if json.Unmarshal(envelope.Payload, &capabilities) == nil && slices.Contains(capabilities.Caps, model.HealthRequestV1) {
-					healthSupported = true
+				if json.Unmarshal(envelope.Payload, &capabilities) == nil {
+					upgradeSupported = upgradeSupported || (node.BinDir != "" && slices.Contains(capabilities.Caps, model.UpgradeV1))
+					healthSupported = healthSupported || slices.Contains(capabilities.Caps, model.HealthRequestV1)
+					if err := sendUpgrade(); err != nil {
+						return err
+					}
 					if err := sendHealth(); err != nil {
 						return err
 					}

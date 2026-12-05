@@ -166,7 +166,7 @@ flowchart TB
 | 主机 | 进程 / 任务 | 托管方式 | 数量 | 职责 | 异常恢复 |
 | --- | --- | --- | --- | --- | --- |
 | **`BOE-CN`** | `a2a hub` | `tmux a2a_hub` | **全局唯一 1 个** | 唯一飞书 WS、SQLite 账本（唯一打开者）、Reconciler、Node Broker、只读 Web Console | `a2a-guardian` 自动拉起；重启**零中断**在途 Turn |
-| **`BOE-CN`** | `a2a node` (`boe-cn`) | `tmux a2a_node_boe` | **1 个** | 执行派给 `boe-cn` 的 CLI 子进程、本地结果 outbox 缓存、孤儿进程清理 | 独立于 Hub；升级走 `node upgrade --drain` 等空载切换 |
+| **`BOE-CN`** | `a2a node` (`boe-cn`) | `tmux a2a_node_boe` | **1 个** | 执行派给 `boe-cn` 的 CLI 子进程、本地结果 outbox 缓存、孤儿进程清理 | 独立于 Hub；升级走 `ctl fleet upgrade` 持久化排空后由独立 Guardian 切换 |
 | **`BOE-CN`** | `a2a-guardian` | `tmux a2a_guardian` | **全局唯一 1 个** | 纯标准库看门狗：liveness 探活、承接安全重启、10m `last_good` 晋升与回滚、Webhook 告警 | `cron` 每分钟 + `@reboot` `flock` 保活 |
 | **`BOE-CN`** | `cron` 保活项 | 用户 crontab | 1 条 | 仅确保 `a2a-guardian` 与 `a2a_node_boe` 存活（因 `BOE-CN` 实测 `Linger=no`） | OS 级兜底 |
 | **`BOE-CN`** | `agy` / `codex` | 按轮临时子进程 | 0..N | 执行单个 Turn（`Setpgid:true`），结束即退出 | 由 `a2a node` 追踪与清理 |
@@ -246,7 +246,7 @@ flowchart TB
 
 ## 7. 高可用自愈：`a2a-guardian` 与安全升级
 
-1. **独立零耦合二进制 `cmd/a2a-guardian`**：仅依赖 Go 标准库，编译期**禁止 import `internal/hub` / `internal/store`**（CI 静态检查）。
+1. **独立零耦合二进制 `cmd/a2a-guardian`**：运行依赖仅 Go 标准库及纯标准库的 `internal/version` 身份包，编译期**禁止 import `internal/hub` / `internal/store`**（CI 静态检查）。
 2. **严格分离 Liveness 与 Readiness**：
    - **Liveness**（进程存活 + 本地 `/healthz` 200）：只有 Liveness 失败才触发重启或回滚。
    - **Readiness**（`ws_connected`、`mac` 节点在线）：飞书 WS 抖动由 Hub 适配器内部退避重连，**绝不触发 Hub 重启或版本回滚**；仅在 WS 持续断开超 10 分钟发告警并最多尝试一次平滑重启。
@@ -255,9 +255,10 @@ flowchart TB
    - 改为指数退避拉起（`5s → 15s → 60s → 300s` 上限，**无限重试永不死锁**）；连续失败 ≥3 次通过总控群**自定义机器人 Webhook URL**（纯 HTTP POST，零飞书 token 依赖）发红卡附最近 30 行 stderr。
 4. **版本化二进制与安全回滚**：
    - 部署采用版本化二进制 `bin/a2a-<sha>` + `current` / `last_good` 软链；
-   - 新版本启动且 Liveness 稳定运行 **10 分钟**后才晋升为 `last_good`；若 30 秒内无法通过 Liveness，Guardian 自动切回 `last_good` 并 Webhook 告警。
+   - 新版本启动且 Liveness 稳定运行 **10 分钟**后才晋升为 `last_good`（`--probation` 可配置）；若 30 秒内无法通过 Liveness，或完整 probation 前崩溃，Guardian 自动切回 `last_good` 并 Webhook 告警。Node 可使用 `--ready-file`，首次握手后 Hub 断连不影响 liveness，退出 75 为无失败计数的升级交接。
    - **SQLite 迁移铁律**：所有 schema 变更严格只允许 **additive（仅加表/加列）**，保留 1 个版本的向下兼容窗口（`compat_min`），每次迁移前执行一致性备份 `VACUUM INTO a2a.db.pre-<sha>`。
 5. **SQLite 并发纪律**：**全机只有 `a2a hub` 一个进程打开 DB**（`a2a ctl` / Guardian / Node 一律走 Admin Unix Socket/API）；单写连接（`SetMaxOpenConns(1)` + `_txlock=immediate` + `_pragma=busy_timeout(5000)`），短事务内严禁 I/O；已实测 `tasks/` 位于本地 `/dev/vdb (ext4)`。
+6. **本地权威发布**：`scripts/ci.sh` → `scripts/release.sh` → `scripts/deploy.sh` 构建并校验两平台、两二进制 Manifest；禁止 `.github/workflows/`。Hub 复用 Node TLS/Bearer listener 提供 `/releases/`。`ctl fleet upgrade` 的 desired release 与每节点状态只存现有 `meta`，不改 schema；`upgrade_v1` 协商、排空、Hello 重放和失败 operation ID 锁定详见 [操作说明](v2-operations.md)。
 
 ---
 

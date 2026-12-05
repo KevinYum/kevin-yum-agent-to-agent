@@ -198,7 +198,13 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 		nodeParts := make([]string, 0, len(state.Nodes))
 		for _, node := range state.Nodes {
 			if node.State == "Ready" {
-				nodeParts = append(nodeParts, fmt.Sprintf("%s ✅ %d running", escaped(node.Name), node.ActiveTurns))
+				part := fmt.Sprintf("%s ✅ %d running", escaped(node.Name), node.ActiveTurns)
+				if node.Draining {
+					part += " <font color='grey'>升级排空中</font>"
+				} else if node.Version != "" && state.Hub.Version != "" && state.Hub.Version != "dev" && node.Version != state.Hub.Version {
+					part += " <font color='grey'>版本待同步</font>"
+				}
+				nodeParts = append(nodeParts, part)
 			} else {
 				part := fmt.Sprintf("%s ⚠️ %s", escaped(node.Name), node.State)
 				if node.StateChangedAt != nil {

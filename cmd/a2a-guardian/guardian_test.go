@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-func TestAllImportsAreStandardLibrary(t *testing.T) {
+func TestImportsAreStandardLibraryOrBuildIdentity(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
@@ -35,6 +35,9 @@ func TestAllImportsAreStandardLibrary(t *testing.T) {
 			name, err := strconv.Unquote(spec.Path.Value)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if name == "github.com/KevinYum/kevin-yum-agent-to-agent/internal/version" {
+				continue
 			}
 			info, err := os.Stat(filepath.Join(runtime.GOROOT(), "src", filepath.FromSlash(name)))
 			if err != nil || !info.IsDir() || strings.Contains(name, ".") || name == "C" {
@@ -90,6 +93,168 @@ func TestUnlimitedCappedRetriesAndProcessDeath(t *testing.T) {
 	}
 }
 
+// A healthy probe used to disarm rollback before last_good promotion.
+func TestPostProbeCrashBeforeProbationRollsBack(t *testing.T) {
+	now := time.Now()
+	check := monitor{started: now, probation: 2 * time.Minute}
+	check.observe(now, true, true, true, true)
+	action := check.observe(now.Add(time.Minute), false, false, false, true)
+	if !action.restart || !action.rollback || !action.alert {
+		t.Fatal(action)
+	}
+	check = monitor{started: now, probation: 2 * time.Minute}
+	check.observe(now, true, true, true, true)
+	if !check.observe(now.Add(2*time.Minute), true, true, true, true).promote {
+		t.Fatal("probation ignored")
+	}
+	if check.observe(now.Add(3*time.Minute), false, false, false, true).rollback {
+		t.Fatal("promoted binary rolled back")
+	}
+}
+
+func TestHealthyCandidateProcessCrashRestoresLastGood(t *testing.T) {
+	directory, err := os.MkdirTemp("/tmp", "guard-probation-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(directory)
+	gate := filepath.Join(directory, "crash")
+	if err := os.WriteFile(filepath.Join(directory, "candidate"), []byte("#!/bin/sh\nwhile [ ! -f '"+gate+"' ]; do sleep 0.02; done\nexit 1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(directory, "good"), []byte("#!/bin/sh\nexec sleep 60\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := replaceLink(filepath.Join(directory, "current"), "candidate"); err != nil {
+		t.Fatal(err)
+	}
+	if err := replaceLink(filepath.Join(directory, "last_good"), "good"); err != nil {
+		t.Fatal(err)
+	}
+	guard := guardian{directory: directory, socket: filepath.Join(directory, "guard.sock"), probation: time.Minute, client: &http.Client{Timeout: time.Second}, restarts: make(chan struct{}, 1)}
+	var probes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"liveness":"ok","pid":%d,"readiness":{"ws_connected":true}}`, guard.pid.Load())
+		probes.Add(1)
+	}))
+	defer server.Close()
+	guard.healthURL = server.URL
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- guard.run(ctx) }()
+	defer func() { cancel(); <-done }()
+	deadline := time.Now().Add(8 * time.Second)
+	for probes.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("missing healthy probes")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := os.WriteFile(gate, []byte("go"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		target, _ := filepath.EvalSymlinks(filepath.Join(directory, "current"))
+		if target == filepath.Join(directory, "good") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("post-probe crash did not restore last_good")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestReadyFileHandshakeTimeoutAndEstablishedDisconnect(t *testing.T) {
+	guard := guardian{readyFile: filepath.Join(t.TempDir(), "ready.json")}
+	guard.pid.Store(42)
+	write := func(pid int, connected bool) {
+		t.Helper()
+		if err := os.WriteFile(guard.readyFile, []byte(fmt.Sprintf(`{"pid":%d,"version":"test","connected":%t,"updated_at":1}`, pid, connected)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now()
+	check := monitor{started: now}
+	write(41, true)
+	live, connected := guard.probe(context.Background(), false)
+	if live || connected {
+		t.Fatal("stale PID accepted")
+	}
+	write(42, false)
+	live, connected = guard.probe(context.Background(), false)
+	if action := check.observe(now.Add(30*time.Second), true, live, connected, true); !action.rollback {
+		t.Fatal("candidate handshake timeout did not roll back", action)
+	}
+	check = monitor{started: now, probation: 2 * time.Minute}
+	write(42, true)
+	live, connected = guard.probe(context.Background(), false)
+	check.observe(now, true, live, connected, true)
+	write(42, false)
+	for second := 1; second <= 180; second++ {
+		live, connected = guard.probe(context.Background(), check.passed)
+		if action := check.observe(now.Add(time.Duration(second)*time.Second), true, live, connected, true); action.restart || action.rollback {
+			t.Fatal("Hub disconnect restarted established node", action)
+		}
+	}
+}
+
+func TestExit75RestartsCurrentWithoutFailureOrRollback(t *testing.T) {
+	directory, err := os.MkdirTemp("/tmp", "guard-handoff-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(directory)
+	for name, body := range map[string]string{
+		"old":     "#!/bin/sh\nexec sleep 60\n",
+		"handoff": "#!/bin/sh\nln -sf new '" + directory + "/current'\nexit 75\n",
+		"new":     "#!/bin/sh\necho started > '" + directory + "/started'\nexec sleep 60\n",
+	} {
+		if err := os.WriteFile(filepath.Join(directory, name), []byte(body), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := replaceLink(filepath.Join(directory, "current"), "handoff"); err != nil {
+		t.Fatal(err)
+	}
+	if err := replaceLink(filepath.Join(directory, "last_good"), "old"); err != nil {
+		t.Fatal(err)
+	}
+	guard := guardian{directory: directory, socket: filepath.Join(directory, "guard.sock"), readyFile: filepath.Join(directory, "ready"), restarts: make(chan struct{}, 1)}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- guard.run(ctx) }()
+	defer func() { cancel(); <-done }()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(directory, "started")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("handoff backed off or rolled back")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if link, _ := os.Readlink(filepath.Join(directory, "current")); link != "new" {
+		t.Fatal(link)
+	}
+	if link, _ := os.Readlink(filepath.Join(directory, "last_good")); link != "old" {
+		t.Fatal(link)
+	}
+}
+
+func TestGuardianVersionAndHealthModeFlags(t *testing.T) {
+	if err := run([]string{"version", "--json"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"run", "--ready-file", "/unused", "--health-url", "http://127.0.0.1:1", "--", "node"}); err == nil {
+		t.Fatal("mutually exclusive health modes accepted")
+	}
+	if err := run([]string{"run", "--probation", "0s", "--", "node"}); err == nil {
+		t.Fatal("zero probation accepted")
+	}
+}
+
 func TestPassedHubRequiresThreeConsecutiveHealthFailures(t *testing.T) {
 	now := time.Now()
 	check := monitor{started: now}
@@ -102,7 +267,7 @@ func TestPassedHubRequiresThreeConsecutiveHealthFailures(t *testing.T) {
 	check.observe(now.Add(3*time.Second), true, true, true, false)
 	for second := 4; second <= 6; second++ {
 		action := check.observe(now.Add(time.Duration(second)*time.Second), true, false, false, true)
-		if action.restart != (second == 6) || action.rollback {
+		if action.restart != (second == 6) || action.rollback != (second == 6) {
 			t.Fatal("consecutive failure threshold or passed candidate handling", second, action)
 		}
 	}

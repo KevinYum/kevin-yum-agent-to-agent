@@ -376,6 +376,13 @@ func (reconciler *Reconciler) apply(transaction *store.Tx, input request, jobs *
 					continue
 				}
 				if turn.Reason != "cancel_pending" {
+					if inventory.Draining {
+						turn.Phase, turn.Reason = model.Queued, "waiting_upgrade"
+						if err := transaction.PutTurn(turn); err != nil {
+							return err
+						}
+						continue
+					}
 					turn.Reason = "dispatching"
 				}
 				if err := transaction.PutTurn(turn); err != nil {
@@ -389,6 +396,14 @@ func (reconciler *Reconciler) apply(transaction *store.Tx, input request, jobs *
 				return err
 			}
 			if turn.Phase == model.Running && turn.Reason != "cancel_pending" {
+				var receipt struct {
+					Deferred bool `json:"deferred"`
+				}
+				_ = json.Unmarshal(input.envelope.Payload, &receipt)
+				if receipt.Deferred {
+					turn.Phase, turn.Reason = model.Queued, "waiting_upgrade"
+					return transaction.PutTurn(turn)
+				}
 				turn.Reason = ""
 				return transaction.PutTurn(turn)
 			}
@@ -848,6 +863,8 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 				return err
 			}
 			switch {
+			case states[agent.Node].Draining:
+				turn.Reason = "waiting_upgrade"
 			case len(busy) > 0:
 				turn.Reason = "waiting_turn"
 			case workdirBusy:

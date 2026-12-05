@@ -41,6 +41,7 @@ type Broker struct {
 	peers   map[string]*peer
 	Handle  func(context.Context, string, model.Envelope) error
 	Changed func()
+	Ready   func(context.Context, string) error
 	Timeout time.Duration
 }
 
@@ -106,7 +107,41 @@ func (broker *Broker) write(ctx context.Context, current *peer, envelope model.E
 }
 
 func (broker *Broker) Start(ctx context.Context, start model.Start) error {
+	if broker.Status(start.Agent.Node).Draining {
+		return fmt.Errorf("node draining: %w", ErrNotReady)
+	}
 	return broker.Send(ctx, start.Agent.Node, model.Wrap(model.StartTurn, start.TurnID, start.SessionEpoch, start))
+}
+
+func (broker *Broker) SendUpgrade(ctx context.Context, name string, request model.UpgradeRequest) error {
+	if !slices.Contains(broker.Status(name).Caps, model.UpgradeV1) {
+		return errors.New("node requires manual bootstrap")
+	}
+	broker.SetUpgrade(name, request.OperationID, request.Version, true, "")
+	return broker.Send(ctx, name, model.Wrap(model.UpgradeNode, "", 0, request))
+}
+
+func (broker *Broker) SetUpgrade(name, operationID, target string, draining bool, lastError string) {
+	broker.mu.Lock()
+	if current := broker.peers[name]; current != nil {
+		current.status.UpgradeOperationID, current.status.TargetVersion = operationID, target
+		current.status.Draining, current.status.LastUpgradeErr = draining, lastError
+	}
+	broker.mu.Unlock()
+	broker.notify()
+}
+
+// Authorized shares the exact node bearer-token comparison with release downloads.
+func (broker *Broker) Authorized(request *http.Request, name string) bool {
+	provided := []byte(request.Header.Get("Authorization"))
+	matched := 0
+	for key, config := range broker.configs {
+		match := subtle.ConstantTimeCompare(provided, []byte("Bearer "+config.Token))
+		if name == "" || name == key {
+			matched |= match
+		}
+	}
+	return matched == 1
 }
 
 func (broker *Broker) Cancel(ctx context.Context, node, turnID string, epoch int64) error {
@@ -115,8 +150,8 @@ func (broker *Broker) Cancel(ctx context.Context, node, turnID string, epoch int
 
 func (broker *Broker) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	name := request.URL.Query().Get("node")
-	config, exists := broker.configs[name]
-	if !exists || subtle.ConstantTimeCompare([]byte(request.Header.Get("Authorization")), []byte("Bearer "+config.Token)) != 1 {
+	_, exists := broker.configs[name]
+	if !exists || !broker.Authorized(request, name) {
 		http.Error(writer, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -150,6 +185,10 @@ func (broker *Broker) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 	}
 	current.status.Caps = slices.Clone(inventory.Caps)
 	current.status.RunEpoch = inventory.RunEpoch
+	current.status.Version, current.status.Commit = inventory.Version, inventory.Commit
+	current.status.OS, current.status.Arch = inventory.OS, inventory.Arch
+	current.status.Draining, current.status.TargetVersion = inventory.Draining, inventory.TargetVersion
+	current.status.LastUpgradeErr, current.status.UpgradeOperationID = inventory.LastUpgradeErr, inventory.UpgradeOperationID
 	broker.peers[name] = current
 	broker.mu.Unlock()
 	if old != nil {
@@ -170,18 +209,29 @@ func (broker *Broker) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 	current.status.LastLeaseMono = time.Now()
 	current.setState(model.Ready)
 	broker.mu.Unlock()
-	broker.notify()
 	for _, result := range inventory.Results {
 		if err := broker.write(request.Context(), current, model.Wrap(model.ResultAck, result.TurnID, result.SessionEpoch, nil)); err != nil {
 			return
 		}
 	}
-	if slices.Contains(inventory.Caps, model.HealthRequestV1) {
+	var negotiated []string
+	for _, cap := range []string{model.HealthRequestV1, model.UpgradeV1} {
+		if slices.Contains(inventory.Caps, cap) {
+			negotiated = append(negotiated, cap)
+		}
+	}
+	if len(negotiated) > 0 {
 		if err := broker.write(request.Context(), current, model.Wrap(model.Pong, "", 0,
-			model.NodeHello{Caps: []string{model.HealthRequestV1}})); err != nil {
+			model.NodeHello{Caps: negotiated})); err != nil {
 			return
 		}
 	}
+	if broker.Ready != nil {
+		if err := broker.Ready(request.Context(), name); err != nil {
+			return
+		}
+	}
+	broker.notify()
 	for {
 		envelope, err := read()
 		if err != nil {
@@ -196,7 +246,30 @@ func (broker *Broker) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 		broker.mu.Unlock()
 		switch envelope.Type {
 		case model.Ping:
-			err = broker.write(request.Context(), current, model.Wrap(model.Pong, "", 0, nil))
+			err = broker.write(request.Context(), current, model.Wrap(model.Pong, "", 0, model.NodeHello{Caps: negotiated}))
+		case model.UpgradeStatus:
+			if !slices.Contains(negotiated, model.UpgradeV1) {
+				return
+			}
+			var report model.UpgradeReport
+			if json.Unmarshal(envelope.Payload, &report) != nil {
+				return
+			}
+			if report.OperationID == "" || (report.Phase != "staged" && report.Phase != "draining" && report.Phase != "restarting" && report.Phase != "failed") {
+				return
+			}
+			err = broker.Handle(request.Context(), name, envelope)
+			if err == nil {
+				broker.mu.Lock()
+				if broker.peers[name] == current && current.status.UpgradeOperationID == report.OperationID &&
+					current.status.Version != report.Version &&
+					(current.status.LastUpgradeErr == "" || report.Phase == "failed") {
+					current.status.Draining = report.Phase != "failed"
+					current.status.LastUpgradeErr = report.Error
+				}
+				broker.mu.Unlock()
+				broker.notify()
+			}
 		case model.Accepted:
 			err = broker.Handle(request.Context(), name, envelope)
 		case model.TurnResult:

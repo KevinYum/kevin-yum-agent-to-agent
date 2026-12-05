@@ -60,6 +60,47 @@ a2a ctl feishu-probe --app-id cli_ab9863c054b85cc9 --secret-file /private/test-a
 
 `hub restart` 只写 `pending_restart`，再由 Guardian 执行。Node 给 CLI 子进程注入 `A2A_TURN_ID`，因此由 Turn 发起的重启默认等待其终态。没有 Guardian 时保留待重启意图并重试，不自行退出。
 
+## 统一跨平台发布与 Fleet 升级
+
+本地是唯一 CI/Release/CD 权威入口：`scripts/ci.sh` → `scripts/release.sh` → `scripts/deploy.sh`。禁止创建 `.github/workflows/`，不依赖 GitHub Actions。以下部署命令只在用户批准切换运行态后执行；离线开发不得操作生产库、Hub、Node 或发送飞书消息。
+
+```bash
+# clean tree + 完整本地 CI + 双平台无 CGO 构建
+bash scripts/release.sh --version v2026.12.05
+# 使用已构建 release；不传 --version 时先构建新版本
+bash scripts/deploy.sh --version v2026.12.05 --wait --timeout 600
+# --socket 必须放在 ctl 后
+a2a ctl --socket "$HOME/.local/share/a2a-v2/admin.sock" fleet status
+a2a ctl --socket "$HOME/.local/share/a2a-v2/admin.sock" fleet upgrade \
+  --version v2026.12.05 --nodes boe-cn,mac --hub
+a2a version --json
+a2a-guardian version --json
+```
+
+- Release 布局为 `releases/<version>/manifest.json` 与 `{linux-amd64,darwin-arm64}/{a2a,a2a-guardian}`。Manifest schema 固定 1，记录 commit、UTC 构建时间、平台、文件字节数和 SHA-256；版本名不可复用覆盖。`--out DIR` 改输出根目录，`--allow-dirty` / `--skip-ci` 仅供明确批准的隔离试验，不能代替提交门禁。`releases/` 为 Git 忽略的构建产物。
+- Hub 配置可设 `releases_dir`，默认 `<root>/releases`。Broker 已有 TLS listener（生产可配置 `:18787`）同时提供只读 `/releases/<version>/<path>`；复用 Node Bearer token 常量时间比较，支持 Range，不增加监听端口。Node 复用 pinned-TLS HTTP client，拒绝越界路径、错误大小、SHA 或平台身份。
+- `deploy.sh` 默认把 release 放入 `~/.local/share/a2a-v2/releases`，Hub 放入独立 `bin/a2a-<version>`，原子切 `bin/current` 与 `~/.local/bin/a2a`，然后调用 `fleet upgrade --hub`。可用 `--root`、`--releases`、`--bin-dir`、`--socket`、`--link` 显式指定隔离目录；自定义 Hub `releases_dir` 应与部署目标保持一致。脚本不写 `last_good`，不替换正在运行的 Guardian。`--wait` 打印 JSON 状态直到本次版本收敛，超时会报告 pending/draining/manual bootstrap，而不是假报成功。
+- 也可由 `fleet upgrade --hub --bin-dir /absolute/hub-bin` 校验并暂存本机 Hub candidate，再沿用 `PendingRestart`。不传 `--bin-dir` 时，`--hub` 仅请求平滑重启，调用者应已按部署脚本切好 `current`。
+- Fleet 意图只写现有 `meta`：`fleet_desired_release` 保存 operation ID、目标版本、目标节点和已验证 Manifest；`fleet_node_status:<node>` 保存库存和升级进度。不新增 schema，不改 `005.sql` / `006.sql` / `007.sql`，旧 schema-7 二进制可原样回滚。
+- 离线节点等待下次 Hello 幂等补发；没有 `upgrade_v1` 的旧 Node 继续接单并报告 `manual_bootstrap_required`。失败操作按 operation ID 锁定，不自动重试；核查修复后重新执行 `fleet upgrade` 会创建新 ID。`--force` 明确取消节点在途 Turn，否则等待自然完成；两种模式均等待结果与健康快照 ACK 后交接。
+- 排空状态在 Node `upgrade.json` 持久化，Hub 和 Node 同时拒绝新派发，Turn 保持排队；Hub 断连不取消已运行任务，也不清除 drain。候选下载到 `.partial-<version>`，断点续传后核验并执行 `version --json`（5 秒超时），原子安装版本文件，最终原子切 `current`，不覆盖 `last_good`。
+
+### Node 首次接入 Guardian
+
+先手动安装本机平台的 `a2a` 和 `a2a-guardian`，为 Node 使用独立于 Hub 的 binary/state/socket 目录，已有健康版本建立 `current` / `last_good`。只在该 Node 已由 Guardian 管理时启用 `--bin-dir`，避免退出 75 后无守护进程接手。
+
+```bash
+a2a-guardian ensure --bin-dir /private/node-bin --socket /private/node/guardian.sock \
+  --ready-file /private/node/ready.json --probation 2m -- \
+  node --node-id mac --hub-url wss://hub:18787/node --token-file /private/token \
+  --cert-sha256 SHA256 --state-dir /private/node --bin-dir /private/node-bin \
+  --ready-file /private/node/ready.json
+```
+
+`--ready-file` 与显式 `--health-url` 互斥。候选 30 秒内必须完成当前子进程 PID 的 WS 握手；通过首次握手后，即使 `connected:false`，只要进程存活且 ready file PID 匹配就不重启。Hub 默认 probation 10m，Node 可设 2m；晋升 `last_good` 前崩溃始终回滚，包括已通过首个健康探针的候选。Node 默认退出码 75 通知 Guardian 立即重启，不增加失败计数；可选 `--guardian-socket` 走 `POST /restart`。回滚后的旧 Node 从保留的 attempting/candidate 元数据锁定失败操作，防止无限升级循环。
+
+控制台仅在 Ready 节点旁显示轻量 `升级排空中`，或在 Hub 非 dev 且版本确实不同的时候显示 `版本待同步`；完整库存、能力和错误仍通过 `fleet status` JSON 查看。
+
 ## 交付与恢复
 
 - `.artifact-folders.json` 保持 v1 格式；Markdown 用 `lark-cli drive +import --as user --type docx`，其他格式用 `+upload`。
@@ -71,7 +112,7 @@ a2a ctl feishu-probe --app-id cli_ab9863c054b85cc9 --secret-file /private/test-a
 - 房间展示排序固定为 error > need_input > active > done/paused（无 P 前缀），同级按最近活动倒序；角色按 Error > Running > Idle 后按最近活动排序。角色当前 Running 优先于历史失败，重试显示 `Running（上轮失败重试中）`，房间标题同时统计 error/running。NEED_INPUT 不是普通暂停；DONE_PAUSED 是待验收完成，人工 `/pause` 会清除旧等待 meta。
 - Hub 根 JSON 的 `display_limit` 默认 8，所有 error/need_input/active 超额仍全显，只有 done/paused 使用剩余配额；卡片尾部报告省略数，Web/API 永不截断。API `last_activity_at` 为毫秒（不同于 Events 的秒），仅活动重排等待 2m 批次，状态变化即时请求刷新。
 - Schema 7 请求级探针需 Node 声明 `health_req_v1`；旧 Node 保持连接但显示 `待升级 node 探针`，旧 turn 数据只在 24h 独立标注，不混入实时分母。Hub 按累积计数 MAX 幂等合并，`compat_min=7`，不可回退到 Schema 6 写入器。仅在用户批准部署时迁移生产库及切换 Hub/Node，隔离验收须以只读连接一致性备份生产库，在 `/tmp/test-mig-v7.db` 副本迁移、检查完整性后删除；禁止启动第二个生产 Hub 或修改生产置顶卡。
-- Guardian 每秒采样本地 liveness，30 秒启动窗口；通过检查后连续 3 次失败才重启，连续健康 60 秒清零失败计数，10 分钟晋升 `last_good`。Hub stderr 同时进入 `<bin-dir>/hub.stderr.log` 和告警尾部；Webhook 遵循默认代理和 `NO_PROXY`。二进制目录使用 `a2a-<sha>` 和 `current` / `last_good` 软链。WS 断连只告警，不重启 Hub；无限重试退避上限 300 秒。
+- Guardian 每秒采样本地 liveness，30 秒启动窗口；通过检查后连续 3 次失败才重启，连续健康 60 秒清零失败计数，默认 10 分钟晋升 `last_good`（`--probation` 可配置）。晋升之前崩溃始终回滚，不因首个探针成功解除保护。Hub stderr 同时进入 `<bin-dir>/hub.stderr.log` 和告警尾部；Webhook 遵循默认代理和 `NO_PROXY`。二进制目录使用 `a2a-<version>` 和 `current` / `last_good` 软链。WS 断连只告警，不重启 Hub；无限重试退避上限 300 秒。
 - schema v3 仅新增 Agent `provider` 列，保留 v1 `codex_provider` 并传入 Codex CLI，`compat_min=1`；迁移前沿用 Phase 1A 的 `VACUUM INTO` 一致性备份。
 
 ## 离线验收

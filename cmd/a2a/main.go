@@ -22,10 +22,14 @@ import (
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/feishu"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/hub"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/node"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/version"
 )
 
 func main() {
 	if err := run(); err != nil {
+		if errors.Is(err, node.ErrUpgradeRestart) {
+			os.Exit(75)
+		}
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -33,12 +37,14 @@ func main() {
 
 func run() error {
 	if len(os.Args) < 2 {
-		return errors.New("usage: a2a hub|node|ctl [options]")
+		return errors.New("usage: a2a version|hub|node|ctl [options]")
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	var err error
 	switch os.Args[1] {
+	case "version":
+		err = version.Command(os.Args[2:], os.Stdout)
 	case "hub":
 		err = runHub(ctx, os.Args[2:])
 	case "node":
@@ -46,7 +52,7 @@ func run() error {
 	case "ctl":
 		err = runCtl(ctx, os.Args[2:])
 	case "--help", "-h":
-		fmt.Println("a2a hub --config PATH\na2a node --hub-url URL --node-id mac|boe-cn --token TOKEN --state-dir PATH [--cert-sha256 SHA256]\na2a ctl [--socket PATH] hub|room|role|workflow|turn|say|dispatch|timer|artifact|migrate-v1|feishu-probe")
+		fmt.Println("a2a version [--json]\na2a hub --config PATH\na2a node --hub-url URL --node-id mac|boe-cn --token TOKEN --state-dir PATH [--cert-sha256 SHA256] [--bin-dir PATH] [--guardian-socket PATH] [--ready-file PATH]\na2a ctl [--socket PATH] fleet|hub|room|role|workflow|turn|say|dispatch|timer|artifact|migrate-v1|feishu-probe")
 	default:
 		err = errors.New("unknown subcommand")
 	}
@@ -98,6 +104,9 @@ func runNode(ctx context.Context, args []string) error {
 	tokenFile := flags.String("token-file", "", "Bearer token file")
 	directory := flags.String("state-dir", "", "Local node state directory")
 	fingerprint := flags.String("cert-sha256", "", "Pinned certificate SHA-256")
+	binDir := flags.String("bin-dir", "", "Enable self-upgrade using versioned binaries")
+	guardianSocket := flags.String("guardian-socket", "", "Optional guardian restart Unix socket")
+	readyFile := flags.String("ready-file", "", "Atomic node readiness JSON file")
 	flags.StringVar(fingerprint, "tls-fingerprint", "", "Alias for --cert-sha256")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -131,6 +140,7 @@ func runNode(ctx context.Context, args []string) error {
 		return err
 	}
 	executor.Client, executor.HubURL, executor.Token = client, *address, *token
+	executor.BinDir, executor.GuardianSocket, executor.ReadyFile = *binDir, *guardianSocket, *readyFile
 	return executor.Run(ctx)
 }
 
@@ -151,7 +161,7 @@ func runCtl(ctx context.Context, args []string) error {
 	operation := args[0]
 	args = args[1:]
 	switch operation {
-	case "hub", "room", "role", "timer", "artifact", "workflow", "turn":
+	case "hub", "fleet", "room", "role", "timer", "artifact", "workflow", "turn":
 		if len(args) == 0 {
 			return errors.New("missing action")
 		}
@@ -166,6 +176,11 @@ func runCtl(ctx context.Context, args []string) error {
 		defaultRole, defaultTurn = "", ""
 	}
 	flags := flag.NewFlagSet(operation, flag.ContinueOnError)
+	flags.StringVar(&command.Version, "version", "", "Release version")
+	flags.StringVar(&command.Nodes, "nodes", "all", "Fleet targets: all or comma-separated node names")
+	flags.BoolVar(&command.Hub, "hub", false, "Schedule smooth Hub restart")
+	flags.BoolVar(&command.Force, "force", false, "Cancel active node turns before upgrade")
+	flags.StringVar(&command.BinDir, "bin-dir", "", "Stage Hub release in versioned binary directory")
 	flags.StringVar(&command.Template, "template", "", "dev-ship, batch-case, quick-fix or none")
 	flags.StringVar(&command.Step, "step", "", "Workflow step ID")
 	flags.StringVar(&command.Approve, "approve", "", "Atomically approve an initial root gate on activation")

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -25,6 +26,7 @@ import (
 )
 
 type Config struct {
+	ReleasesDir    string `json:"releases_dir"`
 	Root           string `json:"root"`
 	AdminSocket    string `json:"admin_socket"`
 	GuardianSocket string `json:"guardian_socket"`
@@ -47,6 +49,7 @@ type Config struct {
 }
 
 type Hub struct {
+	fleetMu        sync.Mutex
 	Config         Config
 	Store          *store.Store
 	Broker         *broker.Broker
@@ -91,6 +94,9 @@ func Open(ctx context.Context, config Config) (*Hub, error) {
 	if config.AdminSocket == "" {
 		config.AdminSocket = filepath.Join(config.Root, "admin.sock")
 	}
+	if config.ReleasesDir == "" {
+		config.ReleasesDir = filepath.Join(config.Root, "releases")
+	}
 	config.AdminSocket, err = filepath.Abs(config.AdminSocket)
 	if err != nil {
 		return nil, err
@@ -132,6 +138,14 @@ func Open(ctx context.Context, config Config) (*Hub, error) {
 		Feishu: adapter, Cards: feishu.NewCards(database, bot), Artifacts: &artifact.ArtifactPublisher{Root: config.Root},
 		Started: time.Now(), lock: lock, snapshotWake: make(chan struct{}, 1)}
 	transport.Handle = func(ctx context.Context, node string, envelope model.Envelope) error {
+		if envelope.Type == model.UpgradeStatus {
+			return hub.upgradeReport(ctx, node, envelope)
+		}
+		if envelope.Type == model.Hello {
+			if err := hub.fleetHello(ctx, node, envelope); err != nil {
+				return err
+			}
+		}
 		if envelope.Type == model.HealthReport {
 			var snapshots []model.RequestMetricSnapshot
 			if err := json.Unmarshal(envelope.Payload, &snapshots); err != nil {
@@ -141,6 +155,7 @@ func Open(ctx context.Context, config Config) (*Hub, error) {
 		}
 		return control.Handle(ctx, node, envelope)
 	}
+	transport.Ready = hub.reconcileFleetNode
 	database.Changed = func() { adapter.Notify(); hub.wakeSnapshots() }
 	transport.Changed = func() { control.Wake(); hub.wakeSnapshots() }
 	adapter.StateChanged = hub.wakeSnapshots
@@ -241,6 +256,15 @@ func (hub *Hub) Run(ctx context.Context) error {
 	})
 	brokerMux := http.NewServeMux()
 	brokerMux.Handle("/node", hub.Broker)
+	brokerMux.HandleFunc("/releases/", hub.serveRelease)
+	// Reject release traversal before ServeMux can redirect a cleaned path.
+	brokerHandler := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if strings.HasPrefix(request.URL.Path, "/releases/") {
+			hub.serveRelease(writer, request)
+			return
+		}
+		brokerMux.ServeHTTP(writer, request)
+	})
 	healthMux := http.NewServeMux()
 	healthMux.HandleFunc("GET /healthz", hub.Health)
 	adminMux := http.NewServeMux()
@@ -257,7 +281,7 @@ func (hub *Hub) Run(ctx context.Context) error {
 		tls              bool
 	}{
 		{"unix", hub.Config.AdminSocket, adminMux, false},
-		{"tcp", hub.Config.Listen, brokerMux, hub.Config.CertFile != ""},
+		{"tcp", hub.Config.Listen, brokerHandler, hub.Config.CertFile != ""},
 		{"tcp", hub.Config.HealthListen, healthMux, false},
 	}
 	for _, spec := range listeners {

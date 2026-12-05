@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/version"
 )
 
 type Snapshot struct {
@@ -70,6 +71,7 @@ type ModelHealth struct {
 }
 
 type HubState struct {
+	Version     string    `json:"version"`
 	PID         int       `json:"pid"`
 	StartedAt   time.Time `json:"started_at"`
 	Uptime      float64   `json:"uptime_seconds"`
@@ -77,6 +79,8 @@ type HubState struct {
 }
 
 type Node struct {
+	Version        string          `json:"version"`
+	Draining       bool            `json:"draining"`
 	Name           string          `json:"name"`
 	State          model.Readiness `json:"state"`
 	LastHeartbeat  *time.Time      `json:"last_heartbeat"`
@@ -201,7 +205,7 @@ func (console *Console) snapshot(ctx context.Context) (Snapshot, error) {
 	state := Snapshot{
 		DisplayLimit: console.config.DisplayLimit,
 		At:           now,
-		Hub: HubState{PID: os.Getpid(), StartedAt: console.config.Started,
+		Hub: HubState{PID: os.Getpid(), StartedAt: console.config.Started, Version: version.Version,
 			Uptime: max(0, now.Sub(console.config.Started).Seconds()), WSConnected: console.config.Connected()},
 		Nodes: []Node{}, Rooms: []Room{}, Events: []Event{},
 		Tasks: []Task{}, Coordinators: []AgentView{}, Workers: []AgentView{}, Models: []ModelHealth{},
@@ -400,6 +404,7 @@ FROM events ORDER BY created_at DESC,rowid DESC LIMIT 50`, func(rows *sql.Rows) 
 			status.State = model.NotReady
 		}
 		state.Nodes = append(state.Nodes, Node{Name: name, State: status.State,
+			Version: status.Version, Draining: status.Draining,
 			LastHeartbeat: timestamp(status.LastLeaseMono), StateChangedAt: timestamp(status.StateChangedAt),
 			ActiveTurns: activeTurns[name], Caps: slices.Clone(status.Caps)})
 	}
