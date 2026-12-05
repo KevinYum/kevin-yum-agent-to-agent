@@ -50,7 +50,7 @@ a2a ctl timer set --room <id> --role worker-auditor --interval 15m --count 32 --
 S1 → S2 → S2R → 回写锁版并执行 S3 → S3R → 回写锁版 → Auditor 代码快检 → S4 → S5（每模型 ≥2 卷）→ S5R → 人工准出。
 
 1. Worker 在 S2/S3/S5 交付时停在该题只读快照，给 Coordinator 版本、文件和证据清单；其他题可继续推进。
-2. Reviewer 在 review/round-N/ 输出全部非 GPT 改写定稿 rewrites/、rewrites-sha256.json 和独立 QC JSON。不得直接回写 Worker checkout。DAG 不自动回调 Coordinator，Reviewer 必须用 `a2a ctl dispatch --role coordinator --text "<题号、阶段、版本、QC 路径及抽核请求>"` 显式交接（房间继承 A2A_ROOM_ID），读到版本绑定的决策后才成功结束审阅节点，避免后继回写抢跑；只允许请求 Coordinator，不直接派单执行 Worker。
+2. Reviewer 在 review/round-N/ 输出全部非 GPT 改写定稿 rewrites/、rewrites-sha256.json 和独立 QC JSON。不得直接回写 Worker checkout。完成时在最终回包列明题号、阶段、版本、QC 路径及抽核请求并结束本轮；自由派单由 Hub 自动以 `[WORKER_RESULT]` 回调 Coordinator，DAG 则由显式 Coordinator 核验后继节点签发版本绑定决策后再推进回写。Worker 不原地等待、不调用 `a2a ctl dispatch` 或 `a2a ctl say` 手动交接，也不直接派单其他 Worker。
 3. Coordinator 抽核实际 `validate_scope_result.py` 的 schema 2.0 结果与退出码 0，再签发回写或相邻打回。
 4. Worker 在下一阶段开头逐字节回写并核验 SHA-256，运行原生 `--validate-case` / 单测。S3 开头锁 S2；S3R 后用独立回写节点锁 S3，之后 Auditor 检查这个实际版本。
 5. Auditor PASS 绑定当前内容摘要；后续改动题面、判据、初态或受检代码会使证据失效，必须重审。S4 打包/参考解修复也应审查变更后重过双控，不得拿旧 PASS 放行 S5。

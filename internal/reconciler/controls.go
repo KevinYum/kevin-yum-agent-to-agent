@@ -186,6 +186,7 @@ type ReplyMeta struct {
 	RetryReason   string
 	NextTargets   []string
 	HasNextTarget bool
+	SkipFeishu    bool
 }
 
 func ParseReplyMeta(reply string) (ReplyMeta, string) {
@@ -204,6 +205,9 @@ func ParseReplyMeta(reply string) (ReplyMeta, string) {
 				continue
 			case "CARD_TITLE":
 				meta.CardTitle = workflow.Truncate(value, 24)
+				continue
+			case "FEISHU_POST":
+				meta.SkipFeishu = strings.EqualFold(value, "SKIP")
 				continue
 			case "NODE_RETRY":
 				fields := strings.Fields(value)

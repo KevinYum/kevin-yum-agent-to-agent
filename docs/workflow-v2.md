@@ -55,7 +55,11 @@ a2a ctl turn cancel --room demo --role worker-coder
 
 Go 纯函数生成 SVG，不压缩链，完整展示每个节点；超过 32 节点使用紧凑框，宽层每行最多 8 节点。可选 rasterizer 通过 `uv run --no-project --index-url https://bytedpypi.byted.org/simple --with resvg-py` 使用系统 Noto Sans CJK 字体，内外统一限时 10 秒，长边动态缩放到不超过 4096px，PNG 上限 8 MiB，失败不阻断卡片。文字降级在超过 20 节点时仅展示前沿就绪与运行/待批/失败节点，折叠远端待执行项；阻塞列表最多列 5 项。图片按 SVG SHA-256 缓存在 `img_cache:*`；brief 的置顶 ID/轮换状态放 `card_slot:<room>:brief`，不改 rooms 表。总控仍只有原 `🌐 A2A 全局控制台` 与控制台按钮；Console、Runner、总控展示保持基线。
 
-回复指令行 `CARD_TITLE:`（最多 24 字）、`TASK_STATE:`、`NODE_RETRY:`、`NEXT_TARGET:` 不出现在正文。异常红、系统回执灰、待拍板紫、完成待验收绿、进展青、总控/Coordinator 默认蓝；节点 NotReady 告警保留橙色警示，不降级成普通灰色操作回执。Worker 默认静默，仅更新置顶卡。所有卡片带去 Markdown/@ 的 60 字内会话摘要；最终门批准沿用已有绿卡，只发灰色操作与验收回执，不再重复发绿卡。完整完成态 DAG 可通过 `/workflow` 保存到聊天历史。
+回复指令行 `CARD_TITLE:`（最多 24 字）、`TASK_STATE:`、`NODE_RETRY:`、`NEXT_TARGET:`、`FEISHU_POST:` 不出现在正文。异常红、系统回执灰、待拍板紫、完成待验收绿、进展青、总控/Coordinator 默认蓝；节点 NotReady 告警保留橙色警示，不降级成普通灰色操作回执。Worker 默认静默，仅更新置顶卡。所有卡片带去 Markdown/@ 的 60 字内会话摘要；最终门批准沿用已有绿卡，只发灰色操作与验收回执，不再重复发绿卡。完整完成态 DAG 可通过 `/workflow` 保存到聊天历史。
+
+Coordinator 内部交接或巡检可用 `FEISHU_POST: SKIP`（值不区分大小写，缺失或无效值仍正常发卡）：仅在无用户输入的 `dispatch_result` / `dispatch` / `timer` 普通成功回复中不创建 reply outbox 行，空正文也不补确认卡；状态应用、健康记录、OnIt 清理和 `NEXT_TARGET` 派单照常执行。人类文字/语音、`NEED_INPUT`、`DONE_PAUSED`、无效派单诊断、异常和 DAG 生成的卡片/阶段 checkpoint 均不静默，工作流状态隔离与验收回执不变。
+
+带调用者 Turn 的 Worker `ctl dispatch` 和 `ctl say` 均被拒绝，避免手动报告与自动 `[WORKER_RESULT]` 重复；Worker 应直接结束本轮，DAG 节点由后继接续。外部 CLI（无调用者 Turn）及 Coordinator 的合法派单、同群/跨群 say 保持不变。
 
 Card 2.0 正文中的 `<at id=...></at>` 仅显示提及标签，不产生 IM 层的 `mentions`。配置 owner 时，异常告警、待拍板（`NEED_INPUT` / `gate`）、待验收（`DONE_PAUSED` / `done`）卡片发送成功后，会直接回复该卡一条 `<at user_id="..."></at> <卡片标题>` 文本，触发会话列表的 `[有人@我]`、`@我` 与提及推送，同时保留卡内标签。文本回复使用由卡片 UUID 和 `:mention` 派生的稳定 UUID 去重；失败仅记录告警，不改变卡片的 `sent` 状态或重发卡片。普通回复不触发该通知；显式标记为里程碑、巡检、Worker 汇报、跨群消息或系统回执的卡片，即使正文带有待拍板或待验收状态行，也不触发通知。
 
