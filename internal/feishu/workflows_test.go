@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -13,6 +15,7 @@ import (
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/workflow"
+	"github.com/google/uuid"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	"golang.org/x/time/rate"
 )
@@ -148,6 +151,183 @@ func TestSemanticCardsAndPreview(t *testing.T) {
 	board := pinnedCard("board", "任务看板 · **build** <at id=owner></at> (1/3)\nbody", "blue")
 	if preview := board["config"].(map[string]any)["summary"].(map[string]string)["content"]; preview != "任务看板 · build (1/3)" {
 		t.Fatal(preview)
+	}
+}
+
+// Card 2.0 mention chips do not create IM mentions; only selected cards need a text reply.
+func TestFlushMessagesMentionReplies(t *testing.T) {
+	for _, test := range []struct {
+		name, kind, payload, metadata, owner string
+		mention                              bool
+	}{
+		{"alert", "alert", `{"tag":"ROLE_ERROR","role_id":"worker-1","phase":"Failed","reason":"exit"}`, "", "owner", true},
+		{"gate", "reply", `"CARD_TITLE: Plan\nbody"`, `{"card_kind":"gate"}`, "owner", true},
+		{"need-input", "reply", `"TASK_STATE: NEED_INPUT\nbody"`, "", "owner", true},
+		{"done", "reply", `"body"`, `{"card_kind":"done","title":"Review"}`, "owner", true},
+		{"done-paused", "reply", `"TASK_STATE: DONE_PAUSED\nbody"`, "", "owner", true},
+		{"metadata-state", "reply", `"body"`, `{"state":"NEED_INPUT"}`, "owner", true},
+		{"normal", "reply", `"body"`, "", "owner", false},
+		{"active", "reply", `"TASK_STATE: ACTIVE\nbody"`, "", "owner", false},
+		{"milestone", "reply", `"body"`, `{"card_kind":"milestone"}`, "owner", false},
+		{"patrol", "reply", `"body"`, `{"card_kind":"patrol"}`, "owner", false},
+		{"worker-report", "reply", `"body"`, `{"card_kind":"worker_report"}`, "owner", false},
+		{"relay", "reply", `"body"`, `{"card_kind":"relay"}`, "owner", false},
+		{"status", "status_card", `"body"`, "", "owner", false},
+		{"status-gate", "status_card", `"TASK_STATE: NEED_INPUT\nbody"`, `{"card_kind":"gate"}`, "owner", false},
+		{"system", "reply", `"TASK_STATE: DONE_PAUSED\nbody"`, `{"card_kind":"system"}`, "owner", false},
+		{"milestone-state", "reply", `"TASK_STATE: DONE_PAUSED\nbody"`, `{"card_kind":"milestone"}`, "owner", false},
+		{"patrol-state", "reply", `"TASK_STATE: NEED_INPUT\nbody"`, `{"card_kind":"patrol"}`, "owner", false},
+		{"worker-report-state", "reply", `"TASK_STATE: NEED_INPUT\nbody"`, `{"card_kind":"worker_report"}`, "owner", false},
+		{"relay-state", "reply", `"TASK_STATE: NEED_INPUT\nbody"`, `{"card_kind":"relay"}`, "owner", false},
+		{"no-owner-alert", "alert", `"failure"`, "", "", false},
+		{"no-owner-gate", "reply", `"body"`, `{"card_kind":"gate"}`, "", false},
+		{"no-owner-done", "reply", `"body"`, `{"card_kind":"done"}`, "", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const cardID = "card/id?value=1"
+			type message struct {
+				MsgType string `json:"msg_type"`
+				Content string `json:"content"`
+				UUID    string `json:"uuid"`
+				path    string
+			}
+			received := make(chan message, 10)
+			adapter, _ := setup(t, func(writer http.ResponseWriter, request *http.Request) {
+				if request.Method != http.MethodPost {
+					t.Errorf("unexpected request method: %s", request.Method)
+				}
+				var body message
+				if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				body.path = request.URL.EscapedPath()
+				received <- body
+				id := cardID
+				if strings.HasSuffix(body.path, "/reply") {
+					id = "mention-reply"
+				}
+				fmt.Fprintf(writer, `{"code":0,"data":{"message_id":%q}}`, id)
+			})
+			adapter.Owner = test.owner
+			ctx := context.Background()
+			item := model.OutboxItem{OutboxID: test.name, RoomID: "room", Kind: test.kind,
+				FeishuUUID: uuid.NewSHA1(uuid.NameSpaceOID, []byte(test.name)).String(), State: "pending",
+				Payload: json.RawMessage(test.payload), Meta: json.RawMessage(test.metadata)}
+			if err := adapter.Store.Write(ctx, func(transaction *store.Tx) error {
+				return transaction.PutOutbox(item)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := adapter.FlushMessages(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := 1
+			if test.mention {
+				want++
+			}
+			if len(received) != want {
+				t.Fatalf("got %d requests, want %d (one card and at most one mention reply)", len(received), want)
+			}
+			cardMessage := <-received
+			if cardMessage.path != "/open-apis/im/v1/messages" || cardMessage.MsgType != "interactive" || cardMessage.UUID != item.FeishuUUID {
+				t.Fatal("unexpected card request", cardMessage)
+			}
+			var card struct {
+				Schema string `json:"schema"`
+				Header struct {
+					Title struct {
+						Content string `json:"content"`
+					} `json:"title"`
+				} `json:"header"`
+				Body struct {
+					Elements []struct {
+						Content string `json:"content"`
+					} `json:"elements"`
+				} `json:"body"`
+			}
+			if err := json.Unmarshal([]byte(cardMessage.Content), &card); err != nil {
+				t.Fatal(err)
+			}
+			if card.Schema != "2.0" || len(card.Body.Elements) == 0 ||
+				strings.Contains(card.Body.Elements[0].Content, "<at id=owner></at>") != test.mention {
+				t.Fatal("unexpected card mention chip", cardMessage.Content)
+			}
+			if test.mention {
+				reply := <-received
+				var content struct {
+					Text string `json:"text"`
+				}
+				if err := json.Unmarshal([]byte(reply.Content), &content); err != nil {
+					t.Fatal(err)
+				}
+				wantUUID := uuid.NewSHA1(uuid.NameSpaceOID, []byte(item.FeishuUUID+":mention")).String()
+				if reply.path != "/open-apis/im/v1/messages/"+url.PathEscape(cardID)+"/reply" || reply.MsgType != "text" ||
+					reply.UUID != wantUUID || content.Text != fmt.Sprintf("<at user_id=%q></at> %s", test.owner, card.Header.Title.Content) ||
+					strings.ContainsAny(content.Text, "\r\n") {
+					t.Fatal("unexpected IM mention reply", reply, content)
+				}
+			}
+			var state, messageID string
+			if err := adapter.Store.ReadDB.QueryRowContext(ctx, "SELECT state,message_id FROM outbox WHERE outbox_id=?", item.OutboxID).
+				Scan(&state, &messageID); err != nil || state != "sent" || messageID != cardID {
+				t.Fatal("card delivery was not retained", state, messageID, err)
+			}
+		})
+	}
+}
+
+// A failed mention reply must not fail or resend the already-delivered card.
+func TestFlushMessagesMentionReplyFailure(t *testing.T) {
+	for _, test := range []struct {
+		name, state string
+		cardStatus  int
+		replyStatus int
+		wantReplies int32
+	}{
+		{"reply-failure", "sent", http.StatusOK, http.StatusInternalServerError, 1},
+		{"card-failure", "failed", http.StatusInternalServerError, http.StatusOK, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var cards, replies atomic.Int32
+			adapter, _ := setup(t, func(writer http.ResponseWriter, request *http.Request) {
+				switch request.URL.Path {
+				case "/open-apis/im/v1/messages":
+					cards.Add(1)
+					writer.WriteHeader(test.cardStatus)
+					fmt.Fprint(writer, `{"code":0,"data":{"message_id":"card"}}`)
+				case "/open-apis/im/v1/messages/card/reply":
+					replies.Add(1)
+					writer.WriteHeader(test.replyStatus)
+					fmt.Fprint(writer, `{"code":0,"data":{"message_id":"mention-reply"}}`)
+				default:
+					t.Errorf("unexpected API request: %s", request.URL.Path)
+				}
+			})
+			ctx := context.Background()
+			if err := adapter.Store.Write(ctx, func(transaction *store.Tx) error {
+				return enqueue(transaction, "room", test.name, "alert", "failure")
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := adapter.FlushMessages(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var state string
+			var attempts int
+			var retry int64
+			if err := adapter.Store.ReadDB.QueryRowContext(ctx, "SELECT state,attempts,next_retry_at FROM outbox WHERE turn_id=?", test.name).
+				Scan(&state, &attempts, &retry); err != nil {
+				t.Fatal(err)
+			}
+			if state != test.state || attempts != 1 || cards.Load() != 1 || replies.Load() != test.wantReplies ||
+				(test.state == "sent" && retry != 0) {
+				t.Fatal("incorrect delivery state after failure", state, attempts, retry, cards.Load(), replies.Load())
+			}
+		})
 	}
 }
 

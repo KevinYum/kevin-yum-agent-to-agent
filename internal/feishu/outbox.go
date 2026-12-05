@@ -58,8 +58,14 @@ func cleanTaskTitle(slug string) string {
 }
 
 func ReplyCardWithContext(payload json.RawMessage, kind string, context CardContext) map[string]any {
+	card, _, _ := buildReplyCard(payload, kind, context)
+	return card
+}
+
+func buildReplyCard(payload json.RawMessage, kind string, context CardContext) (card map[string]any, title string, mention bool) {
 	var text string
-	color, title := "blue", "💬 任务回复"
+	color := "blue"
+	title = "💬 任务回复"
 	if context.RoomKind == "concierge" {
 		title = "🧭 总控台"
 	} else if slug := cleanTaskTitle(context.RoomSlug); slug != "" {
@@ -115,7 +121,6 @@ func ReplyCardWithContext(payload json.RawMessage, kind string, context CardCont
 			state = metadata.State
 		}
 	}
-	mention := false
 	switch {
 	case kind == "alert":
 		title, color, mention = "🚨 异常告警", "red", true
@@ -131,16 +136,18 @@ func ReplyCardWithContext(payload json.RawMessage, kind string, context CardCont
 		title, color = "📨 跨群消息", "wathet"
 	case kind == "status_card" || cardKind == "system":
 		title, color = "⚙️ 系统回执", "grey"
-	case state == "NEED_INPUT" || cardKind == "gate":
-		title, color, mention = "🙋 待你拍板", "purple", true
-	case state == "DONE_PAUSED" || cardKind == "done":
-		title, color, mention = "✅ 已完成 · 待验收", "green", true
-	case state == "ACTIVE" || cardKind == "milestone":
+	case cardKind == "milestone":
 		title, color = "📊 进展同步", "turquoise"
 	case cardKind == "patrol":
 		title, color = "⏱️ 定时巡检", "turquoise"
 	case cardKind == "worker_report":
 		title, color = "📦 Worker 上报", "blue"
+	case state == "NEED_INPUT" || cardKind == "gate":
+		title, color, mention = "🙋 待你拍板", "purple", true
+	case state == "DONE_PAUSED" || cardKind == "done":
+		title, color, mention = "✅ 已完成 · 待验收", "green", true
+	case state == "ACTIVE":
+		title, color = "📊 进展同步", "turquoise"
 	}
 	if short != "" {
 		title += " · " + string([]rune(short)[:min(len([]rune(short)), 24)])
@@ -148,7 +155,7 @@ func ReplyCardWithContext(payload json.RawMessage, kind string, context CardCont
 	if mention && context.Owner != "" {
 		text = "<at id=" + html.EscapeString(context.Owner) + "></at>\n" + text
 	}
-	card := CardWithImage(title, text, color, context.ImageKey)
+	card = CardWithImage(title, text, color, context.ImageKey)
 	if !context.At.IsZero() {
 		body := card["body"].(map[string]any)
 		elements := body["elements"].([]any)
@@ -158,7 +165,7 @@ func ReplyCardWithContext(payload json.RawMessage, kind string, context CardCont
 		})
 		body["elements"] = elements
 	}
-	return card
+	return card, title, mention
 }
 
 func (adapter *Adapter) FlushMessages(ctx context.Context) error {
@@ -196,8 +203,9 @@ func (adapter *Adapter) FlushMessages(ctx context.Context) error {
 				item.Payload, _ = json.Marshal(text + "\n\n" + image.Fallback)
 			}
 		}
-		id, failure := adapter.Bot.send(ctx, chat, item.FeishuUUID, ReplyCardWithContext(item.Payload, item.Kind,
-			CardContext{RoomKind: roomKind, RoomSlug: slug, Owner: adapter.Owner, Meta: item.Meta, ImageKey: image.Key, At: time.Now()}))
+		card, title, mention := buildReplyCard(item.Payload, item.Kind,
+			CardContext{RoomKind: roomKind, RoomSlug: slug, Owner: adapter.Owner, Meta: item.Meta, ImageKey: image.Key, At: time.Now()})
+		id, failure := adapter.Bot.send(ctx, chat, item.FeishuUUID, card)
 		checkCompletion := false
 		if err := adapter.Store.Write(ctx, func(transaction *store.Tx) error {
 			state, retry := "sent", int64(0)
@@ -218,6 +226,14 @@ func (adapter *Adapter) FlushMessages(ctx context.Context) error {
 		}
 		if failure == nil && adapter.ReplySent != nil {
 			adapter.ReplySent(item.RoomID, time.Now())
+		}
+		if failure == nil && mention && adapter.Owner != "" {
+			// Card 2.0 mention chips are visual only; a text reply creates the IM mention.
+			dedup := uuid.NewSHA1(uuid.NameSpaceOID, []byte(item.FeishuUUID+":mention")).String()
+			text := fmt.Sprintf("<at user_id=%q></at> %s", adapter.Owner, title)
+			if _, err := adapter.Bot.replyText(ctx, id, dedup, text); err != nil {
+				slog.Warn("Mention reply failed", "room", item.RoomID, "outbox", item.OutboxID, "message", id, "error", err)
+			}
 		}
 		if checkCompletion {
 			if err := adapter.checkCompletionReaction(ctx, item.RoomID, id); err != nil && ctx.Err() == nil {

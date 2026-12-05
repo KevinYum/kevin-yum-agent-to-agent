@@ -115,6 +115,22 @@ func (bot *Bot) send(ctx context.Context, chatID, dedup string, card any) (strin
 	return result.MessageID, err
 }
 
+func (bot *Bot) replyText(ctx context.Context, messageID, dedup, text string) (string, error) {
+	content, err := json.Marshal(map[string]string{"text": text})
+	if err != nil {
+		return "", err
+	}
+	var result struct {
+		MessageID string `json:"message_id"`
+	}
+	_, err = bot.request(ctx, "POST", "/im/v1/messages/"+url.PathEscape(messageID)+"/reply", nil,
+		map[string]any{"msg_type": "text", "content": string(content), "uuid": dedup}, &result)
+	if err == nil && result.MessageID == "" {
+		err = errors.New("missing reply message ID")
+	}
+	return result.MessageID, err
+}
+
 func (bot *Bot) UploadImage(ctx context.Context, pngBytes []byte) (string, error) {
 	var result struct {
 		ImageKey string `json:"image_key"`
