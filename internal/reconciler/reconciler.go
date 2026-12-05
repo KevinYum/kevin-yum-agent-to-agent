@@ -262,6 +262,66 @@ func addEvent(transaction *store.Tx, roomID, turnID, kind string, payload any) e
 		Kind: kind, Payload: data, CreatedAt: time.Now().Unix()})
 }
 
+func workerRoleFromPrompt(prompt string) string {
+	line, _, _ := strings.Cut(prompt, "\n")
+	if !strings.HasPrefix(line, "[WORKER_RESULT]") {
+		return ""
+	}
+	for _, field := range strings.Fields(line) {
+		if role, ok := strings.CutPrefix(field, "role="); ok && role != "" {
+			return role
+		}
+	}
+	return ""
+}
+
+func replyNotice(transaction *store.Tx, turn model.Turn, reply string) error {
+	data, _ := json.Marshal(reply)
+	parsed, _ := ParseReplyMeta(reply)
+	metaMap := map[string]any{}
+	if parsed.State == "DONE_PAUSED" {
+		metaMap["card_kind"] = "done"
+		metaMap["solve_on_ack"] = true
+	} else {
+		switch turn.Trigger {
+		case "timer":
+			metaMap["card_kind"] = "patrol"
+		case "dispatch_result":
+			kind, fallbackTitle := "worker_report", workerRoleFromPrompt(turn.Prompt)
+			if turn.ParentTurnID != "" {
+				if parent, err := transaction.Turn(turn.ParentTurnID); err == nil {
+					if parent.Trigger == "timer" {
+						kind = "patrol"
+					}
+					if parent.RoleID != "" {
+						fallbackTitle = parent.RoleID
+					}
+					if parent.WorkflowNodeID != "" {
+						if wf, wfErr := transaction.Workflow(turn.RoomID); wfErr == nil {
+							for _, node := range wf.Spec.Nodes {
+								if node.ID == parent.WorkflowNodeID && node.Title != "" {
+									fallbackTitle = node.Title
+									break
+								}
+							}
+						}
+					}
+				}
+			}
+			metaMap["card_kind"] = kind
+			if parsed.CardTitle == "" && fallbackTitle != "" {
+				metaMap["title"] = workflow.Truncate(fallbackTitle, 24)
+			}
+		}
+	}
+	var meta json.RawMessage
+	if len(metaMap) > 0 {
+		meta, _ = json.Marshal(metaMap)
+	}
+	return transaction.PutOutbox(model.OutboxItem{OutboxID: uuid.NewString(), RoomID: turn.RoomID, TurnID: turn.TurnID,
+		Kind: "reply", FeishuUUID: uuid.NewSHA1(uuid.NameSpaceOID, []byte(turn.TurnID+":reply")).String(), Payload: data, Meta: meta, State: "pending"})
+}
+
 func notice(transaction *store.Tx, roomID, turnID, kind, key string, payload any) error {
 	data, _ := json.Marshal(payload)
 	var meta json.RawMessage
@@ -756,7 +816,7 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 				}
 				reply = strings.TrimSpace(reply + "\n" + confirmation)
 			}
-			return notice(transaction, turn.RoomID, turn.TurnID, "reply", "reply", reply)
+			return replyNotice(transaction, turn, reply)
 		}
 		return nil
 	}

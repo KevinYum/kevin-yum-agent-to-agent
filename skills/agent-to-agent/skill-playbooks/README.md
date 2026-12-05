@@ -16,7 +16,7 @@
 
 | 目标 Skill | 适配手册 | 核心协同形态 |
 | --- | --- | --- |
-| a2a-self-evolution | [A2A 自身迭代](a2a-self-evolution.md) | 路径 A 小修直推、路径 B 双专家（Codex+Claude）架构收敛 + 审批边界 + 固定 GPT Worker worktree 实施与全集群平滑发布 |
+| a2a-self-evolution | [A2A 自身迭代](a2a-self-evolution.md) | 路径 A 小修直推、路径 B **架构双审 + 审批边界 + 固定 GPT Worker worktree 实施 + 实现双审（Codex+Claude）**与全集群无损收敛发布 |
 | mock-service-development | [代码与环境修复](mock-service-development.md) | CLI / Service 原生 worktree、互斥写域、按序合入 |
 | rl-case-creator | [出题与评测](rl-case-creator.md) | Coordinator 轻调度、Executor 实施、Reviewer 独立审改、Auditor 常驻双向监督 |
 

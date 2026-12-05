@@ -1,6 +1,6 @@
 # A2A 适配手册：`a2a-self-evolution`（A2A 引擎与 Skill 自身迭代）
 
-> 适用于在 `kevin-yum-agent-to-agent` 仓库内迭代 A2A 引擎（Go v2 Hub / Node / Guardian / Console / Workflow / 探针）或 `agent-to-agent` Skill 本身。沉淀「专家评审 → 审批边界 → 固定 GPT Worker 实施 → 全集群发布」的默认闭环，避免每次重复叮嘱。
+> 适用于在 `kevin-yum-agent-to-agent` 仓库内迭代 A2A 引擎（Go v2 Hub / Node / Guardian / Console / Workflow / 探针）或 `agent-to-agent` Skill 本身。沉淀「**架构双审 → 审批边界 → 固定 GPT Worker 实施 → 实现双审 → 全集群无损收敛发布**」的默认闭环，避免每次重复叮嘱。
 
 ---
 
@@ -11,7 +11,7 @@
 | 路径 | 触发条件 | 审批边界 | 默认执行闭环 |
 | --- | --- | --- | --- |
 | **A｜小修 / 明确单点改动** | 用户明确说「小 fix」或单点 UI/文案/Bug 修复，无架构分歧 | **无需二次请示** | Coordinator 或固定 GPT Worker 直接修复 → 跑通 `go vet` / `go test -race` / `scripts/ci.sh` → 直推 `origin/main` → 平滑上线（零打断在途任务） |
-| **B｜架构级 / 跨模块迭代** | 涉及协议、并发/状态机、数据库、CI/CD 发布、跨节点运维或新子系统 | **看是否已明确方向/授权**：<br>- 用户已给出明确方向或授权「定稿后直接开搞」→ 专家收敛后直接实施，仅遇真正未拍板的歧义/破坏性取舍才问用户；<br>- 用户未给明确方向且未预授权 → 专家收敛后给精简架构摘要，**等用户拍板后再写代码** | 双专家（Codex + Claude）并发评审收敛 → 隔离原生 `git worktree` 交固定 GPT Worker 实施 → 跑通全量本地 CI → 合并直推 `origin/main` → 统一全集群发布上线 → 清理临时角色/worktree |
+| **B｜架构级 / 跨模块迭代** | 涉及协议、并发/状态机、数据库、CI/CD 发布、跨节点运维或新子系统 | **看是否已明确方向/授权**：<br>- 用户已给出明确方向或授权「定稿后直接开搞」→ 架构双审收敛后直接实施，仅遇真正未拍板的歧义/破坏性取舍才问用户；<br>- 用户未给明确方向且未预授权 → 架构双审收敛后给精简摘要，**等用户拍板后再写代码** | **架构双审（Codex + Claude）**收敛 → 隔离原生 `git worktree` 交固定 GPT Worker 实施并跑通 `scripts/ci.sh` → **实现双审（Codex 只读代码复核 + Claude 纯软件审计）**清零阻塞项 → 合并直推 `origin/main` → 统一全集群无损发布收敛 → 清理临时角色/worktree |
 | **C｜独立子任务群** | 用户要求单开一个 A2A Task 群承接大型 A2A 专项改造 | 按用户指示建群 | `a2a ctl room create` 建群 + 挂固定 GPT Worker 与按需评审角色 + 启用标准 DAG/双置顶推进，上线仍经总控群统筹 Hub/Node 平滑切流 |
 
 ---
@@ -22,7 +22,7 @@
 | --- | --- | --- | --- |
 | **Coordinator（总控）** | `boe-cn` / `Gemini (gemini-4-neon-high)` | 定界与分流（路径 A/B/C）、并发征集双专家评审、把控审批边界、复核真实 diff 与测试日志、合入推 `main`、统筹全集群发布与清理 | 不在未收敛架构时直接乱改核心并发/协议层；不打断其他业务群在途容器/Worker |
 | **固定执行 Worker（GPT Worker）** | `boe-cn` / `ModelHub GPT` 或 `Ferry-GPT`（`codex`，如 `worker-a2a-dev` / `worker-<topic>`） | 在独立原生 `git worktree` 中落地代码、补全离线 `-race` 单测与文档、跑通 `bash scripts/ci.sh` 并在特性分支提交 | **独占本次特性 worktree**；禁止碰生产 DB、禁止重启生产 Hub/Node、禁止私自 `git push` 或发飞书消息 |
-| **按需架构/审计顾问** | `mac` / `Claude`（`claude-proxy`） + `boe-cn` / `Codex`（只读） | 路径 B 实施前并发做架构/边界评审，或复杂合入前做只读 diff 审查；随用随挂，完成后立即 `role detach` 卸载 | 全程只读；`Claude` 仅限 `mac` 且仅使用纯软件工程/分布式系统架构话术 |
+| **双审专家顾问（架构 + 实现双审）** | `mac` / `Claude`（`claude-proxy`） + `boe-cn` / `Codex`（只读） | 路径 B 必须过**两道双审**：① **架构双审**（开工前并发评审方案与边界）；② **实现双审**（GPT Worker 提交且 CI 全绿后、合入 `main` 前并发审查真实 `diff`、并发安全、回滚与测试覆盖）；随用随挂，审完立即 `role detach` 卸载 | 全程只读；`Claude` 仅限 `mac` 且仅使用纯软件工程/分布式系统架构与代码审计话术 |
 
 ---
 

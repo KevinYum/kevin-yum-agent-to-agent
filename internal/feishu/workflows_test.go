@@ -27,7 +27,9 @@ func TestSemanticCardsAndPreview(t *testing.T) {
 		{"done", "reply", "task", `"body"`, `{"card_kind":"done","title":"验收"}`, "✅ 已完成 · 待验收 · 验收", "green", true},
 		{"milestone", "reply", "task", `"TASK_STATE: ACTIVE\nbody"`, "", "📊 进展同步", "turquoise", false},
 		{"concierge", "reply", "concierge", `"body"`, "", "🧭 总控台", "blue", false},
-		{"coordinator", "reply", "task", `"body"`, "", "🧭 Coordinator", "blue", false},
+		{"task-default", "reply", "task", `"body"`, "", "💬 任务回复", "blue", false},
+		{"patrol", "reply", "task", `"body"`, `{"card_kind":"patrol","title":"worker-qa"}`, "⏱️ 定时巡检 · worker-qa", "turquoise", false},
+		{"worker-report", "reply", "task", `"body"`, `{"card_kind":"worker_report","title":"worker-exec-4"}`, "📦 Worker 上报 · worker-exec-4", "blue", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			card := ReplyCardWithContext(json.RawMessage(test.text), test.kind, CardContext{RoomKind: test.room, Owner: "owner", Meta: json.RawMessage(test.metadata)})
@@ -42,6 +44,9 @@ func TestSemanticCardsAndPreview(t *testing.T) {
 				t.Fatal(config)
 			}
 		})
+	}
+	if got := ReplyCardWithContext(json.RawMessage(`"body"`), "reply", CardContext{RoomKind: "task", RoomSlug: "[A2A] Lite>0.8根因排查与再加难"})["header"].(map[string]any)["title"].(map[string]string)["content"]; got != "💬 Lite>0.8根因排查与再加难" {
+		t.Fatal("unexpected task slug title", got)
 	}
 	summary := CardSummary("**标题**", "<at id=owner></at>\n# `代码` [链接](https://example.test)\t"+strings.Repeat("界", 70))
 	if !utf8.ValidString(summary) || len([]rune(summary)) != 60 || !strings.HasSuffix(summary, "…") || !strings.HasPrefix(summary, "标题：代码 链接 界") ||

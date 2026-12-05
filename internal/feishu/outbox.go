@@ -42,11 +42,27 @@ type CardContext struct {
 	At       time.Time
 }
 
+func cleanTaskTitle(slug string) string {
+	s := strings.TrimSpace(slug)
+	for _, prefix := range []string{"[SOLVED]", "[A2A]"} {
+		if strings.HasPrefix(s, prefix) {
+			s = strings.TrimSpace(strings.TrimPrefix(s, prefix))
+		}
+	}
+	runes := []rune(s)
+	if len(runes) > 24 {
+		return string(runes[:24])
+	}
+	return s
+}
+
 func ReplyCardWithContext(payload json.RawMessage, kind string, context CardContext) map[string]any {
 	var text string
-	color, title := "blue", "🧭 Coordinator"
+	color, title := "blue", "💬 任务回复"
 	if context.RoomKind == "concierge" {
 		title = "🧭 总控台"
+	} else if slug := cleanTaskTitle(context.RoomSlug); slug != "" {
+		title = "💬 " + slug
 	}
 	role, phase, systemTag := "", "", ""
 	if json.Unmarshal(payload, &text) != nil {
@@ -118,6 +134,10 @@ func ReplyCardWithContext(payload json.RawMessage, kind string, context CardCont
 		title, color, mention = "✅ 已完成 · 待验收", "green", true
 	case state == "ACTIVE" || cardKind == "milestone":
 		title, color = "📊 进展同步", "turquoise"
+	case cardKind == "patrol":
+		title, color = "⏱️ 定时巡检", "turquoise"
+	case cardKind == "worker_report":
+		title, color = "📦 Worker 上报", "blue"
 	}
 	if short != "" {
 		title += " · " + string([]rune(short)[:min(len([]rune(short)), 24)])
