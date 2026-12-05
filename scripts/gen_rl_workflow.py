@@ -78,14 +78,16 @@ def generate_workflow(
     add(
         "plan", "范围、写域与轨道确认", "coordinator", [],
         GOLDEN_RULE + f"Mode={mode}; entry={entry}; cases={','.join(cases)}; executor lanes={lanes}; "
-        f"reviewers={actual_reviewers}; auditors={actual_auditors}; ship-gate={ship_gate}. "
-        "Load the business skill and A2A playbook. Attach executors to lightweight lanes/exec-N/ "
+        + (f"reviewers={actual_reviewers}; auditors={actual_auditors}; ship-gate={ship_gate}. "
+           if shipping else f"auditors={actual_auditors}. ")
+        + "Load the business skill and A2A playbook. Attach executors to lightweight lanes/exec-N/ "
         "control directories, not a shared lane worktree. Bind each case's own worktree, branch "
         "and frozen S2/S3/S5 commits; keep one writer per case, hand off a frozen commit before "
         "changing tracks. Bind existing approved evidence for stages before the rework entry. "
         "Keep release/rework/explore in separate rooms or explicitly partitioned executor pools. "
-        "Attach worker-reviewer-1..R to review/rev-N/ and worker-auditor-1..A to audit/aud-N/. "
-        "Keep worker-auditor-patrol in audit/patrol/ on a separate 15m slot. "
+        + ("Attach worker-reviewer-1..R to review/rev-N/ and worker-auditor-1..A to audit/aud-N/. "
+           if shipping else "Attach worker-auditor-1..A to audit/aud-N/. ")
+        + "Keep worker-auditor-patrol in audit/patrol/ on a separate 15m slot. "
         "Do not mark missing gates as done or skip them. "
         + ("Record explicit user authorization for 1-roll exploration and deferred QC; "
            "this track cannot merge or enter the case pool."
@@ -280,7 +282,9 @@ def generate_workflow(
                 f"{prefix}_ship_decide", f"{case} 单题准出与发布确认", "coordinator", [f"{prefix}_s5r"],
                 context + "Verify exact-version S5R blind review and <=5% case-level misjudgment. "
                 "Publish this case's complete report as a cloud document with a real link. "
-                "Record quality defects in table two without blocking other cases. "
+                "Record quality defects in table two without blocking other cases; "
+                "if this case is unqualified or belongs in table two, emit TASK_STATE: NEED_INPUT "
+                f"to hold shipping and never allow it into {prefix}_ship. "
                 f"On invalid evidence emit NODE_RETRY: {prefix}_s5r. "
                 + ("Use the user's explicit plan preauthorization to release this case."
                    if ship_gate == "preapproved" else "Request human approval to merge this case and update the case pool."),

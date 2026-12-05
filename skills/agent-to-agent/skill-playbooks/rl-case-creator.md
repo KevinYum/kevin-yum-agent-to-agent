@@ -104,7 +104,7 @@ a2a ctl workflow show --room <id>
 - 所有题入口仅依赖 plan，彻底删除同 lane 前题依赖；K 只决定执行席位数，每题都有自己的 worktree 和分支。节点用真实题号小写，如 c_nm11_s3、c_nm11_ship_decide，审批/跳过/重试能直接认题。失败题保留失败状态和红色告警，只挡自己的下游；其他就绪题继续。
 - 小批（1–3 题）可直接加载 [三路示例](rl-case-creator.workflow.json)，补实际路径、版本与 prompt 后请人类激活。节点把 S4 与 S5 完全拆开，原生双控不是模型实测的一句附带说明。
 - Hub 每阶段最多 128 节点、每房间最多 16 阶段；release 每题 13 节点，explore 每题 5 节点，rework 的 s2/s3/s4/s5 入口分别每题 13/10/7/4 节点，均另加首尾 2 节点。容量按 `(max_nodes - 2) // nodes_per_case` 计算：默认每阶段 release 最多 9 题、explore 最多 25 题。Worker 回包交证据，不原地等总控、不 ctl dispatch。
-- 大批默认 `--split-stages auto --max-nodes-per-stage 128` 按完整题组均衡拆分，保留各阶段 K 路。21 题 release 输出 93/93/93 节点三阶段，21 题 explore 单阶段 107 节点。中间阶段 checkpoint=true；完成后原始 checkpoint Coordinator 用 `workflow next --wf stage-2 --file ... --activate` 推进。单题在自己所在阶段一旦达标就可交付，不等最终阶段；归档阶段图保留在聊天历史。
+- 大批默认 `--split-stages auto --max-nodes-per-stage 128` 按完整题组均衡拆分，保留各阶段 K 路。21 题 release 输出 93/93/93 节点三阶段，21 题 explore 单阶段 107 节点。中间阶段 checkpoint=true；完成后原始 checkpoint Coordinator 用 `workflow next --wf stage-2 --file ... --activate` 推进。单题在自己所在阶段一旦达标就可交付，不等最终阶段；若某中间阶段存在已记表二或转 `rework` 的失败题，对该题分支 `/skip`（或确认 `/retry`）后即可顺利结清本阶段并推进下一阶段；归档阶段图保留在聊天历史。
 - 每个审阅关口 max_bounces=3；第 4 次转 NEED_INPUT 请求用户拍板。DAG 用 `NODE_RETRY: <严格上游节点> <原因>`，自由派单由 Coordinator 记录等价回退和计数。质量过关但弱模型高分只给加难建议，不自动回跳 S2。
 
 ## 3. Coordinator 手机汇报契约
