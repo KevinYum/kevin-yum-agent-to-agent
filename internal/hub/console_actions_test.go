@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,12 +17,63 @@ import (
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/feishu"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/workflow"
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 	"golang.org/x/time/rate"
 )
 
 type consolePatch struct{ path, content string }
+
+func TestWorkflowCardsUseSnapshotRolesAndStartTime(t *testing.T) {
+	control, patches := consoleActionSetup(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wf, err := workflow.New("room", model.WorkflowSpec{Nodes: []model.WorkflowNode{{ID: "build", Role: "worker"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wf.State.Nodes["build"].Status, wf.State.Nodes["build"].ActiveTurnID = model.NodeRunning, "turn"
+	started := time.Date(2026, 12, 5, 13, 12, 0, 0, time.UTC)
+	now := time.Now()
+	turn := model.Turn{TurnID: "turn", RoomID: "room", WorkflowID: wf.WorkflowID, WorkflowNodeID: "build", Phase: model.Running, CreatedAt: started.UnixMilli()}
+	if err := control.Store.Write(ctx, func(tx *store.Tx) error {
+		for _, live := range []bool{false, true} {
+			svg := workflow.RenderSVG(wf, live, []model.Turn{turn}, now)
+			if err := tx.SetMeta(fmt.Sprintf("img_cache:%x", sha256.Sum256([]byte(svg))), "cached"); err != nil {
+				return err
+			}
+		}
+		return tx.SetMeta("card_slot:room:brief", fmt.Sprintf(`{"pinned_card_id":"brief-pin","pinned_card_created_at":%d}`, now.Unix()))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	room := console.Room{ID: "room", Slug: "task", Status: "active", Roles: []console.Role{
+		{ID: "worker", Runner: "codex", Provider: "ferry", Model: "gpt-6-astra", Enabled: true,
+			Turns: []console.Turn{{ID: turn.TurnID, WorkflowID: turn.WorkflowID, WorkflowNodeID: turn.WorkflowNodeID, Phase: "Running", CreatedAt: started.Add(-time.Hour).UnixMilli(), StartedAt: started.UnixMilli()}}},
+		{ID: "disabled", Enabled: false},
+	}}
+	if err := control.workflowCards(ctx, room, wf, false); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); control.Cards.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	for range 2 {
+		select {
+		case patch := <-patches:
+			if strings.HasSuffix(patch.path, "/brief-pin") {
+				if !strings.Contains(patch.content, "Ferry-GPT (gpt-6-astra)") || strings.Contains(patch.content, "disabled") {
+					t.Fatal(patch)
+				}
+			} else if !strings.Contains(patch.content, "build (21:12起)") || strings.Contains(patch.content, "20:12起") {
+				t.Fatal(patch)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("snapshot workflow cards not sent")
+		}
+	}
+}
 
 func consoleActionSetup(t *testing.T) (*Hub, chan consolePatch) {
 	t.Helper()
@@ -227,6 +279,68 @@ func TestConsoleRefreshSynchronousCallbackAndReentry(t *testing.T) {
 					t.Fatal("pinned receipt not synchronized")
 				}
 			}
+		})
+	}
+}
+
+// A task's slow image preparation or card write must not occupy the console's writer.
+func TestConsoleRefreshDuringSlowTaskCard(t *testing.T) {
+	for _, stage := range []string{"rasterize", "write"} {
+		t.Run(stage, func(t *testing.T) {
+			control, _ := consoleActionSetup(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			entered := make(chan struct{})
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.Contains(r.URL.Path, "tenant_access_token") {
+					fmt.Fprint(w, `{"code":0,"tenant_access_token":"test-token","expire":7200}`)
+					return
+				}
+				if stage == "write" && strings.HasSuffix(r.URL.Path, "/task-pin") {
+					close(entered)
+					<-ctx.Done()
+				}
+				fmt.Fprint(w, `{"code":0}`)
+			}))
+			defer api.Close()
+			var err error
+			control.Cards.Bot, err = feishu.NewBot("slow-task-"+stage, "test-secret", lark.WithOpenBaseUrl(api.URL))
+			if err != nil {
+				t.Fatal(err)
+			}
+			control.Cards.Rasterizer = func(context.Context, string) ([]byte, error) {
+				close(entered)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			if err := control.Store.Write(ctx, func(tx *store.Tx) error {
+				return tx.PutRoom(model.Room{RoomID: "task", Slug: "task", ChatID: "task-chat", Kind: "task", Status: "active",
+					PinnedCardID: "task-pin", PinnedCardCreatedAt: time.Now().Unix()})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			content := feishu.PinnedContent{Title: "task", Text: "progress", Color: "blue"}
+			if stage == "rasterize" {
+				content.ImageSVG = "<svg/>"
+			}
+			control.Cards.RequestSlot("task", "", content, time.Now())
+			done := make(chan struct{})
+			go func() { defer close(done); control.Cards.Run(ctx) }()
+			defer func() { cancel(); <-done }()
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatal("task did not enter slow operation")
+			}
+			started := time.Now()
+			response, err := control.Feishu.HandleCardAction(context.Background(), consoleAction(control, "console_refresh", "", "pinned"))
+			elapsed := time.Since(started)
+			if err != nil || response.Card == nil || response.Toast.Type != "success" || !strings.HasPrefix(response.Toast.Content, "已刷新 · ") {
+				t.Fatalf("console blocked by task %s after %s: %+v, %v", stage, elapsed, response, err)
+			}
+			if elapsed >= 500*time.Millisecond {
+				t.Fatalf("console refresh took %s", elapsed)
+			}
+			t.Logf("console refresh while task %s is blocked: %s", stage, elapsed)
 		})
 	}
 }

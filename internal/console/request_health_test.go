@@ -72,3 +72,44 @@ func TestRequestMetricsPreferSamplesAndReportNodeCapabilityHonestly(t *testing.T
 	}
 	check(true)
 }
+
+// Request aggregation must keep wait measurements without adding them to request errors.
+func TestRequestMetricsPreserveSlowWaits(t *testing.T) {
+	view, database := setup(t, "")
+	ctx := context.Background()
+	now := time.Now()
+	for _, provider := range []string{"auto", "model_hub"} {
+		modelName := "gpt-6-astra"
+		if provider == "auto" {
+			modelName = "auto"
+		}
+		if err := database.Write(ctx, func(tx *store.Tx) error {
+			return tx.AddHealth(model.Agent{Node: "mac", Runner: "codex", Provider: provider, Model: modelName},
+				model.ModelHealthSample{SignalVersion: 1, MaxWait: 275, SlowWaitCount: 38}, now)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := database.UpsertRequestMetrics(ctx, []model.RequestMetricSnapshot{{Node: "mac", RunEpoch: "epoch", TurnID: "live", Runner: "codex",
+		Provider: "model_hub", Model: "gpt-6-astra", Minute: now.Unix() / 60 * 60, OK: 100}}); err != nil {
+		t.Fatal(err)
+	}
+	state, err := view.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, window := range [][]ModelHealth{state.Models10m, state.Models24h} {
+		for _, health := range window {
+			if health.Runner != "codex" || (health.Provider != "auto" && health.Provider != "model_hub") {
+				continue
+			}
+			if health.PeakWait != 275 || health.SlowWaitCount != 38 {
+				t.Fatalf("slow waits lost: %+v", health)
+			}
+			if health.Provider == "model_hub" && (health.ErrorRate == nil || *health.ErrorRate != 0 || health.Errors != 0 || health.Requests != 100 ||
+				!strings.Contains(ModelMetrics(health), "偏慢(峰值 275s · >45s×38)")) {
+				t.Fatalf("slow success misrepresented: %+v / %s", health, ModelMetrics(health))
+			}
+		}
+	}
+}

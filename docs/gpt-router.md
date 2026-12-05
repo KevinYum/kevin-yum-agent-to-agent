@@ -52,7 +52,8 @@ Go `Config` 同样可以直接指定上游、参数、`Now` 时钟和 `OnMetric`
 ## 指标与生命周期
 
 - `OnMetric(turnID, provider, modelName, ok, tags, at)` 每次上游 HTTP 尝试完成恰好调用一次；主站失败 + Ferry 成功就是两条来源独立的请求结果。未完成时主动取消仍标记 `Cancelled`，不计入模型错误分母。如果成功结束事件已写给客户端，Codex 随即断开连接仍计为成功，不丢失成功样本，也不阻断并发恢复和回切 ModelHub。
-- 只检查结构化 error/status/SSE 诊断字段，不扫描正常模型输出、工具参数或工具正文；支持分块、CRLF 与多行 SSE。超过 64KiB 的诊断负载仍跳过解析，但保留 `event: response.completed` 表示的正常结束，不增大缓存。
+- 正常响应只检查结构化 error/status/SSE 诊断字段，不扫描正常模型输出、工具参数或工具正文；支持分块、CRLF 与多行 SSE。超过 64KiB 的诊断负载仍跳过解析，但保留 `event: response.completed` 表示的正常结束，不增大缓存。
+- HTTP 非 2xx 在原首字节超时内最多读 4096 字节错误正文，纯文本和 JSON 都可识别已确认的 fair-share、排队、限额与超时提示，429 仍计限额。日志只附来源、状态码、重试时间、请求编号和前 256 字节错误摘要；不回退时向调用方保留最多 512 字节摘要及 `Retry-After`，不再吞掉真实原因。成功请求超过 60 秒只记一次等待/总耗时提醒，不计错误、不改变回退规则；不记录请求内容或凭据。
 - 自动路由默认从 ModelHub 起步，卡片始终只按实际来源显示 `ModelHub GPT (gpt-6-astra)` 或 `Ferry-GPT (gpt-6-astra)`，不再显示策略类占位标签。
 - Node 在现有内存 health buffer 内原子累加为 `(node,run_epoch,turn_id,runner,provider,model,minute)` 累积桶，复用现有 HealthReport/ACK/重连重放及 `model_request_metrics_1m` 的 MAX 幂等合并。路由 Codex Turn 禁用 Runner 的估算请求计数，避免一条请求既按真实上游计数又按 CLI 输出计数；非路由 Codex、agy、Claude 行为不变。
 - `Server.Status()` / `Node.RouterStatus()` 提供无密钥快照：`state`、`max_inflight`、`effective_limit`、`inflight_model_hub`、`inflight_ferry`、`cooldown_until`、`total_primary`、`total_overflow`、`total_failover`、`last_event`。`total_primary` 含探针；`total_overflow` 不含 breaker-open 与失败重放，后者单列 `total_failover`。

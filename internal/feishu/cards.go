@@ -40,7 +40,8 @@ type Cards struct {
 	Limiter           *rate.Limiter
 	Debounce, MaxWait time.Duration
 	mu                sync.Mutex
-	writeGate         chan struct{}
+	writing           map[string]chan struct{}
+	imgCache          map[string]string
 	revision          uint64
 	held              map[string]bool
 	pending           map[string]cardUpdate
@@ -62,19 +63,36 @@ func NewCards(database *store.Store, bot *Bot) *Cards {
 	return &Cards{Store: database, Bot: bot, Limiter: rate.NewLimiter(2, 1),
 		Rasterizer: RasterizeSVG,
 		Debounce:   5 * time.Second, MaxWait: 15 * time.Second, pending: make(map[string]cardUpdate), held: make(map[string]bool),
-		writeGate: make(chan struct{}, 1), wake: make(chan struct{}, 1)}
+		writing: make(map[string]chan struct{}), imgCache: make(map[string]string), wake: make(chan struct{}, 1)}
 }
 
-func (cards *Cards) lockWrite(ctx context.Context) error {
-	select {
-	case cards.writeGate <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+func (cards *Cards) lockWrite(ctx context.Context, roomID string) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		cards.mu.Lock()
+		writing := cards.writing[roomID]
+		if writing == nil {
+			cards.writing[roomID] = make(chan struct{})
+			cards.mu.Unlock()
+			return nil
+		}
+		cards.mu.Unlock()
+		select {
+		case <-writing:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 }
 
-func (cards *Cards) unlockWrite() { <-cards.writeGate }
+func (cards *Cards) unlockWrite(roomID string) {
+	cards.mu.Lock()
+	close(cards.writing[roomID])
+	delete(cards.writing, roomID)
+	cards.mu.Unlock()
+}
 
 func (cards *Cards) Request(roomID, title, body string, now time.Time, buttons ...Button) {
 	cards.RequestWithColor(roomID, title, body, "blue", now, buttons...)
@@ -194,7 +212,8 @@ func (cards *Cards) Run(ctx context.Context) {
 			continue
 		}
 		for id, update := range batch {
-			if cards.lockWrite(ctx) != nil {
+			imgKey := cards.imageKey(ctx, update.content.ImageSVG)
+			if cards.lockWrite(ctx, update.roomID) != nil {
 				return
 			}
 			cards.mu.Lock()
@@ -206,14 +225,14 @@ func (cards *Cards) Run(ctx context.Context) {
 			}
 			cards.mu.Unlock()
 			if !valid {
-				cards.unlockWrite()
+				cards.unlockWrite(update.roomID)
 				continue
 			}
 			var err error
 			if update.business != "" {
 				err = cards.updateCard(ctx, update.roomID, update.business, time.Now(), false, update.resurface)
 			} else {
-				err = cards.updateSlot(ctx, update.roomID, update.slot, update.content, time.Now(), update.resurface, update.buttons...)
+				err = cards.updateSlot(ctx, update.roomID, update.slot, update.content, imgKey, time.Now(), update.resurface, update.buttons...)
 			}
 			cards.mu.Lock()
 			current = cards.pending[id]
@@ -227,7 +246,7 @@ func (cards *Cards) Run(ctx context.Context) {
 			}
 			cards.pending[id] = current
 			cards.mu.Unlock()
-			cards.unlockWrite()
+			cards.unlockWrite(update.roomID)
 		}
 	}
 }
@@ -265,10 +284,10 @@ func (cards *Cards) UpdateCard(ctx context.Context, roomID string, card map[stri
 	if err != nil {
 		return err
 	}
-	if err := cards.lockWrite(ctx); err != nil {
+	if err := cards.lockWrite(ctx, roomID); err != nil {
 		return err
 	}
-	defer cards.unlockWrite()
+	defer cards.unlockWrite(roomID)
 	return cards.updateCard(ctx, roomID, string(data), now, false, false)
 }
 
@@ -277,10 +296,10 @@ func (cards *Cards) ResurfaceCard(ctx context.Context, roomID string, card map[s
 	if err != nil {
 		return err
 	}
-	if err := cards.lockWrite(ctx); err != nil {
+	if err := cards.lockWrite(ctx, roomID); err != nil {
 		return err
 	}
-	defer cards.unlockWrite()
+	defer cards.unlockWrite(roomID)
 	cards.mu.Lock()
 	delete(cards.pending, roomID)
 	cards.mu.Unlock()
@@ -289,10 +308,10 @@ func (cards *Cards) ResurfaceCard(ctx context.Context, roomID string, card map[s
 
 func (cards *Cards) Hold(ctx context.Context, roomID string, held bool) error {
 	if held {
-		if err := cards.lockWrite(ctx); err != nil {
+		if err := cards.lockWrite(ctx, roomID); err != nil {
 			return err
 		}
-		defer cards.unlockWrite()
+		defer cards.unlockWrite(roomID)
 	}
 	cards.mu.Lock()
 	defer cards.mu.Unlock()
@@ -308,10 +327,10 @@ func (cards *Cards) ForceUpdateCard(ctx context.Context, roomID, messageID strin
 	if err != nil {
 		return err
 	}
-	if err := cards.lockWrite(ctx); err != nil {
+	if err := cards.lockWrite(ctx, roomID); err != nil {
 		return err
 	}
-	defer cards.unlockWrite()
+	defer cards.unlockWrite(roomID)
 	cards.mu.Lock()
 	delete(cards.pending, roomID)
 	cards.mu.Unlock()
@@ -338,10 +357,10 @@ func (cards *Cards) AcceptCallbackCard(ctx context.Context, roomID, messageID st
 	if err != nil {
 		return err
 	}
-	if err := cards.lockWrite(ctx); err != nil {
+	if err := cards.lockWrite(ctx, roomID); err != nil {
 		return err
 	}
-	defer cards.unlockWrite()
+	defer cards.unlockWrite(roomID)
 	room, err := cards.Store.Room(ctx, roomID)
 	if err != nil {
 		return err
@@ -422,19 +441,19 @@ func cardMetaKey(roomID, slot string) string {
 }
 
 func (cards *Cards) UpdateSlot(ctx context.Context, roomID, slot string, content PinnedContent, now time.Time, buttons ...Button) error {
-	if err := cards.lockWrite(ctx); err != nil {
+	imgKey := cards.imageKey(ctx, content.ImageSVG)
+	if err := cards.lockWrite(ctx, roomID); err != nil {
 		return err
 	}
-	defer cards.unlockWrite()
-	return cards.updateSlot(ctx, roomID, slot, content, now, false, buttons...)
+	defer cards.unlockWrite(roomID)
+	return cards.updateSlot(ctx, roomID, slot, content, imgKey, now, false, buttons...)
 }
 
-func (cards *Cards) updateSlot(ctx context.Context, roomID, slot string, content PinnedContent, now time.Time, resurface bool, buttons ...Button) error {
+func (cards *Cards) updateSlot(ctx context.Context, roomID, slot string, content PinnedContent, imgKey string, now time.Time, resurface bool, buttons ...Button) error {
 	if slot != "" && slot != "brief" {
 		return errors.New("unknown pinned card slot")
 	}
 	title, body, color := content.Title, content.Text, content.Color
-	imgKey := cards.imageKey(ctx, content.ImageSVG)
 	if imgKey == "" && content.Fallback != "" {
 		body = content.Fallback
 	}

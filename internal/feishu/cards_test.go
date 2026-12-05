@@ -2,6 +2,7 @@ package feishu
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -11,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/workflow"
 	"golang.org/x/time/rate"
 )
 
@@ -213,10 +216,10 @@ func TestUnifiedRefreshTimestampIsUniqueAndBeijingTime(t *testing.T) {
 
 func TestInteractiveWriteLockHonorsCallbackDeadline(t *testing.T) {
 	cards := NewCards(nil, nil)
-	if err := cards.lockWrite(context.Background()); err != nil {
+	if err := cards.lockWrite(context.Background(), "room"); err != nil {
 		t.Fatal(err)
 	}
-	defer cards.unlockWrite()
+	defer cards.unlockWrite("room")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	started := time.Now()
@@ -228,6 +231,112 @@ func TestInteractiveWriteLockHonorsCallbackDeadline(t *testing.T) {
 	}
 	if cards.held["room"] {
 		t.Fatal("failed hold left room blocked")
+	}
+}
+
+// The same running DAG used to upload a new image every minute.
+func TestUnchangedRunningDAGUsesOneImage(t *testing.T) {
+	var renders, uploads atomic.Int32
+	adapter, _ := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/images") {
+			uploads.Add(1)
+			fmt.Fprint(w, `{"code":0,"data":{"image_key":"cached-image"}}`)
+			return
+		}
+		fmt.Fprint(w, `{"code":0}`)
+	})
+	ctx := context.Background()
+	now := time.Now()
+	if _, err := adapter.Store.WriteDB.Exec("UPDATE rooms SET pinned_card_id='pin',pinned_card_created_at=?", now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	cards := NewCards(adapter.Store, adapter.Bot)
+	cards.Limiter = rate.NewLimiter(rate.Inf, 1)
+	cards.Rasterizer = func(context.Context, string) ([]byte, error) { renders.Add(1); return []byte("png"), nil }
+	wf, err := workflow.New("room", model.WorkflowSpec{Nodes: []model.WorkflowNode{{ID: "build", Role: "worker"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wf.State.Nodes["build"].Status, wf.State.Nodes["build"].ActiveTurnID = model.NodeRunning, "turn"
+	turns := []model.Turn{{TurnID: "turn", Phase: model.Running, CreatedAt: now.Add(-time.Minute).UnixMilli()}}
+	for _, offset := range []time.Duration{0, 0, 5 * time.Minute, time.Hour} {
+		content := PinnedContent{Title: "live", Text: "progress", Color: "blue", ImageSVG: workflow.RenderSVG(wf, true, turns, now.Add(offset))}
+		if err := cards.UpdateSlot(ctx, "room", "", content, now.Add(offset)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if renders.Load() != 1 || uploads.Load() != 1 {
+		t.Fatalf("unchanged DAG rendered %d times and uploaded %d times", renders.Load(), uploads.Load())
+	}
+}
+
+// Even the same room's interactive writer must remain available during image preparation.
+func TestCardRunnerPreparesImageBeforeRoomWrite(t *testing.T) {
+	adapter, _ := setup(t, func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{"code":0}`) })
+	cards := NewCards(adapter.Store, adapter.Bot)
+	cards.Debounce, cards.MaxWait = 0, 0
+	ctx, cancel := context.WithCancel(context.Background())
+	entered := make(chan struct{})
+	cards.Rasterizer = func(context.Context, string) ([]byte, error) {
+		close(entered)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	cards.RequestSlot("room", "", PinnedContent{ImageSVG: "<svg/>"}, time.Now())
+	done := make(chan struct{})
+	go func() { defer close(done); cards.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	<-entered
+	holdCtx, stop := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer stop()
+	if err := cards.Hold(holdCtx, "room", true); err != nil {
+		t.Fatal("image preparation held the room writer", err)
+	}
+}
+
+func TestImageKeyCachesPersistentHitsInMemory(t *testing.T) {
+	adapter, _ := setup(t, func(w http.ResponseWriter, _ *http.Request) { t.Error("cached image reached the API") })
+	svg := "<svg/>"
+	key := fmt.Sprintf("img_cache:%x", sha256.Sum256([]byte(svg)))
+	if err := adapter.Store.Write(context.Background(), func(tx *store.Tx) error { return tx.SetMeta(key, "persisted-image") }); err != nil {
+		t.Fatal(err)
+	}
+	cards := NewCards(adapter.Store, adapter.Bot)
+	cards.Rasterizer = func(context.Context, string) ([]byte, error) { t.Error("cached image rendered again"); return nil, nil }
+	if got := cards.imageKey(context.Background(), svg); got != "persisted-image" {
+		t.Fatal(got)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := cards.imageKey(ctx, svg); got != "persisted-image" {
+		t.Fatal("memory hit attempted a canceled SQLite read", got)
+	}
+}
+
+func TestRoomWritersAreIndependentAndRemovedWhenIdle(t *testing.T) {
+	cards := NewCards(nil, nil)
+	ctx := context.Background()
+	if err := cards.lockWrite(ctx, "task"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cards.lockWrite(ctx, "console"); err != nil {
+		t.Fatal(err)
+	}
+	cards.unlockWrite("console")
+	done := make(chan error, 1)
+	go func() { done <- cards.lockWrite(ctx, "task") }()
+	select {
+	case <-done:
+		t.Fatal("same room has two writers")
+	case <-time.After(10 * time.Millisecond):
+	}
+	cards.unlockWrite("task")
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	cards.unlockWrite("task")
+	if len(cards.writing) != 0 {
+		t.Fatal("idle room retained writer channels", cards.writing)
 	}
 }
 

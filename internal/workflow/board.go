@@ -3,6 +3,7 @@ package workflow
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 )
@@ -136,14 +137,22 @@ const BoardCommands = "/approve · /retry <step> · /skip <step> · /cancel <rol
 func LiveSummary(room model.Room, wf model.Workflow, turns []model.Turn) string {
 	done, total := Progress(wf)
 	running := 0
+	var started []string
 	for _, turn := range turns {
 		if turn.RoomID == room.RoomID && turn.WorkflowID == wf.WorkflowID && turn.WorkflowNodeID != "" && turn.Phase == model.Running {
 			running++
+			if turn.CreatedAt > 0 {
+				started = append(started, fmt.Sprintf("%s (%s起)", turn.WorkflowNodeID,
+					time.UnixMilli(turn.CreatedAt).In(time.FixedZone("CST", 8*3600)).Format("15:04")))
+			}
 		}
 	}
 	text := fmt.Sprintf("进度 %d/%d · 运行中 %d", done, total, running)
 	if room.Status == "paused" {
 		text += " · ⏸️ 已手动暂停"
+	}
+	if len(started) > 0 {
+		text += "\n运行中：" + strings.Join(started, ", ")
 	}
 	var gates, failed, waiting []string
 	waitingRoles := make(map[string]bool)

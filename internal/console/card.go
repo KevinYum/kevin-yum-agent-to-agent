@@ -93,6 +93,10 @@ func modelLabel(health ModelHealth) string {
 }
 
 func ModelMetrics(health ModelHealth) string {
+	slow := ""
+	if hint := SlowWaitHint(health.Health); hint != "" {
+		slow = " · " + hint
+	}
 	if health.Status == "upgrade_required" {
 		summary := "待升级 node 探针"
 		if old := health.Legacy; old != nil && old.Turns > 0 {
@@ -102,17 +106,17 @@ func ModelMetrics(health ModelHealth) string {
 				summary += fmt.Sprintf(" · 旧turn口径 N/A (%d turns · 缺诊断)", old.Turns)
 			}
 		}
-		return summary
+		return summary + slow
 	}
 	if health.Turns == 0 {
-		return "暂无样本 (0)"
+		return "暂无样本 (0)" + slow
 	}
 	if health.ErrorRate == nil {
 		if health.Errors > 0 {
 			rate := 100 * float64(health.Errors) / float64(health.Turns)
-			return fmt.Sprintf("错误率 **%.1f%%** (%d/%d · 缺排队探针)", rate, health.Errors, health.Turns)
+			return fmt.Sprintf("错误率 **%.1f%%** (%d/%d · 缺排队探针)", rate, health.Errors, health.Turns) + slow
 		}
-		return fmt.Sprintf("错误率 N/A (0/%d · 缺排队探针)", health.Turns)
+		return fmt.Sprintf("错误率 N/A (0/%d · 缺排队探针)", health.Turns) + slow
 	}
 	summary := fmt.Sprintf("错误率 **%.1f%%** (%d/%d)", *health.ErrorRate, health.ErrorTurns, health.Turns)
 	var signals []string
@@ -135,7 +139,28 @@ func ModelMetrics(health ModelHealth) string {
 	if len(signals) > 0 {
 		summary += " · " + strings.Join(signals, " · ")
 	}
-	return summary
+	return summary + slow
+}
+
+func SlowWaitHint(health Health) string {
+	if health.SlowWaitCount > 0 || health.PeakWait >= 90 {
+		return fmt.Sprintf("偏慢(峰值 %.0fs · >45s×%d)", health.PeakWait, health.SlowWaitCount)
+	}
+	return ""
+}
+
+func CodexSlowWait(models []ModelHealth) string {
+	var waits Health
+	for _, health := range models {
+		if health.Runner == "codex" && health.Provider == "auto" {
+			waits.PeakWait = max(waits.PeakWait, health.PeakWait)
+			waits.SlowWaitCount += health.SlowWaitCount
+		}
+	}
+	if hint := SlowWaitHint(waits); hint != "" {
+		return "Codex 慢步：" + hint + "（跨来源回合，不归因单一上游）"
+	}
+	return ""
 }
 
 func formatTimerInterval(seconds int64) string {
@@ -322,7 +347,13 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 	elements = append(elements, panel("任务房间 · "+strings.Join(roomSummary, " · "), false, roomPanels))
 	modelLines := []string{}
 	for _, health := range models {
+		if health.Runner == "codex" && health.Provider == "auto" && health.Requests == 0 && SlowWaitHint(health.Health) != "" {
+			continue
+		}
 		modelLines = append(modelLines, fmt.Sprintf("**%s** · %s", escaped(modelLabel(health)), ModelMetrics(health)))
+	}
+	if note := CodexSlowWait(models); note != "" {
+		modelLines = append(modelLines, note)
 	}
 	if len(modelLines) == 0 {
 		modelLines = append(modelLines, "— (0/0)")

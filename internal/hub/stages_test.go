@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/console"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/feishu"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
@@ -306,7 +307,7 @@ func TestMultistagePinnedStripAndCurrentDiagram(t *testing.T) {
 	go func() { defer close(done); hub.Cards.Run(ctx) }()
 	defer func() { cancel(); <-done }()
 	current, _ := hub.Store.Workflow(ctx, room.RoomID)
-	if err := hub.workflowCards(ctx, room, current, nil, false); err != nil {
+	if err := hub.workflowCards(ctx, console.Room{ID: room.RoomID, Slug: room.Slug, Status: room.Status}, current, false); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {

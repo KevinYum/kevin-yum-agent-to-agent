@@ -132,11 +132,14 @@ type Role struct {
 }
 
 type Turn struct {
-	ID        string `json:"turn_id"`
-	Phase     string `json:"phase"`
-	Reason    string `json:"reason"`
-	CreatedAt int64  `json:"created_at"`
-	StartedAt int64  `json:"started_at"`
+	WorkflowID     string `json:"workflow_id,omitempty"`
+	WorkflowNodeID string `json:"workflow_node_id,omitempty"`
+	Trigger        string `json:"trigger,omitempty"`
+	ID             string `json:"turn_id"`
+	Phase          string `json:"phase"`
+	Reason         string `json:"reason"`
+	CreatedAt      int64  `json:"created_at"`
+	StartedAt      int64  `json:"started_at"`
 }
 
 type Health struct {
@@ -344,12 +347,13 @@ COALESCE(json_extract(request_json,'$.agent.node'),''),
 COALESCE(json_extract(request_json,'$.agent.provider'),''),
 COALESCE(json_extract(request_json,'$.agent.model'),''),
 COALESCE((SELECT provider FROM model_request_metrics_1m WHERE turn_id=turns.turn_id AND provider!='' ORDER BY updated_at DESC, minute DESC LIMIT 1),''),
-COALESCE((SELECT model FROM model_request_metrics_1m WHERE turn_id=turns.turn_id AND provider!='' ORDER BY updated_at DESC, minute DESC LIMIT 1),'')
+COALESCE((SELECT model FROM model_request_metrics_1m WHERE turn_id=turns.turn_id AND provider!='' ORDER BY updated_at DESC, minute DESC LIMIT 1),''),
+workflow_id,workflow_node_id,trigger
 FROM turns WHERE phase IN ('Queued','Running') ORDER BY turns.created_at,turns.turn_id`, func(rows *sql.Rows) error {
 		var roomID, roleID, node, reqProvider, reqModel, liveProvider, liveModel string
 		var turn Turn
 		if err := rows.Scan(&roomID, &roleID, &turn.ID, &turn.Phase, &turn.Reason, &turn.CreatedAt, &turn.StartedAt,
-			&node, &reqProvider, &reqModel, &liveProvider, &liveModel); err != nil {
+			&node, &reqProvider, &reqModel, &liveProvider, &liveModel, &turn.WorkflowID, &turn.WorkflowNodeID, &turn.Trigger); err != nil {
 			return err
 		}
 		if roomIndex, ok := roomIndices[roomID]; ok {
@@ -523,7 +527,7 @@ FROM %s WHERE %s>=? AND %s<=?`, table, column, column), func(rows *sql.Rows) err
 	for _, old := range legacy {
 		k := key{old.Runner, old.Provider, old.Model}
 		health := ModelHealth{Runner: old.Runner, Provider: old.Provider, Model: old.Model,
-			Health: Health{From: from}, MetricBasis: "request", Status: "no_samples"}
+			Health: Health{From: from, PeakWait: old.PeakWait, SlowWaitCount: old.SlowWaitCount}, MetricBasis: "request", Status: "no_samples"}
 		if !known[k] || !supported[k] {
 			health.Status = "upgrade_required"
 			if legacy24h && old.Turns > 0 {
@@ -532,6 +536,8 @@ FROM %s WHERE %s>=? AND %s<=?`, table, column, column), func(rows *sql.Rows) err
 			}
 		}
 		models[k] = health
+		total.PeakWait = max(total.PeakWait, old.PeakWait)
+		total.SlowWaitCount += old.SlowWaitCount
 	}
 	err = readRows(ctx, tx, `SELECT runner,provider,model,SUM(ok),SUM(err),SUM(fair_share),SUM(queue),
 SUM(http),SUM(timeout),SUM(quota),SUM(reconnect),SUM(other)
@@ -545,7 +551,10 @@ GROUP BY runner,provider,model HAVING SUM(ok)+SUM(err)>0`, func(rows *sql.Rows) 
 		health.Requests = health.OK + health.Errors
 		health.Turns = health.Requests
 		health.classify()
-		models[key{health.Runner, health.Provider, health.Model}] = health
+		k := key{health.Runner, health.Provider, health.Model}
+		health.PeakWait = models[k].PeakWait
+		health.SlowWaitCount = models[k].SlowWaitCount
+		models[k] = health
 		total.Turns += health.Requests
 		total.Errors += health.Errors
 		total.FairShare += health.FairShare

@@ -245,6 +245,37 @@ func TestErrorRateBandsAndIncompleteModelHubCoverage(t *testing.T) {
 	}
 }
 
+// Slow successes remain 0% errors, and mixed-route waits must not be blamed on ModelHub.
+func TestModelSlowWaitHintsAndCodexGroupNote(t *testing.T) {
+	for _, test := range []struct {
+		peak  float64
+		count int64
+		shown bool
+	}{
+		{0, 0, false}, {89, 0, false}, {90, 0, true}, {46, 1, true}, {275, 38, true},
+	} {
+		health := ModelHealth{Runner: "codex", Provider: "model_hub", Model: "gpt-6-astra", MetricBasis: "request",
+			OK: 100, Requests: 100, Health: Health{Turns: 100, PeakWait: test.peak, SlowWaitCount: test.count}}
+		health.classify()
+		got := ModelMetrics(health)
+		if !strings.Contains(got, "0.0%") || strings.Contains(got, "偏慢") != test.shown || *health.ErrorRate != 0 {
+			t.Fatal(got, health)
+		}
+	}
+	zero := 0.0
+	models := []ModelHealth{
+		{Runner: "codex", Provider: "auto", Model: "auto", Health: Health{PeakWait: 275, SlowWaitCount: 38}},
+		{Runner: "codex", Provider: "auto", Model: "gpt-6-astra", Health: Health{PeakWait: 100, SlowWaitCount: 2}},
+		{Runner: "codex", Provider: "model_hub", Model: "gpt-6-astra", ErrorRate: &zero, Health: Health{Turns: 100}, Requests: 100},
+		{Runner: "codex", Provider: "ferry", Model: "gpt-6-astra", ErrorRate: &zero, Health: Health{Turns: 10}, Requests: 10},
+	}
+	card := RenderCard(Snapshot{Models10m: models}, "", "")
+	lines := card["body"].(map[string]any)["elements"].([]any)[2].(map[string]any)["elements"].([]any)[1].(map[string]any)["content"].(string)
+	if !strings.Contains(lines, "Codex 慢步：偏慢(峰值 275s · >45s×40)") || strings.Count(lines, "偏慢") != 1 || strings.Contains(lines, "(auto)") {
+		t.Fatal("mixed-route waits attributed to a provider or counted twice", lines)
+	}
+}
+
 func TestAutoRoleLabelUsesObservedProvider(t *testing.T) {
 	for _, test := range []struct{ provider, model, want string }{
 		{"", "", "ModelHub GPT (gpt-6-astra)"},

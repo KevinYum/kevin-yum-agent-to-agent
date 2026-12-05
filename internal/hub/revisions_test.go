@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/console"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/feishu"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
@@ -182,7 +183,7 @@ func TestRevisionReplacesBothPinnedDiagrams(t *testing.T) {
 			}
 			wf, _ = hub.Store.Workflow(ctx, "room")
 		}
-		if err := hub.workflowCards(ctx, room, wf, nil, false); err != nil {
+		if err := hub.workflowCards(ctx, console.Room{ID: room.RoomID, Slug: room.Slug, Status: room.Status}, wf, false); err != nil {
 			t.Fatal(err)
 		}
 		seen := make(map[string]bool)

@@ -1,12 +1,15 @@
 package hub
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/console"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/workflow"
 )
 
 func refreshState() console.Snapshot {
@@ -16,6 +19,95 @@ func refreshState() console.Snapshot {
 			Progress: &model.ProgressSnapshot{UpdatedAt: 123, Summary: "progress"},
 			Roles:    []console.Role{{ID: "worker", Enabled: true}}}},
 		Models10m: []console.ModelHealth{{Model: "model", Status: "healthy", Health: console.Health{Turns: 100}}},
+	}
+}
+
+func TestWorkflowFingerprintTracksOnlyCardChanges(t *testing.T) {
+	wf := model.Workflow{WorkflowID: "flow", UpdatedAt: 123, State: model.WorkflowState{Revision: 1}}
+	room := console.Room{ID: "task", Slug: "task", Status: "active", Roles: []console.Role{
+		{ID: "worker", Runner: "codex", Provider: "auto", Model: "auto", Enabled: true,
+			Turns: []console.Turn{{ID: "turn", Phase: "Running", WorkflowNodeID: "build", StartedAt: 100}}},
+		{ID: "coordinator", Runner: "agy", Enabled: true},
+	}}
+	before := workflowFingerprint(room, wf, false)
+	for name, change := range map[string]func(*console.Room, *model.Workflow){
+		"workflow": func(_ *console.Room, wf *model.Workflow) { wf.WorkflowID = "next" },
+		"update":   func(_ *console.Room, wf *model.Workflow) { wf.UpdatedAt++ },
+		"revision": func(_ *console.Room, wf *model.Workflow) { wf.State.Revision++ },
+		"pause":    func(room *console.Room, _ *model.Workflow) { room.Status = "paused" },
+		"enable":   func(room *console.Room, _ *model.Workflow) { room.Roles[0].Enabled = false },
+		"model":    func(room *console.Room, _ *model.Workflow) { room.Roles[0].Model = "new" },
+		"turn":     func(room *console.Room, _ *model.Workflow) { room.Roles[0].Turns[0].ID = "next" },
+		"phase":    func(room *console.Room, _ *model.Workflow) { room.Roles[0].Turns[0].Phase = "Queued" },
+		"node":     func(room *console.Room, _ *model.Workflow) { room.Roles[0].Turns[0].WorkflowNodeID = "review" },
+		"started":  func(room *console.Room, _ *model.Workflow) { room.Roles[0].Turns[0].StartedAt++ },
+	} {
+		t.Run(name, func(t *testing.T) {
+			data, _ := json.Marshal(room)
+			var changed console.Room
+			_ = json.Unmarshal(data, &changed)
+			flow := wf
+			change(&changed, &flow)
+			if workflowFingerprint(changed, flow, false) == before {
+				t.Fatal("card change skipped")
+			}
+		})
+	}
+	room.Roles[0], room.Roles[1] = room.Roles[1], room.Roles[0]
+	room.LastActivityAt++
+	room.Roles[0].LastActivityAt++
+	if workflowFingerprint(room, wf, false) != before {
+		t.Fatal("activity-only reordering triggered redraw")
+	}
+	if workflowFingerprint(room, wf, true) == before {
+		t.Fatal("resurface ignored")
+	}
+}
+
+// A five-second poll must stop before card construction when its discrete signature is unchanged.
+func TestSnapshotsSkipUnchangedWorkflowCards(t *testing.T) {
+	hub, err := Open(context.Background(), faultConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hub.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wf, err := workflow.New("task", model.WorkflowSpec{Nodes: []model.WorkflowNode{{ID: "build", Role: "worker"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.Store.Write(ctx, func(tx *store.Tx) error {
+		if err := tx.PutRoom(model.Room{RoomID: "task", Slug: "task", ChatID: "task-chat", Kind: "task", Status: "active"}); err != nil {
+			return err
+		}
+		return tx.PutWorkflow(wf)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wf, err = hub.Store.Workflow(ctx, "task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := console.Room{ID: "task", Slug: "task", Kind: "task", Status: "active"}
+	hub.consoleView("task").WorkflowSignature = workflowFingerprint(room, wf, false)
+	// No card service is needed on an unchanged snapshot.
+	hub.Cards = nil
+	reads := 0
+	hub.consoleRead = func(context.Context) (console.Snapshot, error) {
+		reads++
+		if reads == 2 {
+			cancel()
+			return console.Snapshot{}, ctx.Err()
+		}
+		hub.wakeSnapshots()
+		return console.Snapshot{At: time.Now().Add(5 * time.Minute), Rooms: []console.Room{room}}, nil
+	}
+	if err := hub.snapshots(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if reads != 2 {
+		t.Fatal("workflow snapshot did not complete", reads)
 	}
 }
 

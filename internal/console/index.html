@@ -50,7 +50,7 @@ section{margin-top:22px;scroll-margin-top:70px}section>.spread{margin-bottom:12p
   <section data-section="tasks"><div class="spread"><h2>Tasks <small id="tasks-count"></small></h2><small>任务 / 常驻总控 · 活跃 Turn = Running</small></div><div id="tasks" class="grid"></div></section>
   <section data-section="coordinators"><div class="spread"><h2>Coordinators <small id="coordinators-count"></small></h2><small>面向用户的唯一发声角色</small></div><div id="coordinators" class="grid"></div></section>
   <section data-section="workers"><div class="spread"><h2>Workers <small id="workers-count"></small></h2><small>按任务归属 · 异步执行</small></div><div id="workers" class="grid"></div></section>
-  <section data-section="models"><div class="spread"><h2>Models <small id="models-count"></small></h2><small id="health-window">最近 10 分钟</small><button id="model-bucket" type="button">📊 切到 24h</button></div><div id="models" class="grid"></div></section>
+  <section data-section="models"><div class="spread"><h2>Models <small id="models-count"></small></h2><small id="health-window">最近 10 分钟</small><button id="model-bucket" type="button">📊 切到 24h</button></div><div id="models" class="grid"></div><p id="codex-slow-wait" class="warn" hidden></p></section>
   <section><div class="spread"><h2>Events</h2><small>最近 50 条 · 新事件在前</small></div><div id="events" class="panel timeline"></div></section>
   <footer><span id="updated">尚未同步</span> · 本地时间 · 自动重连 · 零外部资源</footer>
 </main>
@@ -170,7 +170,15 @@ function render(state) {
   const health = modelBucket === '10m' ? state.health : state.health_24h;
   byID('health-window').textContent = (modelBucket === '10m' ? '最近 10 分钟 · 分钟桶起于 ' : '最近 24h · 分钟桶起于 ') + date(health.from * 1000);
   byID('model-bucket').textContent = modelBucket === '10m' ? '📊 切到 24h' : '📊 切回 10m';
-  list('models', modelBucket === '10m' ? state.models_10m : state.models_24h, model => {
+  const models = modelBucket === '10m' ? state.models_10m : state.models_24h;
+  const slowHint = model => model.slow_wait_count > 0 || model.peak_wait_seconds >= 90 ?
+    '偏慢(峰值 ' + model.peak_wait_seconds.toFixed(0) + 's · >45s×' + model.slow_wait_count + ')' : '';
+  const autoWaits = models.filter(model => model.runner === 'codex' && model.provider === 'auto');
+  const codexSlow = slowHint({peak_wait_seconds: Math.max(0, ...autoWaits.map(model => model.peak_wait_seconds)),
+    slow_wait_count: autoWaits.reduce((count, model) => count + model.slow_wait_count, 0)});
+  byID('codex-slow-wait').hidden = !codexSlow;
+  byID('codex-slow-wait').textContent = codexSlow ? 'Codex 慢步：' + codexSlow + '（跨来源回合，不归因单一上游）' : '';
+  list('models', models.filter(model => !(autoWaits.includes(model) && model.requests === 0 && slowHint(model))), model => {
     const panel = element('article', 'panel');
     const header = element('div', 'spread');
     header.append(element('h3', 'mono', model.model), pill(model.status === 'upgrade_required' ? '待升级 node 探针' : model.requests === 0 ? '暂无样本 (0)' : model.status, {healthy:'good', degraded:'warn', alert:'bad'}[model.status]));
@@ -187,6 +195,7 @@ function render(state) {
       metrics.append(cell);
     }
     panel.append(metrics);
+    if (slowHint(model)) panel.append(element('p', 'warn', slowHint(model)));
     if (model.legacy) {
       const old = model.legacy;
       panel.append(element('p', 'meta', old.error_rate == null ? '旧turn口径 N/A (' + old.turns + ' turns · 缺诊断)' :

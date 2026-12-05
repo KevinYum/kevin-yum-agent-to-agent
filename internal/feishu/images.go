@@ -56,31 +56,42 @@ func (cards *Cards) imageKey(ctx context.Context, svg string) string {
 	if svg == "" || cards.Bot == nil {
 		return ""
 	}
-	cards.imageMu.Lock()
-	defer cards.imageMu.Unlock()
 	digest := sha256.Sum256([]byte(svg))
 	key := "img_cache:" + hex.EncodeToString(digest[:])
-	saved, err := cards.Store.Meta(ctx, key)
-	if err != nil || saved != "" {
+	cards.mu.Lock()
+	saved := cards.imgCache[key]
+	cards.mu.Unlock()
+	if saved != "" {
 		return saved
 	}
-	if cards.Rasterizer == nil {
-		return ""
-	}
-	renderContext, cancel := context.WithTimeout(ctx, imageRenderTimeout)
-	defer cancel()
-	png, err := cards.Rasterizer(renderContext, svg)
-	if err != nil || len(png) == 0 || len(png) > maxPNGBytes {
-		return ""
-	}
-	image, err := cards.Bot.UploadImage(renderContext, png)
+	cards.imageMu.Lock()
+	defer cards.imageMu.Unlock()
+	saved, err := cards.Store.Meta(ctx, key)
 	if err != nil {
 		return ""
 	}
-	if err := cards.Store.Write(ctx, func(transaction *store.Tx) error {
-		return transaction.SetMeta(key, image)
-	}); err != nil {
-		return ""
+	if saved == "" {
+		if cards.Rasterizer == nil {
+			return ""
+		}
+		renderContext, cancel := context.WithTimeout(ctx, imageRenderTimeout)
+		defer cancel()
+		png, err := cards.Rasterizer(renderContext, svg)
+		if err != nil || len(png) == 0 || len(png) > maxPNGBytes {
+			return ""
+		}
+		saved, err = cards.Bot.UploadImage(renderContext, png)
+		if err != nil {
+			return ""
+		}
+		if err := cards.Store.Write(ctx, func(transaction *store.Tx) error {
+			return transaction.SetMeta(key, saved)
+		}); err != nil {
+			return ""
+		}
 	}
-	return image
+	cards.mu.Lock()
+	cards.imgCache[key] = saved
+	cards.mu.Unlock()
+	return saved
 }

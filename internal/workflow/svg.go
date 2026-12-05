@@ -122,7 +122,6 @@ func RenderSVG(wf model.Workflow, live bool, turns []model.Turn, now time.Time) 
 			case model.NodeRunning:
 				if turn := active[state.ActiveTurnID]; turn.Phase == model.Running {
 					fill, stroke, icon = "#dbeafe", "#2563eb", "● "
-					metadata += fmt.Sprintf(" · %dm", max(0, int(now.Sub(time.UnixMilli(turn.CreatedAt)).Minutes())))
 				} else {
 					metadata += " · 排队中"
 				}

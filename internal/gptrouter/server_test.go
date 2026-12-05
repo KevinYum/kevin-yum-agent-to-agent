@@ -2,10 +2,12 @@ package gptrouter
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -354,6 +356,166 @@ func TestFallbackFailsOnlyOnce(t *testing.T) {
 	if response.StatusCode != 503 || first.ok || second.ok || second.provider != "ferry" ||
 		router.Status().TotalFailover != 1 || router.Status().InFlightFerry != 0 {
 		t.Fatal(first, second, router.Status())
+	}
+}
+
+// Non-2xx bodies used to lose both congestion evidence and the upstream explanation.
+func TestHTTPErrorBodyTagsAndSummary(t *testing.T) {
+	for _, test := range []struct {
+		name, body   string
+		status       int
+		queue, quota bool
+	}{
+		{"plain-503", "fair-share retry budget exceeded; please retry", 503, false, false},
+		{"json-429", `{"error":{"message":"queue full: fair_share retry budget exceeded"}}`, 429, true, true},
+	} {
+		for _, failover := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/failover=%t", test.name, failover), func(t *testing.T) {
+				fail := func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Retry-After", "7")
+					w.Header().Set("X-Request-Id", "request-test")
+					w.WriteHeader(test.status)
+					_, _ = io.WriteString(w, test.body)
+				}
+				router, metrics := routerFixture(t, fail, fail, nil)
+				if !failover {
+					router.control.stickyFerry["turn-one"] = &stickyEntry{until: time.Now().Add(time.Hour), lastUsed: time.Now()}
+				}
+				response := callRouter(t, router, context.Background())
+				if body := strings.TrimSpace(drain(t, response)); body != test.body || response.StatusCode != test.status || response.Header.Get("Retry-After") != "7" {
+					t.Fatalf("upstream error lost: status=%d body=%q retry=%q", response.StatusCode, body, response.Header.Get("Retry-After"))
+				}
+				count := 1
+				if failover {
+					count++
+				}
+				for range count {
+					value := nextMetric(t, metrics)
+					if value.ok || !value.tags.HTTP || !value.tags.FairShare || value.tags.Queue != test.queue || value.tags.Quota != test.quota {
+						t.Fatalf("HTTP error evidence lost: %+v", value)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestClassifyErrorTextConfirmedKeywords(t *testing.T) {
+	for _, test := range []struct {
+		body   string
+		status int
+		want   MetricTags
+	}{
+		{"FAIR-SHARE", 503, MetricTags{FairShare: true}},
+		{`{"message":"fair_share queue"}`, 429, MetricTags{FairShare: true, Queue: true, Quota: true}},
+		{"fair share", 500, MetricTags{FairShare: true}},
+		{"rate_limit", 500, MetricTags{Quota: true}},
+		{"rate-limit", 500, MetricTags{Quota: true}},
+		{"rate limit", 500, MetricTags{Quota: true}},
+		{"quota", 503, MetricTags{Quota: true}},
+		{"", 429, MetricTags{Quota: true}},
+		{"timeout", 504, MetricTags{Timeout: true}},
+		{"timed out", 504, MetricTags{Timeout: true}},
+		{"service unavailable; capacity exhausted", 503, MetricTags{}},
+	} {
+		if got := classifyErrorText(test.status, []byte(test.body)); got != test.want {
+			t.Errorf("%q: got %+v, want %+v", test.body, got, test.want)
+		}
+	}
+}
+
+func TestHTTPErrorSummaryAndDiagnosticsAreBounded(t *testing.T) {
+	for _, text := range []string{"", " \n\t", strings.Repeat("x", 4096) + "fair-share queue"} {
+		t.Run(fmt.Sprint(len(text)), func(t *testing.T) {
+			var logs bytes.Buffer
+			previous := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			defer slog.SetDefault(previous)
+			router, metrics := routerFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Retry-After", "3")
+				w.Header().Set("X-Request-Id", "bounded-test")
+				w.WriteHeader(400)
+				_, _ = io.WriteString(w, text)
+			}, success, nil)
+			body := strings.TrimSpace(drain(t, callRouter(t, router, context.Background())))
+			value := nextMetric(t, metrics)
+			want := strings.TrimSpace(text[:min(len(text), 512)])
+			if want == "" {
+				want = "GPT upstream rejected request"
+			}
+			if body != want || value.tags.FairShare || value.tags.Queue {
+				t.Fatal(body, value)
+			}
+			var record map[string]any
+			if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
+				t.Fatal(err, logs.String())
+			}
+			if record["provider"] != "model_hub" || record["status"] != float64(400) || record["retry_after"] != "3" ||
+				record["request_id"] != "bounded-test" || record["body_snippet"] != text[:min(len(text), 256)] {
+				t.Fatal(record)
+			}
+			for _, secret := range []string{"fixture-primary", "Authorization", "preserve cache", router.Token()} {
+				if strings.Contains(logs.String(), secret) {
+					t.Fatal("request data leaked into diagnostics")
+				}
+			}
+		})
+	}
+}
+
+func TestHTTPErrorBodyReadUsesFirstByteTimeout(t *testing.T) {
+	router, metrics := routerFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(503)
+		_, _ = io.WriteString(w, "fair-share retry budget exceeded; please retry")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}, success, func(config *Config) { config.FirstByteTimeout = 50 * time.Millisecond })
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if body := drain(t, callRouter(t, router, ctx)); body != completedSSE {
+		t.Fatal(body)
+	}
+	first, second := nextMetric(t, metrics), nextMetric(t, metrics)
+	if first.ok || !first.tags.FairShare || !first.tags.HTTP || !second.ok || second.tags.Reason != "failover" {
+		t.Fatal(first, second)
+	}
+}
+
+func TestSlowSuccessfulRequestOnlyLogsWarning(t *testing.T) {
+	for _, seconds := range []int64{60, 61} {
+		t.Run(fmt.Sprint(seconds), func(t *testing.T) {
+			var logs bytes.Buffer
+			previous := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			defer slog.SetDefault(previous)
+			var clock atomic.Int64
+			clock.Store(time.Now().Unix())
+			router, metrics := routerFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				clock.Add(seconds)
+				success(w, r)
+			}, success, func(config *Config) { config.Now = func() time.Time { return time.Unix(clock.Load(), 0) } })
+			if body := drain(t, callRouter(t, router, context.Background())); body != completedSSE {
+				t.Fatal(body)
+			}
+			value := nextMetric(t, metrics)
+			if !value.ok || value.tags.congestion() || router.Status().TotalFailover != 0 {
+				t.Fatal(value)
+			}
+			if seconds == 60 {
+				if logs.Len() != 0 {
+					t.Fatal(logs.String())
+				}
+				return
+			}
+			var record map[string]any
+			if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
+				t.Fatal(err, logs.String())
+			}
+			if record["level"] != "WARN" || record["provider"] != "model_hub" || record["status"] != float64(200) ||
+				record["prelude_ms"] != float64(61000) || record["total_ms"] != float64(61000) {
+				t.Fatal(record)
+			}
+		})
 	}
 }
 

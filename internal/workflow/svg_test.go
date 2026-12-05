@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"encoding/xml"
 	"os"
@@ -51,7 +52,7 @@ func TestSVGParallelStructureAndLiveStates(t *testing.T) {
 	wf.State.Nodes["review"].Status, wf.State.Nodes["review"].Bounces = model.NodeWaitingGate, 2
 	turns := []model.Turn{{TurnID: "turn", RoomID: "room", WorkflowNodeID: "left", Phase: model.Running, CreatedAt: now.Add(-5 * time.Minute).UnixMilli()}}
 	live := RenderSVG(wf, true, turns, now)
-	for _, part := range []string{"✓ root", "● left", "◆ review", "○ right", "5m", "重试1/", "打回2/3", `stroke="#16a34a"`} {
+	for _, part := range []string{"✓ root", "● left", "◆ review", "○ right", "重试1/", "打回2/3", `stroke="#16a34a"`} {
 		if !strings.Contains(live, part) {
 			t.Fatal("missing live state", part, live)
 		}
@@ -59,7 +60,7 @@ func TestSVGParallelStructureAndLiveStates(t *testing.T) {
 	if strings.Contains(live, "重试0/") || strings.Contains(RenderBoard(model.Room{}, wf, turns), "重试 0/") {
 		t.Fatal("zero retry noise")
 	}
-	if RenderSVG(wf, false, turns, now.Add(time.Hour)) != draft || RenderSVG(wf, true, turns, now) != live {
+	if RenderSVG(wf, false, turns, now.Add(time.Hour)) != draft || RenderSVG(wf, true, turns, now.Add(5*time.Minute)) != live {
 		t.Fatal("render is not deterministic or static image depends on state")
 	}
 	wf.State.Nodes["right"].Status = model.NodeFailed
@@ -69,6 +70,39 @@ func TestSVGParallelStructureAndLiveStates(t *testing.T) {
 	turns[0].Phase = model.Queued
 	if queued := RenderSVG(wf, true, turns, now); !strings.Contains(queued, "排队中") || strings.Contains(queued, "● left") {
 		t.Fatal(queued)
+	}
+}
+
+// Advancing time used to change the SVG and force another render and upload.
+func TestLiveSVGHashIgnoresElapsedTime(t *testing.T) {
+	wf, err := New("room", model.WorkflowSpec{Nodes: []model.WorkflowNode{{ID: "build", Role: "worker"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wf.State.Nodes["build"].Status, wf.State.Nodes["build"].ActiveTurnID = model.NodeRunning, "turn"
+	now := time.Now()
+	turns := []model.Turn{{TurnID: "turn", Phase: model.Running, CreatedAt: now.Add(-time.Minute).UnixMilli()}}
+	before := RenderSVG(wf, true, turns, now)
+	after := RenderSVG(wf, true, turns, now.Add(5*time.Minute))
+	if sha256.Sum256([]byte(before)) != sha256.Sum256([]byte(after)) {
+		t.Fatal("unchanged DAG was redrawn as time advanced")
+	}
+}
+
+func TestLiveSummaryShowsStaticStartTime(t *testing.T) {
+	wf, err := New("room", model.WorkflowSpec{Nodes: []model.WorkflowNode{{ID: "build", Role: "worker"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Date(2026, 12, 5, 13, 12, 0, 0, time.UTC)
+	turns := []model.Turn{{TurnID: "turn", RoomID: "room", WorkflowID: wf.WorkflowID, WorkflowNodeID: "build", Phase: model.Running, CreatedAt: started.UnixMilli()}}
+	summary := LiveSummary(model.Room{RoomID: "room"}, wf, turns)
+	if !strings.Contains(summary, "运行中 1") || !strings.Contains(summary, "build (21:12起)") {
+		t.Fatal(summary)
+	}
+	turns[0].Phase = model.Queued
+	if summary = LiveSummary(model.Room{RoomID: "room"}, wf, turns); strings.Contains(summary, "21:12起") {
+		t.Fatal(summary)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 )
 
 type consoleView struct {
+	WorkflowSignature     [32]byte
 	Bucket                string
 	Refreshing            bool
 	Pending               bool

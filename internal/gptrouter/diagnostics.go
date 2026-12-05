@@ -3,6 +3,7 @@ package gptrouter
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"strings"
 )
 
@@ -15,6 +16,17 @@ func mergeTags(target *MetricTags, source MetricTags) {
 	target.Timeout = target.Timeout || source.Timeout
 	target.Quota = target.Quota || source.Quota
 	target.Other = target.Other || source.Other
+}
+
+func classifyErrorText(statusCode int, body []byte) MetricTags {
+	message := strings.ToLower(string(body))
+	return MetricTags{
+		FairShare: strings.Contains(message, "fair-share") || strings.Contains(message, "fair_share") || strings.Contains(message, "fair share"),
+		Queue:     strings.Contains(message, "queue"),
+		Quota: statusCode == http.StatusTooManyRequests || strings.Contains(message, "rate_limit") ||
+			strings.Contains(message, "rate-limit") || strings.Contains(message, "rate limit") || strings.Contains(message, "quota"),
+		Timeout: strings.Contains(message, "timeout") || strings.Contains(message, "timed out"),
+	}
 }
 
 func diagnostic(data []byte) (MetricTags, bool) {
@@ -45,14 +57,8 @@ func diagnostic(data []byte) (MetricTags, bool) {
 		fields["incomplete_details"] = response["incomplete_details"]
 	}
 	encoded, _ := json.Marshal(fields)
-	message := strings.ToLower(string(encoded))
-	tags := MetricTags{
-		FairShare: strings.Contains(message, "fair_share") || strings.Contains(message, "fair-share") || strings.Contains(message, "fair share"),
-		Queue:     strings.Contains(message, "queue") || kind == "response.queued",
-		Quota: strings.Contains(message, "rate_limit") || strings.Contains(message, "rate limit") ||
-			strings.Contains(message, "rate-limit") || strings.Contains(message, "quota"),
-		Timeout: strings.Contains(message, "timeout") || strings.Contains(message, "timed out"),
-	}
+	tags := classifyErrorText(0, encoded)
+	tags.Queue = tags.Queue || kind == "response.queued"
 	failure = failure || status == "failed" || tags.FairShare || tags.Queue || tags.Quota || tags.Timeout
 	if failure && !tags.FairShare && !tags.Queue && !tags.Quota && !tags.Timeout {
 		tags.Other = true

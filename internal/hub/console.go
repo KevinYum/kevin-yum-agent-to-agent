@@ -12,11 +12,30 @@ import (
 	"time"
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/console"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 )
 
 type refreshContract struct {
 	discrete [32]byte
 	window   time.Time
+}
+
+func workflowFingerprint(room console.Room, wf model.Workflow, resurface bool) [32]byte {
+	fields := []any{wf.WorkflowID, wf.UpdatedAt, wf.State.Revision, room.Status, room.Slug, resurface}
+	roles := slices.Clone(room.Roles)
+	slices.SortFunc(roles, func(a, b console.Role) int { return cmp.Compare(a.ID, b.ID) })
+	for _, role := range roles {
+		if role.Enabled {
+			fields = append(fields, []any{role.ID, role.Runner, role.Provider, role.Model})
+		}
+		turns := slices.Clone(role.Turns)
+		slices.SortFunc(turns, func(a, b console.Turn) int { return cmp.Compare(a.ID, b.ID) })
+		for _, turn := range turns {
+			fields = append(fields, []any{turn.ID, turn.Phase, turn.WorkflowID, turn.WorkflowNodeID, turn.Trigger, turn.StartedAt})
+		}
+	}
+	data, _ := json.Marshal(fields)
+	return sha256.Sum256(data)
 }
 
 func discreteFingerprint(state console.Snapshot) [32]byte {
@@ -125,26 +144,26 @@ func (hub *Hub) snapshots(ctx context.Context) error {
 					continue
 				}
 				if err == nil {
-					taskRoom, err := hub.Store.Room(ctx, room.ID)
-					if err != nil {
-						slog.Warn("Snapshot task room read failed", "room", room.ID, "error", err)
-						continue
-					}
-					turns, err := hub.Store.Turns(ctx, "WHERE room_id=? AND phase IN ('Queued','Running')", room.ID)
-					if err != nil {
-						slog.Warn("Snapshot workflow turns read failed", "room", room.ID, "error", err)
-						continue
-					}
 					hub.consoleMu.Lock()
 					view := hub.consoleView(room.ID)
 					resurface := shouldResurfaceBottom(room, view, now)
-					if resurface {
-						view.LastResurfaceAt = now
-						view.RepliesSinceResurface = 0
+					signature := workflowFingerprint(room, wf, resurface)
+					if view.Refreshing || (signature == view.WorkflowSignature && !resurface && !view.Pending) {
+						hub.consoleMu.Unlock()
+						continue
 					}
 					hub.consoleMu.Unlock()
-					if err := hub.workflowCards(ctx, taskRoom, wf, turns, resurface); err != nil {
+					if err := hub.workflowCards(ctx, room, wf, resurface); err != nil {
 						slog.Warn("Workflow cards failed", "room", room.ID, "error", err)
+					} else {
+						hub.consoleMu.Lock()
+						view.WorkflowSignature = workflowFingerprint(room, wf, false)
+						view.Pending = false
+						if resurface {
+							view.LastResurfaceAt = now
+							view.RepliesSinceResurface = 0
+						}
+						hub.consoleMu.Unlock()
 					}
 					continue
 				}

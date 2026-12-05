@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -18,6 +19,57 @@ import (
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
 )
+
+func TestWebSlowWaitDisplayKeepsErrorsAndRouteAttributionSeparate(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is unavailable for the embedded JavaScript test")
+	}
+	start := strings.Index(indexHTML, "  const models = modelBucket")
+	if start < 0 {
+		t.Fatal("model renderer missing")
+	}
+	end := strings.Index(indexHTML[start:], "  const signature = JSON.stringify(state.events);")
+	if end < 0 {
+		t.Fatal("model renderer missing")
+	}
+	script := `
+const assert = require('node:assert/strict');
+const modelBucket = '10m';
+const nodes = new Map();
+const byID = id => { if (!nodes.has(id)) nodes.set(id, {}); return nodes.get(id); };
+const element = (tag, className, text = '') => ({tag, className, text, children: [], append(...items) { this.children.push(...items); }});
+const pill = text => element('span', '', text);
+let rendered;
+const list = (id, values, render) => { rendered = values.map(render); };
+const sample = {runner:'codex', provider:'model_hub', model:'gpt-6-astra', status:'healthy', requests:100, errors:0, error_rate:0, peak_wait_seconds:275, slow_wait_count:38};
+let state = {models_10m:[sample]};
+function renderModels() {
+` + indexHTML[start:start+end] + `
+}
+renderModels();
+assert(JSON.stringify(rendered).includes('0.0%'));
+assert(JSON.stringify(rendered).includes('偏慢(峰值 275s · >45s×38)'));
+assert.equal(byID('codex-slow-wait').hidden, true);
+state.models_10m = [{...sample, peak_wait_seconds:0, slow_wait_count:0}, {...sample, provider:'auto', model:'auto', requests:0, error_rate:null}];
+renderModels();
+assert.equal(rendered.length, 1);
+assert(JSON.stringify(rendered).includes('0.0%'));
+assert(!JSON.stringify(rendered).includes('偏慢'));
+assert.equal(byID('codex-slow-wait').hidden, false);
+assert.equal(byID('codex-slow-wait').textContent, 'Codex 慢步：偏慢(峰值 275s · >45s×38)（跨来源回合，不归因单一上游）');
+state.models_10m = [{...sample, peak_wait_seconds:89, slow_wait_count:0}];
+renderModels();
+assert(!JSON.stringify(rendered).includes('偏慢'));
+assert.equal(byID('codex-slow-wait').hidden, true);
+state.models_10m[0].peak_wait_seconds = 90;
+renderModels();
+assert(JSON.stringify(rendered).includes('偏慢(峰值 90s · >45s×0)'));
+`
+	if output, err := exec.Command(node, "-e", script).CombinedOutput(); err != nil {
+		t.Fatalf("embedded model renderer: %v\n%s", err, output)
+	}
+}
 
 func setup(t *testing.T, secret string) (*Console, *store.Store) {
 	t.Helper()

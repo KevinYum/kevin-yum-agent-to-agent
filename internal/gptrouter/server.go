@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -152,11 +153,18 @@ func (server *Server) attempt(writer http.ResponseWriter, incoming *http.Request
 		upstream = server.config.Primary
 	}
 	ok := false
+	started := server.config.Now()
+	var prelude time.Duration
 	tags := MetricTags{Reason: ticket.reason}
 	defer func() {
+		now := server.config.Now()
+		if total := now.Sub(started); ok && total > 60*time.Second {
+			slog.Warn("GPT upstream request was slow", "provider", upstream.Provider, "status", tags.StatusCode,
+				"prelude_ms", prelude.Milliseconds(), "total_ms", total.Milliseconds())
+		}
 		server.control.finish(ticket, ok, tags)
 		if server.config.OnMetric != nil {
-			server.config.OnMetric(turnID, upstream.Provider, upstream.Model, ok, tags, server.config.Now())
+			server.config.OnMetric(turnID, upstream.Provider, upstream.Model, ok, tags, now)
 		}
 	}()
 	payload["model"], _ = json.Marshal(upstream.Model)
@@ -199,15 +207,27 @@ func (server *Server) attempt(writer http.ResponseWriter, incoming *http.Request
 	tags.StatusCode = response.StatusCode
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		tags.HTTP = true
-		tags.Quota = response.StatusCode == 429
+		errorBody, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		mergeTags(&tags, classifyErrorText(response.StatusCode, errorBody))
+		slog.Warn("GPT upstream rejected request", "provider", upstream.Provider, "status", response.StatusCode,
+			"retry_after", response.Header.Get("Retry-After"), "request_id", response.Header.Get("X-Request-Id"),
+			"body_snippet", string(errorBody[:min(len(errorBody), 256)]))
 		if ticket.primary && (response.StatusCode == 429 || response.StatusCode >= 500) {
 			return incoming.Context().Err() == nil
 		}
-		http.Error(writer, "GPT upstream rejected request", response.StatusCode)
+		if value := response.Header.Get("Retry-After"); value != "" {
+			writer.Header().Set("Retry-After", value)
+		}
+		summary := strings.TrimSpace(string(errorBody[:min(len(errorBody), 512)]))
+		if summary == "" {
+			summary = "GPT upstream rejected request"
+		}
+		http.Error(writer, summary, response.StatusCode)
 		return false
 	}
 	isSSE := strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "text/event-stream")
 	prefix, readErr := readPrelude(response.Body, isSSE)
+	prelude = server.config.Now().Sub(started)
 	if !timer.Stop() {
 		<-expired
 	}

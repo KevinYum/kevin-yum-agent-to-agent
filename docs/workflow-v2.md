@@ -89,9 +89,9 @@ a2a ctl turn cancel --room demo --role worker-coder
 
 ## 看板与卡片
 
-有工作流的任务固定两张置顶卡：`📌 任务档案 · <slug>`（brief）显示模板/并发/阶段版本/启用角色及按角色着色的结构图；`📋 实时进度 · <slug>`（原 live 槽）显示同布局状态图、进度/阻塞/待确认修订/图外运行摘要和命令行，不重复列节点。brief 不随执行状态变化，确认修订时更新；live 的运行分钟数随快照刷新。零次重试不显示。PNG 渲染或上传不可用时，live 回退文字 DAG，超过 10 节点折叠完成项；卡片序列化上限 24 KB。
+有工作流的任务固定两张置顶卡：`📌 任务档案 · <slug>`（brief）显示模板/并发/阶段版本/启用角色及按角色着色的结构图；`📋 实时进度 · <slug>`（原 live 槽）显示同布局状态图、进度/阻塞/待确认修订/图外运行摘要和命令行，不重复列节点。brief 不随执行状态变化，确认修订时更新；live 图只画运行、排队、重试等离散状态，正文以 `build (21:12起)` 显示固定启动时刻，不再逐分钟重画。零次重试不显示。PNG 渲染或上传不可用时，live 回退文字 DAG，超过 10 节点折叠完成项；卡片序列化上限 24 KB。
 
-Go 纯函数生成 SVG，不压缩链，完整展示每个节点；超过 32 节点使用紧凑框，宽层每行最多 8 节点。可选 rasterizer 通过 `uv run --no-project --index-url https://bytedpypi.byted.org/simple --with resvg-py` 使用系统 Noto Sans CJK 字体，内外统一限时 10 秒，长边动态缩放到不超过 4096px，PNG 上限 8 MiB，失败不阻断卡片。文字降级在超过 20 节点时仅展示前沿就绪与运行/待批/失败节点，折叠远端待执行项；阻塞列表最多列 5 项。图片按 SVG SHA-256 缓存在 `img_cache:*`；brief 的置顶 ID/轮换状态放 `card_slot:<room>:brief`，不改 rooms 表。总控仍只有原 `🌐 A2A 全局控制台` 与控制台按钮；Console、Runner、总控展示保持基线。
+Go 纯函数生成 SVG，不压缩链，完整展示每个节点；超过 32 节点使用紧凑框，宽层每行最多 8 节点。可选 rasterizer 通过 `uv run --no-project --index-url https://bytedpypi.byted.org/simple --with resvg-py` 使用系统 Noto Sans CJK 字体，内外统一限时 10 秒，长边动态缩放到不超过 4096px，PNG 上限 8 MiB，失败不阻断卡片。文字降级在超过 20 节点时仅展示前沿就绪与运行/待批/失败节点，折叠远端待执行项；阻塞列表最多列 5 项。图片按 SVG SHA-256 先查内存，再查 SQLite `img_cache:*`，仅缺失时渲染上传；brief 的置顶 ID/轮换状态放 `card_slot:<room>:brief`，不改 rooms 表。每 5 秒快照先比较工作流版本、更新时间、房间状态、活跃轮次和启用角色；未变化且不需沉底时直接跳过卡片构建。角色和启动时间复用同次快照，不再逐节点重查事件。总控仍保持原卡片和同步刷新按钮。
 
 回复指令行 `CARD_TITLE:`（最多 24 字）、`TASK_STATE:`、`NODE_RETRY:`、`NEXT_TARGET:`、`FEISHU_POST:`、`CARD_KIND:` 不出现在正文。异常红、系统回执灰、待拍板紫、完成待验收绿、进展青、总控/Coordinator 默认蓝；节点离线仅更新置顶连通态，不发 `NotReady` 群告警。Worker 默认静默，仅更新置顶卡。所有卡片带去 Markdown/@ 的 60 字内会话摘要；最终门批准沿用已有绿卡，只发灰色操作与验收回执，不再重复发绿卡。完整完成态 DAG 可通过 `/workflow` 保存到聊天历史。
 
