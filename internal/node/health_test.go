@@ -56,7 +56,8 @@ func TestNodeEpochChangesOnlyOnProcessStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.RunEpoch == "" || a.RunEpoch != b.RunEpoch || a.RunEpoch == second.Inventory().RunEpoch || len(a.Caps) != 1 || a.Caps[0] != model.HealthRequestV1 {
+	if a.RunEpoch == "" || a.RunEpoch != b.RunEpoch || a.RunEpoch == second.Inventory().RunEpoch ||
+		len(a.Caps) != 2 || a.Caps[0] != model.HealthRequestV1 || a.Caps[1] != model.GPTRouterV1 {
 		t.Fatal("invalid process identity or capabilities", a, b)
 	}
 }
