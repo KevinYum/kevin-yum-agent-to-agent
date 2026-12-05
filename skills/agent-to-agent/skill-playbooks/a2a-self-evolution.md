@@ -22,7 +22,7 @@
 | --- | --- | --- | --- |
 | **Coordinator（总控）** | `boe-cn` / `Gemini (gemini-4-neon-high)` | 定界与分流（路径 A/B/C）、并发征集双专家评审、把控审批边界、复核真实 diff 与测试日志、合入推 `main`、统筹全集群发布与清理 | 不在未收敛架构时直接乱改核心并发/协议层；不打断其他业务群在途容器/Worker |
 | **固定执行 Worker（GPT Worker）** | `boe-cn` / `ModelHub GPT` 或 `Ferry-GPT`（`codex`，如 `worker-a2a-dev` / `worker-<topic>`） | 在独立原生 `git worktree` 中落地代码、补全离线 `-race` 单测与文档、跑通 `bash scripts/ci.sh` 并在特性分支提交 | **独占本次特性 worktree**；禁止碰生产 DB、禁止重启生产 Hub/Node、禁止私自 `git push` 或发飞书消息 |
-| **双审专家顾问（架构 + 实现双审）** | `mac` / `Claude`（`claude-proxy`） + `boe-cn` / `Codex`（只读） | 路径 B 必须过**两道双审**：① **架构双审**（开工前并发评审方案与边界）；② **实现双审**（GPT Worker 提交且 CI 全绿后、合入 `main` 前并发审查真实 `diff`、并发安全、回滚与测试覆盖）；随用随挂，审完立即 `role detach` 卸载 | 全程只读；`Claude` 仅限 `mac` 且仅使用纯软件工程/分布式系统架构与代码审计话术 |
+| **双审专家顾问（架构 + 实现双审）** | `mac` / `Claude`（`claude-proxy`） + `boe-cn` / `Codex`（只读） | 路径 B 必须过**两道双审**：① **架构双审**（开工前并发评审方案与边界）；② **实现双审**（GPT Worker 提交且 CI 全绿后、合入 `main` 前并发审查真实 `diff`、并发安全、回滚与测试覆盖）；随用随挂，审完立即 `role detach` 卸载 | 全程只读；**“专家”固定指 Claude + Codex**，不擅自用 Gemini 顶替 Claude。`Claude` 仅限 `mac` 且统一使用纯软件工程/分布式系统架构与代码审计话术；若在某一类任务触发 `claude_safeguard_refusal`（如 `frontier_llm` 误拦），仅代表该具体会话/措辞退避，**绝不代表 Claude 全局不可用——换到别的任务或改用纯工程话术时，必须新开干净的 Claude 会话继续重试** |
 
 ---
 

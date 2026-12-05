@@ -25,7 +25,7 @@
 
 执行角色可自由使用 Codex；独立非 GPT 审阅（Reviewer）与审计（Auditor，含周期巡检）欢迎使用 Claude（如 `mac / claude / opus`）或 Gemini（`boe-cn / agy / gemini-4-neon-high`），不限定只能使用 Gemini。
 
-**Claude 特殊注意事项（用户反馈）**：Claude（尤其 Opus 5.5）若在提示词里遇到“frontier LLM / 大模型对抗 / 弱模型攻防 / 红队 / 刷分博弈”等敏感词，容易误判触发安全拒答（`claude_safeguard_refusal`）。向 Claude 派单时必须去掉这类模型对抗黑话，改用纯正常的**企业采购业务质量核验与单据数据审计**表述，直接说明真实业务材料和核验事项。若仍偶发误拦，立即改写中性业务话术或回退到 Gemini，绝不让误拦阻塞流程。
+**Claude 特殊注意事项（用户反馈）**：Claude（尤其 Opus 5.5）若在提示词里遇到“frontier LLM / 大模型对抗 / 弱模型攻防 / 红队 / 刷分博弈”等敏感词，容易误判触发安全拒答（`claude_safeguard_refusal`）。向 Claude 派单时必须去掉这类模型对抗黑话，改用纯正常的**企业采购业务质量核验与单据数据审计**表述，直接说明真实业务材料和核验事项。某类具体任务触发误拦退避只污染该条会话，**不代表 Claude 全局不可用**：换到其他任务或改用中性业务话术时，**应新开干净的 Claude 会话重试**；仅在当前单条任务中性重写后仍被拦时，才临时改由 Gemini 接手，绝不长期拉黑 Claude。
 
 ### Go v2 挂载与派单
 

@@ -400,7 +400,7 @@ class WorkflowGeneratorTests(unittest.TestCase):
                          "mac / claude / opus", "boe-cn / agy / gemini-4-neon-high", "用户反馈", "Opus 5.5",
                          "frontier LLM", "大模型对抗", "弱模型攻防", "红队", "刷分博弈",
                          "claude_safeguard_refusal", "企业采购业务质量核验与单据数据审计",
-                         "立即改写中性业务话术或回退到 Gemini", "绝不让误拦阻塞流程"):
+                         "不代表 Claude 全局不可用", "新开干净的 Claude 会话重试", "绝不长期拉黑 Claude"):
             self.assertIn(required, guidance)
         for section in (text.split("## 2.", 1)[1].split("## 3.", 1)[0],
                         text.split("## 4.", 1)[1].split("## 5.", 1)[0]):
