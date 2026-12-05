@@ -31,7 +31,7 @@ Hub 配置文件要求仅本人可读（`0600`），示意如下；密钥占位�
 
 ## CLI
 
-Codex 可通过 `--provider auto`（新挂 Codex Worker 默认）选择 Node 内嵌的 ModelHub→Ferry 自适应路由（K=5、单 Turn 内单向粘滞防抖动、熔断、流前单次回退与自动加法恢复）；配置、运行态保密、精确请求计数与旧 Node 自动回退见 [GPT 路由说明](gpt-router.md)。显式 `--provider model_hub|ferry` 永久固定，缺少双上游 Codex 配置的 Mac/测试节点不受影响。
+Codex 可通过 `--provider auto`（新挂 Codex Worker 默认）选择 Node 内嵌的 ModelHub→Ferry 自适应路由（K=5、Turn 级冷却粘滞与保守回切、熔断、流前单次回退与自动加法恢复）。Ferry 默认冷却 3 分钟，只有全局熔断关闭且主站有空闲容量才允许一次回切，失败退避至 6/12 分钟；配置、运行态保密、精确请求计数与旧 Node 自动回退见 [GPT 路由说明](gpt-router.md)。显式 `--provider model_hub|ferry` 永久固定，缺少双上游 Codex 配置的 Mac/测试节点不受影响。
 
 Schema 8 的 128 节点顺序多阶段 DAG、`ctl workflow next|list|archive --wf`、双置顶与历史阶段图见 [工作流操作说明](workflow-v2.md)。以下自由派单命令仍可用于临时轮次，但工作流节点禁止 dispatch 绕过依赖；新任务默认 DAG 在人类批准前保持草稿。
 

@@ -26,6 +26,9 @@ func ReportingPolicy(turn model.Turn, meta ReplyMeta, hasTargetError bool, now, 
 		meta.State == "NEED_INPUT" || meta.State == "DONE_PAUSED" || hasTargetError {
 		return ReportingDecision{Loud: true}
 	}
+	if turn.Trigger == "dispatch" && turn.ParentTurnID == "" {
+		return ReportingDecision{Loud: !meta.SkipFeishu}
+	}
 	if (meta.SendFeishu || meta.CardKind == "milestone") &&
 		(lastMilestone.IsZero() || !now.Before(lastMilestone.Add(milestoneInterval))) {
 		return ReportingDecision{Loud: true, Milestone: true}
@@ -44,19 +47,24 @@ func idleUnfinishedTask(transaction *store.Tx, room model.Room) (bool, error) {
 	if room.Kind == "concierge" || room.Status != "active" {
 		return false, nil
 	}
+	state, err := transaction.Meta("room_state:" + room.RoomID)
+	if err != nil || state == "DONE_PAUSED" || state == "SOLVED" {
+		return false, err
+	}
 	var busy bool
-	err := transaction.QueryRow(`SELECT
+	err = transaction.QueryRow(`SELECT
 EXISTS(SELECT 1 FROM turns WHERE room_id=? AND phase IN ('Running','Queued')) OR
 EXISTS(SELECT 1 FROM timers WHERE room_id=? AND remaining>0) OR
+EXISTS(SELECT 1 FROM meta WHERE key='callback_batch:'||? AND value!='') OR
 EXISTS(SELECT 1 FROM workflows WHERE room_id=? AND archived=0 AND status IN ('draft','active','waiting_gate'))`,
-		room.RoomID, room.RoomID, room.RoomID).Scan(&busy)
+		room.RoomID, room.RoomID, room.RoomID, room.RoomID).Scan(&busy)
 	return !busy, err
 }
 
 var progressTags = regexp.MustCompile(`<[^>]*>`)
 
 func persistProgress(transaction *store.Tx, roomID, reply string, silent bool, now time.Time) error {
-	meta, body := ParseReplyMeta(reply)
+	meta, body := ParseReplyMeta(sanitizeModelReply(reply))
 	body = html.UnescapeString(progressTags.ReplaceAllString(body, ""))
 	title := meta.CardTitle
 	if title == "" {
@@ -81,6 +89,7 @@ func persistProgress(transaction *store.Tx, roomID, reply string, silent bool, n
 }
 
 func (reconciler *Reconciler) reportReply(transaction *store.Tx, turn model.Turn, room model.Room, reply string, hasTargetError bool) error {
+	reply = sanitizeModelReply(reply)
 	meta, _ := ParseReplyMeta(reply)
 	raw, err := transaction.Meta("milestone_last_post:" + room.RoomID)
 	if err != nil {
@@ -94,6 +103,18 @@ func (reconciler *Reconciler) reportReply(transaction *store.Tx, turn model.Turn
 	}
 	now := reconciler.now()
 	decision := ReportingPolicy(turn, meta, hasTargetError, now, last)
+	if room.Kind == "concierge" && turn.Trigger == "dispatch_result" && !meta.SkipFeishu {
+		var pending bool
+		if err := transaction.QueryRow(`SELECT
+EXISTS(SELECT 1 FROM turns t JOIN agents a ON a.room_id=t.room_id AND a.role_id=t.role_id
+WHERE t.room_id=? AND a.role_type!='coordinator' AND t.phase IN ('Running','Queued')) OR
+EXISTS(SELECT 1 FROM meta WHERE key='callback_batch:'||? AND value!='')`, room.RoomID, room.RoomID).Scan(&pending); err != nil {
+			return err
+		}
+		if !pending {
+			decision = ReportingDecision{Loud: true}
+		}
+	}
 	if !decision.Loud {
 		// Dispatch budget enforcement may have paused the room since it was read.
 		room, err = transaction.Room(room.RoomID)
@@ -126,5 +147,5 @@ func (reconciler *Reconciler) reportReply(transaction *store.Tx, turn model.Turn
 	if _, body := ParseReplyMeta(reply); body == "" {
 		reply += "\n已收到。"
 	}
-	return replyNotice(transaction, turn, reply)
+	return replyNotice(transaction, turn, reply, decision)
 }

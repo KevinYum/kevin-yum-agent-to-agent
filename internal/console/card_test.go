@@ -50,7 +50,7 @@ func TestProgressSnapshotReadAndCardSummary(t *testing.T) {
 	var found bool
 	for _, room := range state.Rooms {
 		if room.ID == "active" {
-			found = room.Progress != nil && *room.Progress == progress && room.ProgressUpdatedAt == at
+			found = room.Progress != nil && *room.Progress == progress
 		}
 	}
 	data, err := json.Marshal(RenderCard(state, "active", ""))
@@ -64,6 +64,39 @@ func TestProgressSnapshotReadAndCardSummary(t *testing.T) {
 	data, _ = json.Marshal(RenderCard(state, "active", ""))
 	if strings.Contains(string(data), "最新进展") {
 		t.Fatal("task summary leaked onto global console")
+	}
+}
+
+// One invalid projection used to prevent every room from loading on the global console.
+func TestCorruptProgressIsIsolatedPerRoom(t *testing.T) {
+	for _, raw := range []string{"{", `{"updated_at":"bad"}`, `{"summary":["bad"]}`} {
+		t.Run(raw, func(t *testing.T) {
+			view, database := setup(t, "")
+			if err := database.Write(context.Background(), func(tx *store.Tx) error {
+				if err := tx.SetMeta("room_progress:active", raw); err != nil {
+					return err
+				}
+				return tx.SetMeta("room_progress:paused", `{"updated_at":123,"summary":"healthy"}`)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			state, err := view.Snapshot(context.Background())
+			if err != nil || len(state.Rooms) != 3 {
+				t.Fatal("corrupt room blocked the console", state.Rooms, err)
+			}
+			for _, room := range state.Rooms {
+				switch room.ID {
+				case "active":
+					if room.Progress != nil {
+						t.Fatal("partially decoded progress retained", room.Progress)
+					}
+				case "paused":
+					if room.Progress == nil || room.Progress.Summary != "healthy" || room.Progress.UpdatedAt != 123 {
+						t.Fatal("healthy projection lost", room.Progress)
+					}
+				}
+			}
+		})
 	}
 }
 

@@ -28,10 +28,10 @@ func TestReconnectLogRateLimitAndRecovery(t *testing.T) {
 	state.recovered("mac")
 	state.failed(start.Add(121*time.Second), "mac", errors.New("offline again"))
 	lines := strings.Split(strings.TrimSpace(output.String()), "\n")
-	if len(lines) != 5 {
+	if len(lines) != 4 {
 		t.Fatal(output.String())
 	}
-	for index, wantCount := range []float64{1, 61, 121, 121, 1} {
+	for index, wantCount := range []float64{1, 61, 121, 121} {
 		var record map[string]any
 		if err := json.Unmarshal([]byte(lines[index]), &record); err != nil {
 			t.Fatal(err)
@@ -43,6 +43,23 @@ func TestReconnectLogRateLimitAndRecovery(t *testing.T) {
 		if record["node"] != "mac" || record["consecutive_failures"] != wantCount || record["level"] != wantLevel {
 			t.Fatal(record)
 		}
+	}
+}
+
+// A transient Pong used to reset lastWarn and produce a WARN for every reconnect cycle.
+func TestReconnectFlappingPreservesWarnWindow(t *testing.T) {
+	var output bytes.Buffer
+	state := reconnectLog{logger: slog.New(slog.NewJSONHandler(&output, nil))}
+	start := time.Unix(1800000000, 0)
+	for second := range 121 {
+		state.failed(start.Add(time.Duration(second)*time.Second), "mac", errors.New("disconnected"))
+		state.recovered("mac")
+	}
+	if warnings := strings.Count(output.String(), `"level":"WARN"`); warnings != 3 {
+		t.Fatalf("flapping bypassed the 60s limit: %d warnings", warnings)
+	}
+	if recoveries := strings.Count(output.String(), `"level":"INFO"`); recoveries != 121 {
+		t.Fatalf("missing recovery logs: %d", recoveries)
 	}
 }
 

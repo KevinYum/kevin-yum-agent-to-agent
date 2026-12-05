@@ -12,6 +12,188 @@ import (
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
 )
 
+// Expiring callbacks used to flush before /pause and remain stuck after /resume.
+func TestRunIngestControlsPrecedeCallbackRelease(t *testing.T) {
+	start := time.Now()
+	h := setup(t, 100, func(r *Reconciler) {
+		r.Now = func() time.Time { return start }
+		r.CoalesceWindow = time.Hour
+		r.WorkerCheckInterval = 0
+	})
+	if err := h.database.Write(h.ctx, func(tx *store.Tx) error {
+		for _, role := range []string{"worker-one", "worker-two"} {
+			agent, err := tx.Agent("room", role)
+			if err != nil {
+				return err
+			}
+			if err := tx.PutTurn(model.Turn{TurnID: role, RoomID: "room", RoleID: role,
+				Phase: model.Queued, Trigger: "dispatch", Request: &model.Start{Agent: agent}}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result := model.Result{TurnID: "worker-one", Phase: model.Succeeded, InputEvidence: "Exact", Reply: "first"}
+	if err := h.reconciler.Handle(h.ctx, "mac", model.Wrap(model.TurnResult, result.TurnID, 0, result)); err != nil {
+		t.Fatal(err)
+	}
+	// Expire the persisted batch without firing the already-armed one-hour timer:
+	// the next wake must be the real /pause Ingest, not a racing synthetic clock tick.
+	if err := h.database.Write(h.ctx, func(tx *store.Tx) error {
+		raw, err := tx.Meta("callback_batch:room")
+		if err != nil {
+			return err
+		}
+		var batch callbackBatch
+		if err := json.Unmarshal([]byte(raw), &batch); err != nil {
+			return err
+		}
+		batch.DeadlineMS = start.UnixMilli()
+		data, err := json.Marshal(batch)
+		if err != nil {
+			return err
+		}
+		return tx.SetMeta("callback_batch:room", string(data))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.ingest(t, "pause", "/pause")
+	if raw, err := h.database.Meta(h.ctx, "callback_batch:room"); err != nil || raw == "" {
+		t.Fatal("pause lost the expiring batch", raw, err)
+	}
+	turns, err := h.database.Turns(h.ctx, "WHERE trigger='dispatch_result'")
+	if err != nil || len(turns) != 0 {
+		t.Fatal("pause created then cancelled the callback", turns, err)
+	}
+	h.ingest(t, "resume", "/resume")
+	turns, err = h.database.Turns(h.ctx, "WHERE trigger='dispatch_result'")
+	if err != nil || len(turns) != 1 || turns[0].Phase != model.Queued {
+		t.Fatal("resume did not release the callback in the same wake", turns, err)
+	}
+	if raw, err := h.database.Meta(h.ctx, "callback_batch:room"); err != nil || raw != "" {
+		t.Fatal(raw, err)
+	}
+}
+
+// Corrupt per-room metadata must not roll back valid Worker settlement or another room's wake.
+func TestCorruptCallbackIsolation(t *testing.T) {
+	for _, raw := range []string{"{", `{"items":"wrong"}`, `{"deadline_ms":"wrong"}`} {
+		for _, action := range []string{"append", "scan"} {
+			t.Run(action+"/"+raw, func(t *testing.T) {
+				h := reportingHarness(t)
+				callbackWorker(h, "one", "worker-1", model.Running)
+				h.write(func(tx *store.Tx) error {
+					if err := tx.PutRoom(model.Room{RoomID: "broken", Slug: "broken", Status: "active", Kind: "task"}); err != nil {
+						return err
+					}
+					if action == "append" {
+						return tx.SetMeta("callback_batch:room", raw)
+					}
+					if err := tx.SetMeta("callback_batch:broken", raw); err != nil {
+						return err
+					}
+					return tx.SetMeta("callback_batch:room", `{"items":[{"turn_id":"healthy","reply":"valid"}]}`)
+				})
+				if action == "append" {
+					callbackFinish(h, "one")
+				} else {
+					flushCallbacks(h)
+				}
+				if len(callbackTurns(h)) != 1 {
+					t.Fatal("healthy callback blocked", callbackTurns(h))
+				}
+				flushCallbacks(h)
+				var corruptEvents, batchCount int
+				if err := h.database.ReadDB.QueryRow("SELECT COUNT(*) FROM events WHERE kind='CallbackBatchCorrupt'").Scan(&corruptEvents); err != nil {
+					t.Fatal(err)
+				}
+				if err := h.database.ReadDB.QueryRow("SELECT COUNT(*) FROM meta WHERE key GLOB 'callback_batch:*'").Scan(&batchCount); err != nil {
+					t.Fatal(err)
+				}
+				if corruptEvents != 1 || batchCount != 0 {
+					t.Fatal("corruption retried or retained", corruptEvents, batchCount)
+				}
+			})
+		}
+	}
+}
+
+// /new and close must not carry projections, quotas or pending results into another session.
+func TestReportingMetadataClearedBySessionControls(t *testing.T) {
+	for _, command := range []string{"/new", "/close", "/stop"} {
+		t.Run(command, func(t *testing.T) {
+			h := setup(t, 100)
+			keys := []string{"callback_batch:room", "room_progress:room", "milestone_last_post:room"}
+			if err := h.database.Write(h.ctx, func(tx *store.Tx) error {
+				for _, key := range keys {
+					if err := tx.SetMeta(key, `{"items":[]}`); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			h.ingest(t, "control", command)
+			for _, key := range keys {
+				if raw, err := h.database.Meta(h.ctx, key); err != nil || raw != "" {
+					t.Fatal(command, key, raw, err)
+				}
+			}
+		})
+	}
+}
+
+// Appending a new result must never merge an older coordinator session's batch.
+func TestCallbackAppendDiscardsOldEpoch(t *testing.T) {
+	h := reportingHarness(t)
+	callbackWorker(h, "new", "worker-1", model.Running)
+	callbackWorker(h, "busy", "worker-2", model.Running)
+	h.write(func(tx *store.Tx) error {
+		if _, err := tx.Exec("UPDATE agents SET session_epoch=2 WHERE role_id='coordinator'"); err != nil {
+			return err
+		}
+		return tx.SetMeta("callback_batch:room", `{"session_epoch":1,"items":[{"turn_id":"old","reply":"old reply"}]}`)
+	})
+	callbackFinish(h, "new")
+	batch := readBatch(h)
+	if batch.SessionEpoch != 2 || len(batch.Items) != 1 || batch.Items[0].TurnID != "new" {
+		t.Fatal("old epoch merged or new epoch not persisted", batch)
+	}
+	callbackFinish(h, "busy")
+	turns := callbackTurns(h)
+	if len(turns) != 1 || turns[0].SessionEpoch != 2 || strings.Contains(turns[0].Prompt, "old reply") {
+		t.Fatal(turns)
+	}
+}
+
+// A Worker settling after its Coordinator was removed/disabled must not create an immortal batch.
+func TestCallbackAppendWithoutCoordinatorDropsBatch(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		t.Run(map[bool]string{false: "disabled", true: "missing"}[missing], func(t *testing.T) {
+			h := reportingHarness(t)
+			callbackWorker(h, "worker", "worker-1", model.Running)
+			h.write(func(tx *store.Tx) error {
+				if err := tx.SetMeta("callback_batch:room", `{"items":[{"turn_id":"old"}]}`); err != nil {
+					return err
+				}
+				query := "UPDATE agents SET enabled=0 WHERE role_id='coordinator'"
+				if missing {
+					query = "DELETE FROM agents WHERE role_id='coordinator'"
+				}
+				_, err := tx.Exec(query)
+				return err
+			})
+			callbackFinish(h, "worker")
+			if len(readBatch(h).Items) != 0 || len(callbackTurns(h)) != 0 {
+				t.Fatal("unusable coordinator retained a batch")
+			}
+		})
+	}
+}
+
 func callbackWorker(h *workflowHarness, id, role string, phase model.Phase) {
 	h.test.Helper()
 	h.write(func(tx *store.Tx) error {
@@ -184,7 +366,7 @@ func TestCallbackDeadlineDoesNotSlideAndFlushesPartialBatch(t *testing.T) {
 }
 
 func TestCallbackReleaseHonorsRoomStateAndBudget(t *testing.T) {
-	for _, mode := range []string{"paused", "closed", "disabled", "budget"} {
+	for _, mode := range []string{"paused", "closed", "disabled", "missing", "epoch", "budget"} {
 		t.Run(mode, func(t *testing.T) {
 			h := reportingHarness(t)
 			now := time.Now()
@@ -200,6 +382,12 @@ func TestCallbackReleaseHonorsRoomStateAndBudget(t *testing.T) {
 				case "disabled":
 					_, err := tx.Exec("UPDATE agents SET enabled=0 WHERE role_id='coordinator'")
 					return err
+				case "missing":
+					_, err := tx.Exec("DELETE FROM agents WHERE role_id='coordinator'")
+					return err
+				case "epoch":
+					_, err := tx.Exec("UPDATE agents SET session_epoch=1 WHERE role_id='coordinator'")
+					return err
 				}
 				return nil
 			})
@@ -210,7 +398,7 @@ func TestCallbackReleaseHonorsRoomStateAndBudget(t *testing.T) {
 			if !flushCallbacks(h).IsZero() || len(callbackTurns(h)) != 0 {
 				t.Fatal("inactive/budget-limited room got callback")
 			}
-			if mode == "paused" || mode == "disabled" {
+			if mode == "paused" {
 				if len(readBatch(h).Items) != 1 {
 					t.Fatal("deferred callback lost")
 				}

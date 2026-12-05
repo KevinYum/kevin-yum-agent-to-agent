@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -25,13 +26,22 @@ type callbackItem struct {
 }
 
 type callbackBatch struct {
-	FirstAtMS  int64          `json:"first_at_ms"`
-	DeadlineMS int64          `json:"deadline_ms"`
-	Items      []callbackItem `json:"items"`
+	SessionEpoch int64          `json:"session_epoch"`
+	FirstAtMS    int64          `json:"first_at_ms"`
+	DeadlineMS   int64          `json:"deadline_ms"`
+	Items        []callbackItem `json:"items"`
 }
 
 func (reconciler *Reconciler) appendCallback(transaction *store.Tx, turn model.Turn, result model.Result) error {
 	key := "callback_batch:" + turn.RoomID
+	coordinator, err := transaction.Agent(turn.RoomID, "coordinator")
+	if errors.Is(err, sql.ErrNoRows) || err == nil && !coordinator.Enabled {
+		_, err := transaction.Exec("DELETE FROM meta WHERE key=?", key)
+		return err
+	}
+	if err != nil {
+		return err
+	}
 	raw, err := transaction.Meta(key)
 	if err != nil {
 		return err
@@ -39,15 +49,23 @@ func (reconciler *Reconciler) appendCallback(transaction *store.Tx, turn model.T
 	var batch callbackBatch
 	if raw != "" {
 		if err := json.Unmarshal([]byte(raw), &batch); err != nil {
-			return err
+			if err := discardCorruptCallback(transaction, turn.RoomID, err); err != nil {
+				return err
+			}
+			batch = callbackBatch{}
 		}
-	} else {
+		if batch.SessionEpoch != coordinator.SessionEpoch {
+			batch = callbackBatch{}
+		}
+	}
+	if len(batch.Items) == 0 {
 		window := reconciler.CoalesceWindow
 		if window <= 0 {
 			window = defaultCoalesceWindow
 		}
 		now := reconciler.now()
 		batch.FirstAtMS, batch.DeadlineMS = now.UnixMilli(), now.Add(window).UnixMilli()
+		batch.SessionEpoch = coordinator.SessionEpoch
 	}
 	for _, item := range batch.Items {
 		if item.TurnID == turn.TurnID {
@@ -90,14 +108,14 @@ func (reconciler *Reconciler) releaseCallback(transaction *store.Tx, roomID stri
 	if errors.Is(err, sql.ErrNoRows) || err == nil && (room.Status == "closed" || len(batch.Items) == 0) {
 		return clear()
 	}
-	if err != nil || room.Status != "active" {
+	if err != nil {
 		return time.Time{}, err
 	}
 	coordinator, err := transaction.Agent(roomID, "coordinator")
-	if errors.Is(err, sql.ErrNoRows) {
-		return time.Time{}, nil
+	if errors.Is(err, sql.ErrNoRows) || err == nil && (!coordinator.Enabled || batch.SessionEpoch != coordinator.SessionEpoch) {
+		return clear()
 	}
-	if err != nil || !coordinator.Enabled {
+	if err != nil || room.Status != "active" {
 		return time.Time{}, err
 	}
 	var busy bool
@@ -120,6 +138,14 @@ WHERE t.room_id=? AND a.role_type!='coordinator' AND t.phase IN ('Running','Queu
 	return clear()
 }
 
+func discardCorruptCallback(transaction *store.Tx, roomID string, cause error) error {
+	slog.Warn("Discarding corrupt callback batch", "room_id", roomID, "error", cause)
+	if _, err := transaction.Exec("DELETE FROM meta WHERE key=?", "callback_batch:"+roomID); err != nil {
+		return err
+	}
+	return addEvent(transaction, roomID, "", "CallbackBatchCorrupt", cause.Error())
+}
+
 // Scan persisted batches on every wake, including the first wake after Hub restart.
 func (reconciler *Reconciler) reconcileCallbacks(transaction *store.Tx) (time.Time, error) {
 	rows, err := transaction.Query("SELECT key,value FROM meta WHERE key GLOB 'callback_batch:*' ORDER BY key")
@@ -127,6 +153,7 @@ func (reconciler *Reconciler) reconcileCallbacks(transaction *store.Tx) (time.Ti
 		return time.Time{}, err
 	}
 	batches := map[string]callbackBatch{}
+	corrupt := map[string]error{}
 	for rows.Next() {
 		var key, raw string
 		var batch callbackBatch
@@ -135,8 +162,8 @@ func (reconciler *Reconciler) reconcileCallbacks(transaction *store.Tx) (time.Ti
 			return time.Time{}, err
 		}
 		if err := json.Unmarshal([]byte(raw), &batch); err != nil {
-			rows.Close()
-			return time.Time{}, err
+			corrupt[strings.TrimPrefix(key, "callback_batch:")] = err
+			continue
 		}
 		batches[strings.TrimPrefix(key, "callback_batch:")] = batch
 	}
@@ -144,6 +171,11 @@ func (reconciler *Reconciler) reconcileCallbacks(transaction *store.Tx) (time.Ti
 	rows.Close()
 	if err != nil {
 		return time.Time{}, err
+	}
+	for roomID, cause := range corrupt {
+		if err := discardCorruptCallback(transaction, roomID, cause); err != nil {
+			return time.Time{}, err
+		}
 	}
 	var next time.Time
 	for roomID, batch := range batches {

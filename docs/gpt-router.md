@@ -16,10 +16,11 @@
 max_inflight = 5
 first_byte_timeout = "25s"
 cooldown = "120s"
+sticky_cooldown = "3m"
 ramp_clean_count = 3
 ```
 
-Go `Config` 同样可以直接指定上游、参数、`Now` 时钟和 `OnMetric` 回调。`MaxInFlight` / `RampCleanCount` 的零值采用默认值，负数无效；超时必须为正，冷却上限 15 分钟。
+Go `Config` 同样可以直接指定上游、参数、`Now` 时钟和 `OnMetric` 回调。零值采用默认值，负数无效；TOML 时长必须为正。全局熔断冷却上限 15 分钟，Turn 级 `StickyCooldown` 默认 3 分钟、上限 12 分钟，测试可配置更短窗口。
 
 ## 请求路径与安全
 
@@ -30,7 +31,9 @@ Go `Config` 同样可以直接指定上游、参数、`Now` 时钟和 `OnMetric`
 5. ModelHub 的传输错误、429、5xx、前缀错误/排队/公平份额/限流或首字节超时，先释放主站槽位、更新状态并报告主站失败，再立即在 Ferry 重放一次。**只要 Headers 或任何字节已交给调用者，就绝不 failover**；之后发生错误仅统计，截断流中止下游连接，不能伪装正常 EOF。
 6. 这是无输出重复的传输边界，不是对任意上游业务操作的 exactly-once 承诺：超时无法证明上游未进行推理或计费。跨源切换依赖已验证的 Codex 无状态 Responses 调用（`store=false`、`previous_response_id=null`），不应把它当作任意有副作用 API 的重试网关。
 
-- **单向切流（防抖动与保 KV Cache）**：同一条正在执行的 Turn 内，一旦因溢出、熔断或预吐流 failover 切到 `Ferry`，该 `turn_id` 的后续 ReAct 请求将单向粘滞在 `Ferry`（`reason=sticky_ferry`），直到本 Turn 结束释放，**绝不在同一 Turn 盘中来回切回 ModelHub 引起抖动**；后续**新发起的 Turn** 在 ModelHub 有空余配额且未熔断时，会重新优先分配 `ModelHub`。
+- **保守迟滞回切（Ferry → ModelHub）**：Turn 因溢出、熔断或预吐流 failover 切到 Ferry 后，按 `turn_id` 记录冷却期限和回切失败次数。初始 3 分钟内的后续 ReAct 请求固定走 Ferry（`reason=sticky_ferry`），不随瞬时空闲抖动。
+- 仅当 Turn 冷却到期、全局熔断器为 `closed` 且 `InFlightModelHub < EffectiveLimit` 时，放行该 Turn **一条** `reason=primary_return` 请求；该请求未结算时，同 Turn 其他请求仍走 Ferry。`open` / `half_open` 不允许此回切，原有全局探针逻辑不变。
+- 回切成功清除 Turn 锁定，恢复 ModelHub 优先；回切失败（包括已吐流后失败）按 `3m → 6m → 12m` 退避，上限 12m，`finish` 后紧接的 failover 不重复加倍。主动取消只释放回切占位、不算失败；Turn 结束释放锁定。新 Turn 仍在 ModelHub 有空闲容量且未熔断时优先使用 ModelHub。
 
 ## AIMD 与熔断
 
@@ -56,4 +59,4 @@ Go `Config` 同样可以直接指定上游、参数、`Now` 时钟和 `OnMetric`
 
 ## 离线验收
 
-`go test -race ./internal/gptrouter ./internal/node ./internal/runner ./internal/model` 覆盖固定时钟熔断/指数退避/加法恢复、并发 K=5、首字节超时、取消、单次 fallback、流后禁止重试、分块诊断、配置认证、resume、子进程继承、运行态保密、分钟累积桶与临时 SQLite 重放。完整门禁仍为 `bash scripts/ci.sh`。测试不需要真实模型、生产数据库、Hub/Node 或飞书；配置修改不代表获准上线。
+`go test -race ./internal/gptrouter ./internal/node ./internal/runner ./internal/model` 覆盖固定时钟熔断/指数退避/加法恢复、Turn 级回切冷却/单请求探测/失败退避与 HTTP 来源指标、并发 K=5、首字节超时、取消、单次 fallback、流后禁止重试、分块诊断、配置认证、resume、子进程继承、运行态保密、分钟累积桶与临时 SQLite 重放。完整门禁仍为 `bash scripts/ci.sh`。测试不需要真实模型、生产数据库、Hub/Node 或飞书；配置修改不代表获准上线。

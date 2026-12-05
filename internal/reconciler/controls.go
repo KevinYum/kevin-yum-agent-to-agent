@@ -198,7 +198,7 @@ func ParseReplyMeta(reply string) (ReplyMeta, string) {
 		key, value, found := strings.Cut(strings.TrimSpace(line), ":")
 		value = strings.TrimSpace(value)
 		if found {
-			switch strings.ToUpper(key) {
+			switch key {
 			case "TASK_STATE":
 				switch value {
 				case "NEED_INPUT", "DONE_PAUSED", "RESUME", "ACTIVE":

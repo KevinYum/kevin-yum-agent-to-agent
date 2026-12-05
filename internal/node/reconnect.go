@@ -21,7 +21,7 @@ func (state *reconnectLog) log() *slog.Logger {
 
 func (state *reconnectLog) failed(now time.Time, node string, err error) {
 	state.failures++
-	if state.failures == 1 || now.Sub(state.lastWarn) >= time.Minute {
+	if state.lastWarn.IsZero() || now.Sub(state.lastWarn) >= time.Minute {
 		state.log().Warn("Node Hub connection failed", "node", node, "consecutive_failures", state.failures, "error", err)
 		state.lastWarn = now
 	}
@@ -32,5 +32,5 @@ func (state *reconnectLog) recovered(node string) {
 		return
 	}
 	state.log().Info("Node Hub connection recovered", "node", node, "consecutive_failures", state.failures)
-	state.failures, state.lastWarn = 0, time.Time{}
+	state.failures = 0
 }

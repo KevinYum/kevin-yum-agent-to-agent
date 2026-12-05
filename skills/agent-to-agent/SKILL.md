@@ -20,7 +20,7 @@ description: Coordinate multi-role engineering tasks and persistent Devbox conci
    - **`coordinator`（必选，蓝卡，唯一对用户发声）**：默认 `node=boe-cn`、`runner=agy`、`model=gemini-4-neon-high`。
      - 收到用户消息 `<300ms` 贴 `OnIt` 表情并立即回应用户；不阻塞自身，按需 fork 并异步派发 `0..N` 个 Worker，或派生 `0..N` 个独立子任务群（`room create --kind task`）。
      - 自由派单 Worker 终态在同一事务内持久化回调；默认固定 30 秒合批，同房间无其他运行/排队 Worker 则立即释放。单条 `[WORKER_RESULT]`、多条 `[WORKER_RESULTS n=N]` 唤醒 Coordinator，不打断当前轮次；DAG 沿用后继节点，错误红卡不等合批。
-     - 非人类轮次默认静默并更新置顶进展；里程碑用 `FEISHU_POST: SEND` / `CARD_KIND: milestone`（每房间 10 分钟最多一次），拍板/完工用 `TASK_STATE: NEED_INPUT|DONE_PAUSED` 必达并原生 @owner。人类直回不可 SKIP；活跃任务无后续轮次、巡检或进行中工作流时自动转 NEED_INPUT，总控台豁免。详见仓库 `docs/workflow-v2.md` 的 ReportingProtocol。
+     - 非人类轮次默认静默并更新置顶进展；外部 CLI 直接派单和总控台最后一批 Worker 的汇报默认发卡（可显式 SKIP）。里程碑用 `FEISHU_POST: SEND` / `CARD_KIND: milestone`（每房间 10 分钟最多一次），拍板/完工用 `TASK_STATE: NEED_INPUT|DONE_PAUSED` 必达并原生 @owner；所有指令键名严格大写。人类直回不可 SKIP；活跃且未完成任务无后续轮次、待发批次、巡检或进行中工作流时自动转 NEED_INPUT，DONE_PAUSED/SOLVED 和总控台豁免。详见仓库 `docs/workflow-v2.md` 的 ReportingProtocol。
    - **`worker` / `worker-<name>`（0..N 个，随时热挂载/卸载）**：默认 `node=boe-cn`、`runner=codex`、`provider=model_hub`、`model=gpt-6-astra`（重负载干活默认走 `model_hub`）。
      - Review / 15min 巡检等非 GPT 或需直读 BOE-CN 产物且含评测/RL 语义的 Worker（如 `worker-reviewer`、`worker-auditor`）推荐 `node=boe-cn`、`runner=agy`、`model=gemini-4-neon-high`；仅纯软件代码审计需要跨厂商时可选 `node=mac`、`runner=claude`（严禁在 `BOE-CN` 运行，且须用纯软件工程 QA 话术）。
      - Worker 不直接刷屏飞书群聊，结果回传 Coordinator；异常/超时/崩溃时既发清晰红卡告警（带角色、阶段与 stderr 摘要），也同步回传 Coordinator。

@@ -77,16 +77,16 @@ func TestSilentProgressPatchesPinnedCardWithoutReplyOrResurface(t *testing.T) {
 			return err
 		}
 		for _, role := range []string{"coordinator", "worker-one"} {
-			kind := "worker"
+			kind, trigger := "worker", "dispatch"
 			if role == "coordinator" {
-				kind = "coordinator"
+				kind, trigger = "coordinator", "dispatch_result"
 			}
 			agent := model.Agent{RoomID: "room", RoleID: role, RoleType: kind, Node: "mac", Runner: "agy", Enabled: true}
 			if err := tx.PutAgent(agent); err != nil {
 				return err
 			}
 			if err := tx.PutTurn(model.Turn{TurnID: role, RoomID: "room", RoleID: role, Phase: model.Running,
-				Trigger: "dispatch", Request: &model.Start{Agent: agent}, CreatedAt: time.Now().UnixMilli()}); err != nil {
+				Trigger: trigger, Request: &model.Start{Agent: agent}, CreatedAt: time.Now().UnixMilli()}); err != nil {
 				return err
 			}
 		}

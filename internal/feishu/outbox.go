@@ -71,7 +71,7 @@ func buildReplyCard(payload json.RawMessage, kind string, context CardContext) (
 	} else if slug := cleanTaskTitle(context.RoomSlug); slug != "" {
 		title = "💬 " + slug
 	}
-	role, phase, systemTag := "", "", ""
+	role, phase := "", ""
 	if json.Unmarshal(payload, &text) != nil {
 		var detail struct {
 			Tag         string `json:"tag"`
@@ -85,7 +85,6 @@ func buildReplyCard(payload json.RawMessage, kind string, context CardContext) (
 			Disposition string `json:"disposition"`
 		}
 		_ = json.Unmarshal(payload, &detail)
-		systemTag = detail.Tag
 		text = detail.Tag + "\n" + detail.Reason
 		if kind == "alert" {
 			role, phase = detail.RoleID, detail.Phase
@@ -130,8 +129,6 @@ func buildReplyCard(payload json.RawMessage, kind string, context CardContext) (
 				title += " (" + phase + ")"
 			}
 		}
-	case kind == "status_card" && (systemTag == "waiting_node" || strings.HasSuffix(text, " is NotReady")):
-		title, color = "⚠️ 节点状态告警", "orange"
 	case cardKind == "relay":
 		title, color = "📨 跨群消息", "wathet"
 	case kind == "status_card" || cardKind == "system":

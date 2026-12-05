@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"slices"
 	"sort"
@@ -93,19 +94,18 @@ type Node struct {
 }
 
 type Room struct {
-	Progress          *model.ProgressSnapshot `json:"progress,omitempty"`
-	ProgressUpdatedAt int64                   `json:"progress_updated_at"`
-	RoomState         string                  `json:"room_state"`
-	DisplayState      string                  `json:"display_state"`
-	LastActivityAt    int64                   `json:"last_activity_at"`
-	ActiveTimers      int                     `json:"active_timers"`
-	ID                string                  `json:"room_id"`
-	Slug              string                  `json:"slug"`
-	Name              string                  `json:"name"`
-	Kind              string                  `json:"kind"`
-	Status            string                  `json:"status"`
-	Persistent        bool                    `json:"persistent"`
-	Roles             []Role                  `json:"roles"`
+	Progress       *model.ProgressSnapshot `json:"progress,omitempty"`
+	RoomState      string                  `json:"room_state"`
+	DisplayState   string                  `json:"display_state"`
+	LastActivityAt int64                   `json:"last_activity_at"`
+	ActiveTimers   int                     `json:"active_timers"`
+	ID             string                  `json:"room_id"`
+	Slug           string                  `json:"slug"`
+	Name           string                  `json:"name"`
+	Kind           string                  `json:"kind"`
+	Status         string                  `json:"status"`
+	Persistent     bool                    `json:"persistent"`
+	Roles          []Role                  `json:"roles"`
 }
 
 type Role struct {
@@ -240,10 +240,8 @@ FROM rooms ORDER BY room_id`, func(rows *sql.Rows) error {
 		}
 		if progress != "" {
 			if err := json.Unmarshal([]byte(progress), &room.Progress); err != nil {
-				return err
-			}
-			if room.Progress != nil {
-				room.ProgressUpdatedAt = room.Progress.UpdatedAt
+				slog.Warn("Ignoring corrupt room progress", "room_id", room.ID, "error", err)
+				room.Progress = nil
 			}
 		}
 		roomIndices[room.ID] = len(state.Rooms)

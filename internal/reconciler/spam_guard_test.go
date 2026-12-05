@@ -84,6 +84,25 @@ func TestParseReplyMetaStripsFeishuPost(t *testing.T) {
 	}
 }
 
+// Lowercase configuration examples used to be swallowed as engine directives.
+func TestReplyDirectiveKeysRequireUppercase(t *testing.T) {
+	for _, line := range []string{"card_title: visible", "task_state: NEED_INPUT", "feishu_post: SEND",
+		"card_kind: milestone", "node_retry: step reason", "next_target: @worker-one", "Next_Target: @worker-one"} {
+		meta, body := ParseReplyMeta(line)
+		if !reflect.DeepEqual(meta, ReplyMeta{}) || body != line {
+			t.Fatal("ordinary text swallowed", line, meta, body)
+		}
+		if body, targets := nextTargets(line); body != line || len(targets) != 0 {
+			t.Fatal("ordinary text dispatched", line, body, targets)
+		}
+	}
+	meta, body := ParseReplyMeta("CARD_TITLE: Visible\nTASK_STATE: ACTIVE\nFEISHU_POST: sEnD\nCARD_KIND: MiLeStOnE\nNODE_RETRY: step why\nNEXT_TARGET: @worker-one\ntext")
+	if body != "text" || meta.CardTitle != "Visible" || meta.State != "ACTIVE" || !meta.SendFeishu ||
+		meta.CardKind != "milestone" || meta.RetryNode != "step" || len(meta.NextTargets) != 1 {
+		t.Fatal(meta, body)
+	}
+}
+
 // SKIP must remove the reply row, not just its body, while preserving all side effects.
 func TestFeishuPostSkipPresentationOnly(t *testing.T) {
 	for _, scenario := range []struct {
@@ -411,7 +430,7 @@ func TestReplyNoticeClassifiesLegacyWorkerDispatch(t *testing.T) {
 							return err
 						}
 					}
-					return replyNotice(tx, turn, "report")
+					return replyNotice(tx, turn, "report", ReportingDecision{Loud: true})
 				}); err != nil {
 					t.Fatal(err)
 				}

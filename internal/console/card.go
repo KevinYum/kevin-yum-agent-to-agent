@@ -209,7 +209,7 @@ func RenderCardView(state Snapshot, roomID, consoleURL, bucket string, refreshin
 		}
 		summaryLines = append(summaryLines, line)
 		if selected.Progress != nil && selected.Progress.Summary != "" {
-			at := time.UnixMilli(selected.ProgressUpdatedAt).In(time.FixedZone("CST", 8*3600)).Format("15:04")
+			at := time.UnixMilli(selected.Progress.UpdatedAt).In(time.FixedZone("CST", 8*3600)).Format("15:04")
 			summaryLines = append(summaryLines, "最新进展："+escaped(selected.Progress.Summary)+" ("+at+")")
 		}
 	}

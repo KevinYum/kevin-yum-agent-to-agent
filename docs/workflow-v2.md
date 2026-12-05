@@ -59,18 +59,22 @@ Go 纯函数生成 SVG，不压缩链，完整展示每个节点；超过 32 节
 
 ### ReportingProtocol：统一通知与汇报
 
-- 人类文字/语音（`trigger=human` 或带输入 ID）始终直回，`FEISHU_POST: SKIP` 不可静默。所有非人类 Coordinator 普通成功轮次（Worker 回调、派单、timer 和长轮次巡检）**默认静默**，缺失/无效的展示指令不再发卡。
+- 人类文字/语音（`trigger=human` 或带输入 ID）始终直回，`FEISHU_POST: SKIP` 不可静默。非人类 Coordinator 普通成功轮次（Worker 回调、内部派单、timer 和长轮次巡检）**默认静默**，缺失/无效的展示指令不再发卡。
+- 兼容外部派单：`trigger=dispatch` 且 `parent_turn_id` 为空时默认回复，除非显式 `FEISHU_POST: SKIP`。总控台（concierge）的 `dispatch_result` 在本轮派单结算后，若无 Running/Queued Worker、无待发 `callback_batch` 且未 SKIP，则发普通汇报卡，不转 NEED_INPUT，也不消耗或受限于里程碑限额；还有 Worker 或刚派发新 Worker 时继续默认静默。
 - `TASK_STATE: NEED_INPUT` / `DONE_PAUSED`、无效目标或派单诊断始终发卡；前两者强制决策/验收语义并原生 `@owner`。Hub 自身的 `ROLE_ERROR` 红卡不受策略或合批影响。
-- 需要主动汇报的里程碑显式输出 `FEISHU_POST: SEND` 或 `CARD_KIND: milestone`。指令名和值不区分大小写，并从正文剥离；非人类轮次共用每房间 10 分钟一次的限额，时间戳以 Unix 毫秒存入 `meta.milestone_last_post:<room>`，Hub 重启不重置。超限仅更新置顶进展；人类/决策/验收/诊断不消耗限额，也不受它阻拦。
-- 防静默沉底：派单结算后，原本将静默的轮次若所在房间不是 concierge、仍为 active，且无 Running/Queued turn、无 `remaining>0` timer、无未归档的 draft/active/waiting_gate 工作流，自动追加 `TASK_STATE: NEED_INPUT` 并写房间状态，发决策卡请用户确认下一步。已有 NEED_INPUT/DONE_PAUSED 自身已是必达，不重复兜底；paused/closed/concierge 不兜底。
+- 需要主动汇报的里程碑显式输出 `FEISHU_POST: SEND` 或 `CARD_KIND: milestone`。所有指令键名严格大写，`SKIP` / `SEND` / `milestone` 等展示指令值不区分大小写；普通小写 `card_kind:` 等文本保留。非人类里程碑共用每房间 10 分钟一次的限额，时间戳以 Unix 毫秒存入 `meta.milestone_last_post:<room>`，Hub 重启不重置。超限仅更新置顶进展；人类/决策/验收/诊断不消耗限额，也不受它阻拦，且不会仅因带 SEND 就误标里程碑。
+- 防静默沉底：派单结算后，原本将静默的轮次若所在房间不是 concierge、仍为 active，且无 Running/Queued turn、无待发 `callback_batch`、无 `remaining>0` timer、无未归档的 draft/active/waiting_gate 工作流，自动追加 `TASK_STATE: NEED_INPUT` 并写房间状态，发决策卡请用户确认下一步。已有 NEED_INPUT/DONE_PAUSED 指令自身已是必达，不重复兜底；持久 `room_state=DONE_PAUSED|SOLVED` 不被兜底覆盖或再次 @owner，阶段未完工则按阶段状态继续处理；paused/closed/concierge 不兜底。
 - 静默只阻止普通 reply outbox 的创建，不影响终态、输入游标、状态写入、健康指标、OnIt 清理、`NEXT_TARGET` 派单或成功进展投影。没有 reply 就不会触发 `onRoomReplySent` 或沉底。每次成功结算写 `meta.room_progress:<room>`，自由派单置顶原位显示精简摘要，沿用 5s/15s PATCH。
 - DAG 生成的门禁、里程碑、完工卡和阶段 checkpoint 保持原有语义，不受自由派单汇报节流影响；临时轮次仍不得用 TASK_STATE 更改运行中 DAG 的状态。
+- 长上下文模型回复若出现明显退化模板尾部（连续至少 6 个换行后接内部框架标签，或独立的 `<SYSTEM_MESSAGE>` / `<USER_REQUEST>` 块），结算前从退化段截断并保留正常前文，防止内部 prompt 标签进入飞书回复、进展摘要或被当作派单指令。
 
 ### Worker 回调合批
 
-自由派单 Worker 终态在结算事务中写入 `meta.callback_batch:<room>`：`first_at_ms`、`deadline_ms`、`items[{turn_id,role_id,phase,reason,reply,cause_id}]`，以 turn_id 幂等去重。默认窗口 30 秒，自首条结果起固定计时，后续结果不顺延。房间已无其他 Running/Queued Worker 时立即释放，因此单 Worker 和并行最后一个结果零额外延迟；仍有 Worker 时到期自动释放当前批次。
+自由派单 Worker 终态在结算事务中写入 `meta.callback_batch:<room>`：`session_epoch`（Coordinator 会话）、`first_at_ms`、`deadline_ms`、`items[{turn_id,role_id,phase,reason,reply,cause_id}]`，以 turn_id 幂等去重。默认窗口 30 秒，自首条结果起固定计时，后续结果不顺延。房间已无其他 Running/Queued Worker 时立即释放，因此单 Worker 和并行最后一个结果零额外延迟；仍有 Worker 时到期自动释放当前批次。
 
-Hub 的 deadline timer 自动唤醒，不依赖 60 秒巡检。重启扫描持久批次，过期立即释放，未过期重新挂 timer。释放通过 `automatic` 创建一个 Queued Coordinator `dispatch_result`，保留预算检查，不打断正在运行的 Coordinator；暂停/禁用 Coordinator 时保留批次，恢复后继续，关闭房间丢弃待发批次。批次删除与入队同事务。合批使用首条结果的 CauseID / ParentTurnID，其余来源保留在批次条目中。
+Hub 的 deadline timer 自动唤醒，不依赖 60 秒巡检。重启扫描持久批次，过期立即释放，未过期重新挂 timer。每次 wake 先处理控制命令再释放批次，`/pause` 同轮保留到期批次，`/resume` 同轮即可释放。释放通过 `automatic` 创建一个 Queued Coordinator `dispatch_result`，保留预算检查，不打断正在运行的 Coordinator；房间暂停时保留批次，Coordinator 缺失/禁用或 session_epoch 不匹配时丢弃。`/new` 和 room close 同事务清理 `callback_batch`、`room_progress`、`milestone_last_post`。批次删除与入队同事务。合批使用首条结果的 CauseID / ParentTurnID，其余来源保留在批次条目中。
+
+损坏的批次 JSON（含字段类型错误）在追加或重启扫描时记 `slog.Warn`，删除坏键并写 `CallbackBatchCorrupt` 事件；新 Worker 结果可重新建批，其余房间继续处理，不让单个坏键阻断 Hub wake 或无限重试。
 
 单条 prompt 保持 `[WORKER_RESULT] role=… phase=… reason=…\n<reply>`；多条以 `[WORKER_RESULTS n=N]\n` 开头，逐条结果用 `\n---\n` 分隔。DAG Worker 不进入合批。失败或 Unknown 的 `ROLE_ERROR` 红卡立即发送，绝不等批次窗口。
 

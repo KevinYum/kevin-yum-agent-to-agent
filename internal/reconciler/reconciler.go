@@ -225,6 +225,9 @@ func (reconciler *Reconciler) Run(ctx context.Context) error {
 			if err := reconciler.apply(transaction, input, &decisions); err != nil {
 				return err
 			}
+			if err := reconciler.controls(transaction, &decisions); err != nil {
+				return err
+			}
 			var err error
 			nextCallbackDeadline, err = reconciler.reconcileCallbacks(transaction)
 			if err != nil {
@@ -293,7 +296,8 @@ func workerRoleFromPrompt(prompt string) string {
 	return ""
 }
 
-func replyNotice(transaction *store.Tx, turn model.Turn, reply string) error {
+func replyNotice(transaction *store.Tx, turn model.Turn, reply string, decision ReportingDecision) error {
+	reply = sanitizeModelReply(reply)
 	data, _ := json.Marshal(reply)
 	parsed, _ := ParseReplyMeta(reply)
 	metaMap := map[string]any{}
@@ -302,7 +306,7 @@ func replyNotice(transaction *store.Tx, turn model.Turn, reply string) error {
 		metaMap["solve_on_ack"] = true
 	} else if parsed.State == "NEED_INPUT" {
 		metaMap["card_kind"] = "gate"
-	} else if parsed.CardKind == "milestone" || parsed.SendFeishu {
+	} else if decision.Milestone {
 		metaMap["card_kind"] = "milestone"
 	} else {
 		switch turn.Trigger {
@@ -566,6 +570,12 @@ func (reconciler *Reconciler) control(transaction *store.Tx, event model.InboxEv
 		} else {
 			room.Status = "closed"
 		}
+		if command == "/new" || room.Status == "closed" {
+			if _, err := transaction.Exec("DELETE FROM meta WHERE key IN (?,?,?)",
+				"callback_batch:"+room.RoomID, "room_progress:"+room.RoomID, "milestone_last_post:"+room.RoomID); err != nil {
+				return err
+			}
+		}
 		turns, err := transaction.Turns("WHERE room_id=? AND phase IN ('Queued','Running')", room.RoomID)
 		if err != nil {
 			return err
@@ -673,7 +683,7 @@ func nextTargets(reply string) (string, []string) {
 	var lines, targets []string
 	for _, line := range strings.Split(reply, "\n") {
 		key, value, control := strings.Cut(strings.TrimSpace(line), ":")
-		if !control || !strings.EqualFold(key, "NEXT_TARGET") {
+		if !control || key != "NEXT_TARGET" {
 			lines = append(lines, line)
 			continue
 		}
@@ -732,6 +742,7 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 		result.Reason = operatorCancelReason(cancelReason)
 	}
 	unknown := result.Phase == model.Interrupted && result.InputEvidence == "Unknown" && !operatorCancelled(result.Reason)
+	result.Reply = sanitizeModelReply(result.Reply)
 	result.Health.Error = result.Phase == model.Failed
 	result.Health.Interrupted = result.Phase == model.Interrupted
 	changed, err := transaction.Settle(result)
@@ -864,9 +875,6 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 }
 
 func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string]model.NodeStatus, jobs *[]job) error {
-	if err := reconciler.controls(transaction, jobs); err != nil {
-		return err
-	}
 	pendingRestart, err := transaction.Meta("pending_restart")
 	if err != nil {
 		return err
@@ -1015,7 +1023,7 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 
 const coordinatorGuide = `你是唯一向用户发声的角色；收到指令先简短、及时回复用户。
 回复可用独立行 CARD_TITLE: <24字内标题>、TASK_STATE: NEED_INPUT|DONE_PAUSED|ACTIVE。
-非人类触发的交接、派单或巡检默认静默，仅更新置顶进展；里程碑用 FEISHU_POST: SEND 或 CARD_KIND: milestone（每房间10分钟最多一次）；拍板/完工用 TASK_STATE: NEED_INPUT|DONE_PAUSED 强制发卡并@用户，人类直回不可用 SKIP 静默。
+非人类触发的交接、内部派单或巡检默认静默，仅更新置顶进展；外部 CLI 直接派单默认回复，总控台最后一批 Worker 结算后的汇报默认发卡（可用 FEISHU_POST: SKIP 静默）。里程碑用 FEISHU_POST: SEND 或 CARD_KIND: milestone（每房间10分钟最多一次）；拍板/完工用 TASK_STATE: NEED_INPUT|DONE_PAUSED 强制发卡并@用户，人类直回不可用 SKIP 静默。指令键名必须大写。
 工作流由 DAG 自动调度；用 a2a ctl workflow show|list|set|next|archive|retry|skip 管理（--wf 阶段）。工作流节点禁止 ctl dispatch；用 NODE_RETRY 打回上游。activate/approve、/solved 仅可转达人类确认，禁止自批；仅收到 [WORKFLOW_CHECKPOINT] 的原始轮次可 workflow next --wf <id> --file <spec> --activate 推进下一阶段，禁止自批门禁。
 [WORKFLOW_NODE] 验收需打回时用 NODE_RETRY: <上游step> <原因>；工作流轮次不要使用 NEXT_TARGET 或自行派单。
 fork worker 用 a2a ctl role attach --role worker-<name> --workdir <dir>；异步派单用 a2a ctl dispatch --role worker-<name> --text "..."，或回复末尾独立行 NEXT_TARGET: @worker-<name>。
