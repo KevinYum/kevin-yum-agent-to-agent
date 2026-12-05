@@ -18,6 +18,15 @@ func mergeTags(target *MetricTags, source MetricTags) {
 	target.Other = target.Other || source.Other
 }
 
+func isCrossProviderHistoryMismatch(statusCode int, body []byte) bool {
+	if statusCode != http.StatusBadRequest {
+		return false
+	}
+	message := strings.ToLower(string(body))
+	return strings.Contains(message, "encrypted content") ||
+		(strings.Contains(message, "item with id 'rs_") && strings.Contains(message, "not found"))
+}
+
 func classifyErrorText(statusCode int, body []byte) MetricTags {
 	message := strings.ToLower(string(body))
 	return MetricTags{

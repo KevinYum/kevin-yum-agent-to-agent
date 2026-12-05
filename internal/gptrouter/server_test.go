@@ -897,3 +897,27 @@ func TestCompactEndpointRoutesDirectlyToFerryWithoutStickyLatch(t *testing.T) {
 		t.Fatal("unexpected router status after compact", status)
 	}
 }
+
+func TestCrossProviderEncryptedHistory400FailsOverToFerryWithoutTrippingPrimary(t *testing.T) {
+	for _, body := range []string{
+		`{"error":{"message":"The encrypted content for item rs_47a0 could not be verified. Reason: Encrypted content could not be decrypted or parsed."}}`,
+		`{"error":{"message":"Item with id 'rs_2c1d' not found. Items are not persisted when store is set to false."}}`,
+	} {
+		t.Run(body[:24], func(t *testing.T) {
+			router, metrics := routerFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, body)
+			}, success, nil)
+			if got := drain(t, callRouterTurn(t, router, context.Background(), "turn-ferry-history")); got != completedSSE {
+				t.Fatalf("expected seamless ferry failover, got %q", got)
+			}
+			first, second := nextMetric(t, metrics), nextMetric(t, metrics)
+			if !first.tags.Cancelled || second.provider != "ferry" || !second.ok || second.tags.Reason != "failover" {
+				t.Fatalf("unexpected metrics: first=%+v second=%+v", first, second)
+			}
+			if status := router.Status(); status.State != "closed" || status.EffectiveLimit != 5 {
+				t.Fatalf("cross-provider history 400 must not trip primary breaker: %+v", status)
+			}
+		})
+	}
+}

@@ -79,6 +79,10 @@ func (server *Server) Status() RouterStatus {
 	return server.control.snapshot()
 }
 
+func (server *Server) RegisterTurn(turnID, roomID, roleID string) {
+	server.control.registerTurn(turnID, roomID, roleID)
+}
+
 func (server *Server) ReleaseTurn(turnID string) {
 	server.control.releaseTurn(turnID)
 }
@@ -208,8 +212,15 @@ func (server *Server) attempt(writer http.ResponseWriter, incoming *http.Request
 	defer response.Body.Close()
 	tags.StatusCode = response.StatusCode
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		tags.HTTP = true
 		errorBody, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		if ticket.primary && isCrossProviderHistoryMismatch(response.StatusCode, errorBody) {
+			tags.Cancelled = true
+			slog.Warn("GPT primary rejected cross-provider encrypted history; failing over to ferry",
+				"provider", upstream.Provider, "status", response.StatusCode,
+				"body_snippet", string(errorBody[:min(len(errorBody), 256)]))
+			return incoming.Context().Err() == nil
+		}
+		tags.HTTP = true
 		mergeTags(&tags, classifyErrorText(response.StatusCode, errorBody))
 		slog.Warn("GPT upstream rejected request", "provider", upstream.Provider, "status", response.StatusCode,
 			"retry_after", response.Header.Get("Retry-After"), "request_id", response.Header.Get("X-Request-Id"),

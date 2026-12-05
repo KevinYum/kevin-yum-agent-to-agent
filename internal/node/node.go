@@ -282,6 +282,7 @@ func (node *Node) Start(ctx context.Context, start model.Start) error {
 	if start.Agent.Node == node.Name && start.Agent.Runner == "codex" &&
 		(start.Agent.Provider == "" || start.Agent.Provider == "auto") {
 		if router := node.gptRouter(); router != nil {
+			router.RegisterTurn(start.TurnID, start.Agent.RoomID, start.Agent.RoleID)
 			start.RouterBaseURL, start.RouterToken = router.BaseURL(start.TurnID), router.Token()
 		}
 	}

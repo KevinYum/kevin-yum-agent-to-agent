@@ -381,3 +381,59 @@ func TestStickyLateReturnCannotReleaseNewAttempt(t *testing.T) {
 		t.Fatal(entry)
 	}
 }
+
+func TestPerRoomCeilingDecrementsMonotonicallyOnLimitTrip(t *testing.T) {
+	control, now := testController(t)
+	// Room A starts with 4 workers on ModelHub.
+	for i := 1; i <= 4; i++ {
+		control.registerTurn(fmt.Sprintf("a-%d", i), "room-a", fmt.Sprintf("worker-exec-%d", i))
+	}
+	var tickets []admission
+	for i := 1; i <= 4; i++ {
+		ticket := control.admitTurn(fmt.Sprintf("a-%d", i))
+		if !ticket.primary {
+			t.Fatalf("worker %d should start on primary: %+v", i, ticket)
+		}
+		tickets = append(tickets, ticket)
+	}
+	// Rate limit trip: 4 -> 3 permanent ceiling for room-a.
+	control.finish(tickets[0], false, MetricTags{HTTP: true, StatusCode: 503, FairShare: true})
+	control.finish(tickets[1], false, MetricTags{HTTP: true, StatusCode: 503, FairShare: true})
+	control.finish(tickets[2], true, MetricTags{})
+	control.finish(tickets[3], true, MetricTags{})
+	if control.rooms["room-a"].ceiling != 3 || !control.rooms["room-a"].limited {
+		t.Fatalf("expected room-a ceiling 3, got %+v", control.rooms["room-a"])
+	}
+	// Even after global breaker fully recovers to EffectiveLimit=5, room-a can only put 3 workers on ModelHub.
+	control.status.State = "closed"
+	control.status.EffectiveLimit = 5
+	*now = now.Add(20 * time.Minute)
+	admittedPrimary := 0
+	var round2 []admission
+	for i := 1; i <= 4; i++ {
+		ticket := control.admitTurn(fmt.Sprintf("a-%d", i))
+		if ticket.primary {
+			admittedPrimary++
+		} else if ticket.reason != "room_ceiling" {
+			t.Fatalf("4th worker should stay on ferry via room_ceiling, got %+v", ticket)
+		}
+		round2 = append(round2, ticket)
+	}
+	if admittedPrimary != 3 {
+		t.Fatalf("expected at most 3 workers on ModelHub after decrement, got %d", admittedPrimary)
+	}
+	// Another limit trip decrements room-a ceiling 3 -> 2; a fresh room-b is unaffected.
+	control.finish(round2[0], false, MetricTags{HTTP: true, StatusCode: 429, Quota: true})
+	control.finish(round2[1], false, MetricTags{HTTP: true, StatusCode: 429, Quota: true})
+	control.finish(round2[2], true, MetricTags{})
+	control.finish(round2[3], true, MetricTags{})
+	if control.rooms["room-a"].ceiling != 2 {
+		t.Fatalf("expected room-a ceiling 2, got %+v", control.rooms["room-a"])
+	}
+	control.status.State = "closed"
+	control.status.EffectiveLimit = 5
+	control.registerTurn("b-1", "room-b", "worker-exec-1")
+	if bTicket := control.admitTurn("b-1"); !bTicket.primary {
+		t.Fatalf("fresh room-b must not inherit room-a ceiling: %+v", bTicket)
+	}
+}

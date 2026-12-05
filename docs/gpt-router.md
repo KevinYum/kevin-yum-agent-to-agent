@@ -31,6 +31,8 @@ Go `Config` 同样可以直接指定上游、参数、`Now` 时钟和 `OnMetric`
 5. ModelHub 的传输错误、429、5xx、前缀错误/排队/公平份额/限流或首字节超时，先释放主站槽位、更新状态并报告主站失败，再立即在 Ferry 重放一次。**只要 Headers 或任何字节已交给调用者，就绝不 failover**；之后发生错误仅统计，截断流中止下游连接，不能伪装正常 EOF。
 6. 这是无输出重复的传输边界，不是对任意上游业务操作的 exactly-once 承诺：超时无法证明上游未进行推理或计费。跨源切换依赖已验证的 Codex 无状态 Responses 调用（`store=false`、`previous_response_id=null`），不应把它当作任意有副作用 API 的重试网关。
 
+- **同任务 ModelHub 并发上限单调递减**：每个任务（`room_id`）首次在 ModelHub 触发 PTU 限流熔断后，其在该任务生命周期内的 ModelHub 最大 Worker 并发数永久 `-1`（例如原本 4 路 → 限流后最高只能回到 3 路、第 4 路留在 Ferry；再次限流 → 2 → 1 → 0，降到 0 后该任务永久留在 Ferry，绝不反弹冲回旧上限）。
+- **跨源加密推理历史 400 自动切回 Ferry**：若某会话在 Ferry 产生了带签名的 `rs_*` 加密推理项，重启或回切打到 ModelHub 收到 HTTP 400（`encrypted content` 解密失败或 `Item with id 'rs_...' not found`）时，不计入主站故障，立刻透明 failover 到 Ferry 并锁回 Ferry。
 - **保守迟滞回切（Ferry → ModelHub）**：Turn 因溢出、熔断或预吐流 failover 切到 Ferry 后，按 `turn_id` 记录冷却期限和回切失败次数。初始 3 分钟内的后续 ReAct 请求固定走 Ferry（`reason=sticky_ferry`），不随瞬时空闲抖动。
 - 仅当 Turn 冷却到期、全局熔断器为 `closed` 且 `InFlightModelHub < EffectiveLimit` 时，放行该 Turn **一条** `reason=primary_return` 请求；该请求未结算时，同 Turn 其他请求仍走 Ferry。`open` / `half_open` 不允许此回切，原有全局探针逻辑不变。
 - 回切成功清除 Turn 锁定，恢复 ModelHub 优先；回切失败（包括已吐流后失败）按 `3m → 6m → 12m` 退避，上限 12m，`finish` 后紧接的 failover 不重复加倍。主动取消只释放回切占位、不算失败；Turn 结束释放锁定。新 Turn 仍在 ModelHub 有空闲容量且未熔断时优先使用 ModelHub。

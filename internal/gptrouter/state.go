@@ -42,7 +42,23 @@ type admission struct {
 	generation uint64
 	reason     string
 	turnID     string
+	roomID     string
+	roleID     string
 	returning  *stickyEntry
+}
+
+type turnMeta struct {
+	roomID string
+	roleID string
+}
+
+type roomLimit struct {
+	ceiling       int
+	limited       bool
+	modelHubRoles map[string]bool
+	peakWorkers   int
+	inFlight      int
+	lastTripGen   uint64
 }
 
 type stickyEntry struct {
@@ -64,12 +80,82 @@ type controller struct {
 	httpEvents       []time.Time
 	timeoutEvents    []time.Time
 	stickyFerry      map[string]*stickyEntry
+	turns            map[string]turnMeta
+	rooms            map[string]*roomLimit
 }
 
 func newController(config Config) *controller {
 	return &controller{config: config, status: RouterStatus{
 		State: "closed", MaxInFlight: config.MaxInFlight, EffectiveLimit: config.MaxInFlight,
-	}, stickyFerry: make(map[string]*stickyEntry)}
+	}, stickyFerry: make(map[string]*stickyEntry), turns: make(map[string]turnMeta), rooms: make(map[string]*roomLimit)}
+}
+
+func (control *controller) registerTurn(turnID, roomID, roleID string) {
+	if turnID == "" || roomID == "" {
+		return
+	}
+	control.mu.Lock()
+	control.turns[turnID] = turnMeta{roomID: roomID, roleID: roleID}
+	control.mu.Unlock()
+}
+
+func (control *controller) roomState(roomID string) *roomLimit {
+	if roomID == "" {
+		return nil
+	}
+	state := control.rooms[roomID]
+	if state == nil {
+		state = &roomLimit{modelHubRoles: make(map[string]bool)}
+		control.rooms[roomID] = state
+	}
+	return state
+}
+
+func (control *controller) roomCanAdmit(room *roomLimit, roleID string) bool {
+	if room == nil || !room.limited {
+		return true
+	}
+	if room.ceiling <= 0 || room.inFlight >= room.ceiling {
+		return false
+	}
+	if roleID != "" && !room.modelHubRoles[roleID] && len(room.modelHubRoles) >= room.ceiling {
+		return false
+	}
+	return true
+}
+
+func (control *controller) markRoomAdmit(room *roomLimit, roleID string) {
+	if room == nil {
+		return
+	}
+	room.inFlight++
+	if roleID != "" {
+		room.modelHubRoles[roleID] = true
+		if len(room.modelHubRoles) > room.peakWorkers {
+			room.peakWorkers = len(room.modelHubRoles)
+		}
+	} else if room.inFlight > room.peakWorkers {
+		room.peakWorkers = room.inFlight
+	}
+}
+
+func (control *controller) decrementRoomCeiling(roomID string) {
+	room := control.rooms[roomID]
+	if room == nil || room.lastTripGen == control.generation {
+		return
+	}
+	room.lastTripGen = control.generation
+	current := room.ceiling
+	if !room.limited {
+		current = max(room.peakWorkers, len(room.modelHubRoles), room.inFlight, 1)
+		if current > control.status.MaxInFlight {
+			current = control.status.MaxInFlight
+		}
+		room.limited = true
+	}
+	room.ceiling = max(0, current-1)
+	room.peakWorkers = room.ceiling
+	clear(room.modelHubRoles)
 }
 
 func (control *controller) snapshot() RouterStatus {
@@ -98,7 +184,23 @@ func (control *controller) releaseTurn(turnID string) {
 		return
 	}
 	control.mu.Lock()
+	meta, ok := control.turns[turnID]
+	delete(control.turns, turnID)
 	delete(control.stickyFerry, turnID)
+	if ok && meta.roomID != "" && meta.roleID != "" {
+		stillActive := false
+		for _, other := range control.turns {
+			if other.roomID == meta.roomID && other.roleID == meta.roleID {
+				stillActive = true
+				break
+			}
+		}
+		if !stillActive {
+			if room := control.rooms[meta.roomID]; room != nil {
+				delete(room.modelHubRoles, meta.roleID)
+			}
+		}
+	}
 	control.mu.Unlock()
 }
 
@@ -108,14 +210,32 @@ func (control *controller) admitTurn(turnID string) admission {
 	now := control.config.Now()
 	control.pruneSticky(now)
 	status := &control.status
-	result := admission{reason: "overflow", generation: control.generation}
+	meta := control.turns[turnID]
+	room := control.roomState(meta.roomID)
+	result := admission{reason: "overflow", generation: control.generation, turnID: turnID, roomID: meta.roomID, roleID: meta.roleID}
+	if room != nil && room.limited && room.ceiling == 0 {
+		status.InFlightFerry++
+		result.reason = "room_ceiling"
+		if turnID != "" {
+			if entry := control.stickyFerry[turnID]; entry != nil {
+				entry.lastUsed = now
+			} else {
+				control.stickyFerry[turnID] = &stickyEntry{until: now.Add(control.config.StickyCooldown), lastUsed: now}
+			}
+		}
+		return result
+	}
 	if turnID != "" {
 		if entry, latched := control.stickyFerry[turnID]; latched {
 			entry.lastUsed = now
 			if now.Before(entry.until) || entry.returning || status.State != "closed" ||
-				status.InFlightModelHub >= status.EffectiveLimit {
+				status.InFlightModelHub >= status.EffectiveLimit || !control.roomCanAdmit(room, meta.roleID) {
 				status.InFlightFerry++
-				result.reason = "sticky_ferry"
+				if !control.roomCanAdmit(room, meta.roleID) {
+					result.reason = "room_ceiling"
+				} else {
+					result.reason = "sticky_ferry"
+				}
 				return result
 			}
 			// Give each return its own identity so a late completion cannot release a newer attempt.
@@ -125,10 +245,13 @@ func (control *controller) admitTurn(turnID string) admission {
 			result.primary, result.reason, result.turnID, result.returning = true, "primary_return", turnID, &returning
 			status.InFlightModelHub++
 			status.TotalPrimary++
+			control.markRoomAdmit(room, meta.roleID)
 			return result
 		}
 	}
-	if status.State == "open" {
+	if !control.roomCanAdmit(room, meta.roleID) {
+		result.reason = "room_ceiling"
+	} else if status.State == "open" {
 		if now.Before(status.CooldownUntil) {
 			result.reason = "breaker_open"
 		} else if status.InFlightModelHub < status.MaxInFlight {
@@ -142,6 +265,7 @@ func (control *controller) admitTurn(turnID string) admission {
 	if result.primary {
 		status.InFlightModelHub++
 		status.TotalPrimary++
+		control.markRoomAdmit(room, meta.roleID)
 	} else {
 		status.InFlightFerry++
 		if result.reason == "overflow" {
@@ -168,6 +292,11 @@ func (control *controller) failover(turnID ...string) admission {
 	control.status.InFlightFerry++
 	control.status.TotalFailover++
 	if len(turnID) > 0 && turnID[0] != "" {
+		if meta, ok := control.turns[turnID[0]]; ok && meta.roomID != "" && meta.roleID != "" {
+			if room := control.rooms[meta.roomID]; room != nil {
+				delete(room.modelHubRoles, meta.roleID)
+			}
+		}
 		if entry := control.stickyFerry[turnID[0]]; entry == nil {
 			control.stickyFerry[turnID[0]] = &stickyEntry{until: now.Add(control.config.StickyCooldown), lastUsed: now}
 		} else if entry.returning {
@@ -222,6 +351,11 @@ func (control *controller) finish(ticket admission, ok bool, tags MetricTags) {
 		return
 	}
 	control.status.InFlightModelHub--
+	if ticket.roomID != "" {
+		if room := control.rooms[ticket.roomID]; room != nil && room.inFlight > 0 {
+			room.inFlight--
+		}
+	}
 	now := control.config.Now()
 	if ticket.returning != nil && control.stickyFerry[ticket.turnID] == ticket.returning && ticket.returning.returning {
 		switch {
@@ -258,6 +392,14 @@ func (control *controller) finish(ticket admission, ok bool, tags MetricTags) {
 		if control.status.State != "open" && (ticket.probe || control.status.State == "half_open" || len(control.queueEvents) >= 3 ||
 			len(control.httpEvents) >= 2 || len(control.timeoutEvents) >= 2) {
 			control.trip(now)
+			if ticket.roomID != "" {
+				control.decrementRoomCeiling(ticket.roomID)
+			}
+			for id, room := range control.rooms {
+				if len(room.modelHubRoles) > 0 || room.inFlight > 0 {
+					control.decrementRoomCeiling(id)
+				}
+			}
 		}
 		return
 	}
