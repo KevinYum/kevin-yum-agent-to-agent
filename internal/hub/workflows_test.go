@@ -444,8 +444,10 @@ func TestWorkflowDualPinsRemainIsolatedFromConciergeResurface(t *testing.T) {
 	go func() { defer workers.Done(); _ = control.snapshots(ctx) }()
 	defer func() { cancel(); workers.Wait() }()
 	await(t, func() bool { return patches.Load() >= 3 })
-	control.Feishu.ReplySent("task", now.Add(-10*time.Second))
-	control.Feishu.ReplySent("concierge", now.Add(-10*time.Second))
+	for range 4 {
+		control.Feishu.ReplySent("task", now.Add(-10*time.Second))
+		control.Feishu.ReplySent("concierge", now.Add(-10*time.Second))
+	}
 	await(t, func() bool { return retired.Load() == 2 })
 	if sends.Load() != 2 || patches.Load() != 3 {
 		t.Fatal("expected concierge + task live progress to resurface once each while brief stays static", sends.Load(), patches.Load())

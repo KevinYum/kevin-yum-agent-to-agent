@@ -97,6 +97,54 @@ func TestManualPauseClearsStaleNeedInputAndDoneState(t *testing.T) {
 	}
 }
 
+func TestMergeInputsClearsNeedInputOnlyForHumanReplies(t *testing.T) {
+	for _, scenario := range []struct {
+		status string
+		state  string
+	}{
+		{status: "paused", state: "NEED_INPUT"},
+		{status: "active", state: "NEED_INPUT"},
+		{status: "paused", state: "PAUSED"},
+		{status: "paused", state: "DONE_PAUSED"},
+		{status: "paused", state: "SOLVED"},
+		{status: "active", state: "ACTIVE"},
+		{status: "closed", state: "NEED_INPUT"},
+	} {
+		for _, source := range []string{"human", "voice", "cli"} {
+			t.Run(scenario.status+"/"+scenario.state+"/"+source, func(t *testing.T) {
+				test := setup(t, 0)
+				if err := test.database.Write(test.ctx, func(transaction *store.Tx) error {
+					if _, err := transaction.Exec("UPDATE rooms SET status=? WHERE room_id='room'", scenario.status); err != nil {
+						return err
+					}
+					if err := transaction.SetMeta("room_state:room", scenario.state); err != nil {
+						return err
+					}
+					if _, err := transaction.InsertInbox(model.InboxEvent{MessageID: "reply", RoomID: "room", TargetRole: "coordinator",
+						SenderOpenID: "owner", Source: source, Body: "Please continue with this answer."}); err != nil {
+						return err
+					}
+					var jobs []job
+					return test.reconciler.mergeInputs(transaction, &jobs)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				wantStatus, wantState := scenario.status, scenario.state
+				if source != "cli" && scenario.status != "closed" && scenario.state == "NEED_INPUT" {
+					wantStatus, wantState = "active", "ACTIVE"
+				}
+				var status, state string
+				if err := test.database.ReadDB.QueryRow("SELECT status,(SELECT value FROM meta WHERE key='room_state:room') FROM rooms WHERE room_id='room'").Scan(&status, &state); err != nil {
+					t.Fatal(err)
+				}
+				if status != wantStatus || state != wantState {
+					t.Fatalf("reply left status=%s state=%s; want status=%s state=%s", status, state, wantStatus, wantState)
+				}
+			})
+		}
+	}
+}
+
 func TestDrainingNodeLeavesNewTurnsQueuedUntilConverged(t *testing.T) {
 	test := setup(t, 0)
 	peer := test.peer(t, model.NodeHello{Draining: true, Version: "old"})

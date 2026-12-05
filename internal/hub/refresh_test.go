@@ -153,7 +153,7 @@ func TestConciergeResurfacePolicyGuardrails(t *testing.T) {
 	if shouldResurfaceConcierge(concierge, view, now) {
 		t.Fatal("resurfaced with zero replies")
 	}
-	view.LastReplyAt, view.RepliesSinceResurface = now.Add(-10*time.Second), 5
+	view.LastReplyAt, view.RepliesSinceResurface = now.Add(-10*time.Second), 4
 	if shouldResurfaceConcierge(task, view, now) {
 		t.Fatal("task room resurfaced")
 	}
@@ -170,26 +170,39 @@ func TestConciergeResurfacePolicyGuardrails(t *testing.T) {
 	if !shouldResurfaceConcierge(concierge, view, now) {
 		t.Fatal("first resurface blocked after quiet debounce")
 	}
-	view.LastResurfaceAt, view.RepliesSinceResurface = now, 0
-	if shouldResurfaceConcierge(concierge, view, now.Add(10*time.Minute)) {
-		t.Fatal("resurfaced without new reply")
-	}
-	view.LastReplyAt, view.RepliesSinceResurface = now.Add(30*time.Second), 1
-	if shouldResurfaceConcierge(concierge, view, now.Add(40*time.Second)) {
-		t.Fatal("resurfaced inside cooldown with 1 reply")
-	}
-	view.RepliesSinceResurface = 3
-	if !shouldResurfaceConcierge(concierge, view, now.Add(40*time.Second)) {
-		t.Fatal("blocked resurface after 3 replies")
-	}
-	view.RepliesSinceResurface = 1
-	if !shouldResurfaceConcierge(concierge, view, now.Add(2*time.Minute+10*time.Second)) {
-		t.Fatal("blocked resurface after cooldown")
-	}
-	// Workflow task rooms also use shouldResurfaceBottom for their live progress card.
-	taskView := &consoleView{Bucket: "10m", LastReplyAt: now.Add(-6 * time.Second), RepliesSinceResurface: 1}
-	if !shouldResurfaceBottom(task, taskView, now) {
-		t.Fatal("task workflow progress card should resurface after reply settles")
+	for _, room := range []console.Room{concierge, task} {
+		for _, scenario := range []struct {
+			name         string
+			resurfaceAgo time.Duration
+			replyAgo     time.Duration
+			replies      int
+			want         bool
+		}{
+			{name: "restart-one-reply", replyAgo: 6 * time.Second, replies: 1},
+			{name: "restart-three-replies", replyAgo: 6 * time.Second, replies: 3},
+			{name: "restart-four-replies", replyAgo: 6 * time.Second, replies: 4, want: true},
+			{name: "no-new-reply", resurfaceAgo: 11 * time.Minute, replyAgo: 12 * time.Minute},
+			{name: "one-reply", resurfaceAgo: time.Minute, replyAgo: 6 * time.Second, replies: 1},
+			{name: "three-replies", resurfaceAgo: time.Minute, replyAgo: 6 * time.Second, replies: 3},
+			{name: "four-replies", resurfaceAgo: time.Minute, replyAgo: 6 * time.Second, replies: 4, want: true},
+			{name: "old-two-minute-cooldown", resurfaceAgo: 2*time.Minute + 10*time.Second, replyAgo: 6 * time.Second, replies: 1},
+			{name: "before-ten-minutes", resurfaceAgo: 10*time.Minute - time.Nanosecond, replyAgo: 6 * time.Second, replies: 1},
+			{name: "ten-minutes", resurfaceAgo: 10 * time.Minute, replyAgo: 6 * time.Second, replies: 1, want: true},
+		} {
+			t.Run(room.Kind+"/"+scenario.name, func(t *testing.T) {
+				view := &consoleView{LastReplyAt: now.Add(-scenario.replyAgo), RepliesSinceResurface: scenario.replies}
+				if scenario.resurfaceAgo != 0 {
+					view.LastResurfaceAt = now.Add(-scenario.resurfaceAgo)
+				}
+				policy := shouldResurfaceBottom
+				if room.Kind == "concierge" {
+					policy = shouldResurfaceConcierge
+				}
+				if got := policy(room, view, now); got != scenario.want {
+					t.Fatalf("resurface=%t; want %t", got, scenario.want)
+				}
+			})
+		}
 	}
 	if got := formatBriefRole("worker-hardener", "codex", "ferry", "ferry-gpt-6-astra-ap"); got != "- `worker-hardener` · Ferry-GPT (gpt-6-astra)" {
 		t.Fatalf("unexpected brief role line: %s", got)

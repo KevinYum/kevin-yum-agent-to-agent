@@ -200,6 +200,10 @@ func (cards *Cards) Run(ctx context.Context) {
 			cards.mu.Lock()
 			current, exists := cards.pending[id]
 			valid := exists && current.revision == update.revision && !cards.held[update.roomID]
+			if valid {
+				current.resurface = false
+				cards.pending[id] = current
+			}
 			cards.mu.Unlock()
 			if !valid {
 				cards.unlockWrite()
@@ -214,11 +218,12 @@ func (cards *Cards) Run(ctx context.Context) {
 			cards.mu.Lock()
 			current = cards.pending[id]
 			if err != nil {
+				current.resurface = current.resurface || update.resurface
 				current.attempts++
 				current.retry = time.Now().Add(RetryDelay(err, current.attempts))
 				slog.Warn("Pinned card update failed", "room", id, "error", err)
 			} else if current.revision == update.revision {
-				current.dirty, current.resurface, current.attempts, current.retry = false, false, 0, time.Time{}
+				current.dirty, current.attempts, current.retry = false, 0, time.Time{}
 			}
 			cards.pending[id] = current
 			cards.mu.Unlock()

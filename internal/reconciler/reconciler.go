@@ -1191,6 +1191,24 @@ func (reconciler *Reconciler) mergeInputs(transaction *store.Tx, jobs *[]job) er
 				break
 			}
 		}
+		if hasHuman {
+			room, err := transaction.Room(first.RoomID)
+			if err != nil {
+				return err
+			}
+			state, err := transaction.Meta("room_state:" + first.RoomID)
+			if err != nil {
+				return err
+			}
+			if room.Status != "closed" && state == "NEED_INPUT" {
+				if _, err := transaction.Exec("UPDATE rooms SET status='active' WHERE room_id=?", first.RoomID); err != nil {
+					return err
+				}
+				if err := transaction.SetMeta("room_state:"+first.RoomID, "ACTIVE"); err != nil {
+					return err
+				}
+			}
+		}
 		var queued *model.Turn
 		for _, turn := range turns {
 			if turn.RoomID != first.RoomID || turn.RoleID != first.TargetRole || turn.SessionEpoch != agent.SessionEpoch {

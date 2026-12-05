@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -227,6 +228,102 @@ func TestInteractiveWriteLockHonorsCallbackDeadline(t *testing.T) {
 	}
 	if cards.held["room"] {
 		t.Fatal("failed hold left room blocked")
+	}
+}
+
+func TestConcurrentCardRefreshDoesNotRepeatResurface(t *testing.T) {
+	var cards *Cards
+	var sends atomic.Int32
+	operations := make(chan string, 16)
+	adapter, _ := setup(t, func(writer http.ResponseWriter, request *http.Request) {
+		operations <- request.Method + " " + request.URL.Path
+		if request.Method == "POST" && strings.HasSuffix(request.URL.Path, "/messages") {
+			if sends.Add(1) == 1 {
+				if err := cards.RequestCard("room", Card("console", "updated during send", "blue"), time.Now()); err != nil {
+					t.Error(err)
+				}
+			}
+			fmt.Fprint(writer, `{"code":0,"data":{"message_id":"new-bottom"}}`)
+			return
+		}
+		fmt.Fprint(writer, `{"code":0,"data":{}}`)
+	})
+	now := time.Now()
+	if _, err := adapter.Store.WriteDB.Exec("UPDATE rooms SET pinned_card_id='old-top',pinned_card_created_at=?", now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	cards = NewCards(adapter.Store, adapter.Bot)
+	cards.Debounce, cards.MaxWait = 0, 0
+	cards.Limiter = rate.NewLimiter(rate.Inf, 1)
+	if err := cards.RequestResurfaceCard("room", Card("console", "fresh", "blue"), now); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { cards.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		cards.mu.Lock()
+		dirty := cards.pending["room"].dirty
+		cards.mu.Unlock()
+		if !dirty {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("card updates did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	var got []string
+	for len(operations) > 0 {
+		got = append(got, <-operations)
+	}
+	want := []string{
+		"POST /open-apis/im/v1/messages",
+		"POST /open-apis/im/v1/pins",
+		"DELETE /open-apis/im/v1/pins/old-top",
+		"DELETE /open-apis/im/v1/messages/old-top",
+		"PATCH /open-apis/im/v1/messages/new-bottom",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("concurrent refresh must patch the new bottom card, not withdraw it again: got %v; want %v", got, want)
+	}
+}
+
+func TestCardRunnerRetainsResurfaceAfterSendFailure(t *testing.T) {
+	adapter, _ := setup(t, func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != "POST" || !strings.HasSuffix(request.URL.Path, "/messages") {
+			t.Errorf("unexpected operation %s %s", request.Method, request.URL.Path)
+		}
+		writer.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprint(writer, `{"code":500,"msg":"transient"}`)
+	})
+	cards := NewCards(adapter.Store, adapter.Bot)
+	cards.Debounce, cards.MaxWait = 0, 0
+	cards.Limiter = rate.NewLimiter(rate.Inf, 1)
+	if err := cards.RequestResurfaceCard("room", Card("console", "fresh", "blue"), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { cards.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		cards.mu.Lock()
+		update := cards.pending["room"]
+		cards.mu.Unlock()
+		if update.attempts > 0 {
+			if !update.dirty || !update.resurface || update.retry.IsZero() {
+				t.Fatalf("failed send lost the pending resurface retry: %+v", update)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("failed send did not schedule a retry")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
