@@ -941,9 +941,17 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 					}
 				}
 			default:
+				dispatchAgent := agent
+				if dispatchAgent.Runner == "codex" && dispatchAgent.Provider == "auto" &&
+					!slices.Contains(states[dispatchAgent.Node].Caps, model.GPTRouterV1) {
+					dispatchAgent.Provider = "ferry"
+					if dispatchAgent.Model == "" || dispatchAgent.Model == "gpt-6-astra" {
+						dispatchAgent.Model = "ferry-gpt-6-astra-ap"
+					}
+				}
 				turn.Phase, turn.Reason = model.Running, "dispatching"
 				turn.Request = &model.Start{TurnID: turn.TurnID, SessionEpoch: turn.SessionEpoch,
-					Agent: agent, Prompt: turn.Prompt, InputIDs: turn.InputIDs,
+					Agent: dispatchAgent, Prompt: turn.Prompt, InputIDs: turn.InputIDs,
 					TimeoutSeconds: defaultWorkerTimeout()}
 				if agent.RoleType == "coordinator" || strings.HasPrefix(turn.CauseID, "long_check:") {
 					turn.Request.AdminSocket = reconciler.AdminSocket

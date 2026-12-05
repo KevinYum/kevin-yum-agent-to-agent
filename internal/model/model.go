@@ -38,6 +38,7 @@ type NodeStatus struct {
 
 const HealthRequestV1 = "health_req_v1"
 const UpgradeV1 = "upgrade_v1"
+const GPTRouterV1 = "gpt_router_v1"
 
 type RequestMetricSnapshot struct {
 	Node      string `json:"node"`

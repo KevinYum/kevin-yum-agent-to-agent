@@ -263,6 +263,7 @@ func (node *Node) Inventory() model.NodeHello {
 		inventory.TargetVersion = ""
 	}
 	inventory.UpgradeOperationID = node.upgrade.Request.OperationID
+	inventory.Caps = append(inventory.Caps, model.GPTRouterV1)
 	if node.BinDir != "" {
 		inventory.Caps = append(inventory.Caps, model.UpgradeV1)
 	}
