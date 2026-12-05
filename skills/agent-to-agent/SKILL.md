@@ -40,7 +40,7 @@ description: Coordinate multi-role engineering tasks and persistent Devbox conci
 
 ## 二、前置门禁与安全红线
 
-1. **业务 Skill 双加载**：工程 Task 命中 [skill-playbooks/README.md](skill-playbooks/README.md)（如 `rl-case-creator`、`mock-service-development`）时，同时加载对应 playbook 与业务 Skill 原文，原样遵守其汇报与清理要求；未经批准严禁直接覆盖业务 Skill（改动一律放 `*-pending` 草案）。
+1. **业务 Skill 双加载**：工程 Task 命中 [skill-playbooks/README.md](skill-playbooks/README.md)（如 `a2a-self-evolution`、`rl-case-creator`、`mock-service-development`）时，同时加载对应 playbook 与业务 Skill 原文，原样遵守其汇报与清理要求；未经批准严禁直接覆盖业务 Skill（改动一律放 `*-pending` 草案）。
 2. **飞书产物交付铁律（不丢历史产物）**：飞书模式下，所有面向用户的报告/调研产物必须经 `a2a ctl artifact publish`（或 `a2a.py publish-artifact`）幂等发布到飞书云空间 `A2A 产物/<YYYY-MM-DD>/`，卡片附可点击飞书链接，严禁只给本机路径；`--mode local` 保持零飞书调用。
 3. **严禁私自建群**：新建独立 A2A 任务群默认先确认中文群名、拓扑与首条目标（用户已明确授权发起的除外）。
 4. **已知模型防呆**：`claude` 仅限 `mac` 经 `claude-proxy` 且全程用纯软件工程 QA 话术；同仓并行只用原生 `git worktree`；严禁打印或提交任何密钥、Webhook URL 或 Token。
