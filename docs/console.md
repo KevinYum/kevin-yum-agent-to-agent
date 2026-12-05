@@ -39,10 +39,10 @@
 飞书开放平台 → 应用 → **事件与回调 → 回调配置**：选择长连接，并启用 **`card.action.trigger`**（卡片回传交互）。使用已有 SDK WebSocket，注册 `OnP2CardActionTrigger`；不要另起第二条监听连接，无需公网回调 URL。只有开了消息事件不等于开了卡片回调，未开启时服务可正常启动但按钮无反馈。应用需具备消息卡片更新权限及现有 Pin 管理权限；按平台要求发布生效。
 
 - Adapter 校验 Operator open_id 等于 Owner；非 Owner 返回 warning Toast，不读取快照、不调用更新 API。Hub 校验 action、room_id、桶和回调群归属。
-- `console_refresh`：同房间防重入，返回 info Toast；首次立即返回 `Card{Type:"raw"}` 工作中态，显示「⏳ 正在刷新全部状态…」，刷新及切桶按钮均禁用。后台读取新快照，留出短暂回调响应展示时间，再强制原位 PATCH，恢复按钮。
-- 优先 PATCH 回调 `open_message_id`；缺失时回退该房间 `pinned_card_id`。仅当更新的是 Pin 卡时同步其业务指纹 receipt；验收样卡不会改写 Pin receipt。正常后台更新与交互更新共用串行写锁，交互开始取消旧待发批次并暂停该房间自动发送，防止旧快照覆盖。
+- `console_refresh`：同房间防重入，在回调内同步读取最新快照，直接返回最新 `Card{Type:"raw"}`（附带最新 `最近刷新` 时间戳）与绿色 success Toast「已刷新 · HH:mm:ss」，不再走异步 loading 卡 + 后台 PATCH；无 `open_message_id` 时同步回退 PATCH Pin 卡。
+- 优先通过回调响应直接刷新点击的卡片；缺失 `open_message_id` 时回退 PATCH 该房间 `pinned_card_id`。仅当目标为 Pin 卡时同步其业务指纹 receipt；验收样卡不会改写 Pin receipt。正常后台更新与交互更新共用串行写锁，交互开始取消旧待发批次并暂停该房间自动发送，防止旧快照覆盖。
 - `console_bucket`：同步读取最新快照并返回所选桶卡片 + Toast，后续自动刷新保持选择；没有回调消息 ID 时直接更新 Pin 卡。切换中同样防重入。
-- 快照读取失败会恢复可点击的旧快照并标明失败，不将旧状态伪装成新快照；PATCH 失败有有界重试和日志。Hub 关闭取消并等待交互后台任务，不留孤儿 goroutine。
+- 快照读取失败直接返回 warning Toast「刷新失败，请重试」而不禁用按钮或卡住卡片；Hub 关闭取消并等待在途交互，不留孤儿 goroutine。
 - 整卡只含一个 `最近刷新：YYYY-MM-DD HH:mm:ss 北京时间`，代表全量快照时刻；时间在业务哈希之后注入。自动更新无内容变化时零 PATCH，手动刷新即使内容相同也强制 PATCH 更新时间。
 - 离散态及 10m 错误率档位变化仍为 5s Debounce / 15s MaxWait；正常指标和事件每 2m 合刷，旧错误滑出窗口后不超过此周期反映，业务内容未变不调用飞书。
 

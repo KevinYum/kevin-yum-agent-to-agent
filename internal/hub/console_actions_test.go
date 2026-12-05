@@ -82,7 +82,7 @@ func consoleIdle(t *testing.T, control *Hub) {
 	})
 }
 
-func TestConsoleRefreshLoadingForcePatchAndReentry(t *testing.T) {
+func TestConsoleRefreshSynchronousCallbackAndReentry(t *testing.T) {
 	for _, target := range []string{"pinned", "sample", ""} {
 		t.Run(target, func(t *testing.T) {
 			control, patches := consoleActionSetup(t)
@@ -100,21 +100,16 @@ func TestConsoleRefreshLoadingForcePatchAndReentry(t *testing.T) {
 					return console.Snapshot{}, ctx.Err()
 				}
 			}
-			request := consoleAction(control, "console_refresh", "", target)
-			response, err := control.Feishu.HandleCardAction(context.Background(), request)
-			if err != nil || response.Card == nil || response.Card.Type != "raw" {
-				t.Fatal(response, err)
+			type result struct {
+				response *callback.CardActionTriggerResponse
+				err      error
 			}
-			raw, _ := json.Marshal(response)
-			for _, required := range []string{"正在刷新控制台状态…", "⏳ 正在刷新全部状态…", "⏳ 刷新中…", `"disabled":true`} {
-				if !strings.Contains(string(raw), required) {
-					t.Fatal("loading response missing", required, string(raw))
-				}
-			}
+			done := make(chan result, 1)
+			go func() {
+				resp, err := control.Feishu.HandleCardAction(context.Background(), consoleAction(control, "console_refresh", "", target))
+				done <- result{resp, err}
+			}()
 			<-started
-			if len(patches) != 0 {
-				t.Fatal("PATCH ran before fresh snapshot")
-			}
 			for _, command := range []string{"console_refresh", "console_bucket"} {
 				busy, err := control.Feishu.HandleCardAction(context.Background(), consoleAction(control, command, "24h", target))
 				if err != nil || busy.Card != nil || busy.Toast.Content != "刷新进行中，请稍候…" {
@@ -124,21 +119,31 @@ func TestConsoleRefreshLoadingForcePatchAndReentry(t *testing.T) {
 			if reads.Load() != 1 {
 				t.Fatal("reentrant snapshot")
 			}
-			control.Cards.Request("room", "stale", "must not replace loading", time.Now())
+			control.Cards.Request("room", "stale", "must not replace refresh", time.Now())
 			close(release)
-			var patch consolePatch
-			select {
-			case patch = <-patches:
-			case <-time.After(3 * time.Second):
-				t.Fatal("manual refresh did not PATCH")
+			got := <-done
+			if got.err != nil || got.response == nil || got.response.Card == nil || got.response.Card.Type != "raw" {
+				t.Fatal(got.response, got.err)
 			}
-			expected := target
-			if expected == "" {
-				expected = "pinned"
+			if got.response.Toast == nil || got.response.Toast.Type != "success" || !strings.HasPrefix(got.response.Toast.Content, "已刷新 · ") {
+				t.Fatal("unexpected refresh toast", got.response.Toast)
 			}
-			if !strings.HasSuffix(patch.path, "/"+expected) || !strings.Contains(patch.content, "最近刷新："+feishu.FormatBeijingTime(state.At)) ||
-				strings.Contains(patch.content, "刷新中") || strings.Contains(patch.content, `"disabled":true`) {
-				t.Fatal(patch)
+			raw, _ := json.Marshal(got.response.Card.Data)
+			if !strings.Contains(string(raw), "最近刷新："+feishu.FormatBeijingTime(state.At)) ||
+				strings.Contains(string(raw), "刷新中") || strings.Contains(string(raw), `"disabled":true`) {
+				t.Fatal("callback card not synchronously refreshed", string(raw))
+			}
+			if target == "" {
+				select {
+				case patch := <-patches:
+					if !strings.HasSuffix(patch.path, "/pinned") || !strings.Contains(patch.content, "最近刷新："+feishu.FormatBeijingTime(state.At)) {
+						t.Fatal(patch)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("missing message ID did not fall back to pin PATCH")
+				}
+			} else if len(patches) != 0 {
+				t.Fatal("synchronous refresh with open_message_id should not send redundant PATCH")
 			}
 			consoleIdle(t, control)
 			if target != "sample" {
@@ -217,22 +222,17 @@ func TestConsoleActionsRejectUnauthorizedAndInvalidTargets(t *testing.T) {
 	}
 }
 
-func TestConsoleRefreshFailureRestoresEnabledCard(t *testing.T) {
+func TestConsoleRefreshFailureReturnsWarningWithoutDisablingCard(t *testing.T) {
 	control, patches := consoleActionSetup(t)
 	control.consoleRead = func(context.Context) (console.Snapshot, error) {
 		return console.Snapshot{}, errors.New("snapshot failure")
 	}
 	response, err := control.Feishu.HandleCardAction(context.Background(), consoleAction(control, "console_refresh", "", "pinned"))
-	if err != nil || response.Card == nil {
+	if err != nil || response.Card != nil || response.Toast == nil || response.Toast.Type != "warning" || response.Toast.Content != "刷新失败，请重试" {
 		t.Fatal(response, err)
 	}
-	select {
-	case patch := <-patches:
-		if !strings.Contains(patch.content, "刷新失败") || strings.Contains(patch.content, `"disabled":true`) {
-			t.Fatal(patch)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("failure left loading card stuck")
+	if len(patches) != 0 {
+		t.Fatal("failure sent unexpected PATCH")
 	}
 	consoleIdle(t, control)
 }
@@ -257,17 +257,22 @@ func TestBucketWithoutMessageIDPatchesPinAndShutdownCancelsRefresh(t *testing.T)
 		<-ctx.Done()
 		return console.Snapshot{}, ctx.Err()
 	}
-	response, err = control.Feishu.HandleCardAction(context.Background(), consoleAction(control, "console_refresh", "", "pinned"))
-	if err != nil || response.Card == nil {
-		t.Fatal(response, err)
-	}
+	actionDone := make(chan *callback.CardActionTriggerResponse, 1)
+	go func() {
+		resp, _ := control.Feishu.HandleCardAction(context.Background(), consoleAction(control, "console_refresh", "", "pinned"))
+		actionDone <- resp
+	}()
 	<-started
 	stopped := make(chan struct{})
 	go func() { control.stopConsole(); close(stopped) }()
 	select {
 	case <-stopped:
 	case <-time.After(time.Second):
-		t.Fatal("refresh goroutine outlived shutdown")
+		t.Fatal("refresh outlived shutdown")
+	}
+	resp := <-actionDone
+	if resp == nil || resp.Card != nil || resp.Toast == nil || resp.Toast.Type != "warning" {
+		t.Fatal("canceled refresh did not return warning toast", resp)
 	}
 	if len(patches) != 0 {
 		t.Fatal("shutdown sent a refresh")
@@ -275,7 +280,7 @@ func TestBucketWithoutMessageIDPatchesPinAndShutdownCancelsRefresh(t *testing.T)
 	consoleIdle(t, control)
 }
 
-func TestRefreshDoesNotLoseEventsObservedWhileLoading(t *testing.T) {
+func TestRefreshDoesNotLoseEventsObservedWhileRefreshing(t *testing.T) {
 	control, patches := consoleActionSetup(t)
 	older := *control.consoleState
 	older.Hub.PID = 111
@@ -298,9 +303,14 @@ func TestRefreshDoesNotLoseEventsObservedWhileLoading(t *testing.T) {
 		}
 		return newer, nil
 	}
-	if _, err := control.Feishu.HandleCardAction(context.Background(), consoleAction(control, "console_refresh", "", "pinned")); err != nil {
-		t.Fatal(err)
-	}
+	done := make(chan *callback.CardActionTriggerResponse, 1)
+	go func() {
+		resp, err := control.Feishu.HandleCardAction(context.Background(), consoleAction(control, "console_refresh", "", "pinned"))
+		if err != nil {
+			t.Error(err)
+		}
+		done <- resp
+	}()
 	<-started
 	ctx, cancel := context.WithCancel(context.Background())
 	snapshots, cards := make(chan error, 1), make(chan struct{})
@@ -313,14 +323,17 @@ func TestRefreshDoesNotLoseEventsObservedWhileLoading(t *testing.T) {
 		return control.consoleState.Hub.PID == 222
 	})
 	close(release)
-	for _, expected := range []string{"任务-111", "任务-222"} {
-		select {
-		case patch := <-patches:
-			if !strings.Contains(patch.content, expected) {
-				t.Fatal(expected, patch)
-			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("loading swallowed a newer event", expected)
+	resp := <-done
+	raw, _ := json.Marshal(resp.Card.Data)
+	if !strings.Contains(string(raw), "任务-111") {
+		t.Fatal("callback did not return refreshed snapshot", string(raw))
+	}
+	select {
+	case patch := <-patches:
+		if !strings.Contains(patch.content, "任务-222") {
+			t.Fatal("newer snapshot missing", patch)
 		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("refresh swallowed a newer event")
 	}
 }

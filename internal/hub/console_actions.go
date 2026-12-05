@@ -71,7 +71,7 @@ func (hub *Hub) finishConsoleAction(roomID string) {
 	hub.wakeSnapshots()
 }
 
-func consoleResponse(card map[string]any, at time.Time, message string) (*callback.CardActionTriggerResponse, error) {
+func consoleResponse(card map[string]any, at time.Time, toastType, message string) (*callback.CardActionTriggerResponse, error) {
 	if !at.IsZero() {
 		data, err := json.Marshal(card)
 		if err != nil {
@@ -82,9 +82,16 @@ func consoleResponse(card map[string]any, at time.Time, message string) (*callba
 			return nil, err
 		}
 	}
-	response := feishu.CardToast("info", message)
+	response := feishu.CardToast(toastType, message)
 	response.Card = &callback.Card{Type: "raw", Data: card}
 	return response, nil
+}
+
+func refreshToast(at time.Time) string {
+	if at.IsZero() {
+		return "已刷新"
+	}
+	return "已刷新 · " + at.In(time.FixedZone("CST", 8*3600)).Format("15:04:05")
 }
 
 func (hub *Hub) handleConsoleAction(ctx context.Context, incoming *callback.CardActionTriggerEvent) (*callback.CardActionTriggerResponse, error) {
@@ -100,6 +107,10 @@ func (hub *Hub) handleConsoleAction(ctx context.Context, incoming *callback.Card
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	if hub.consoleContext != nil {
+		stop := context.AfterFunc(hub.consoleContext, cancel)
+		defer stop()
+	}
 	room, err := hub.Store.Room(ctx, roomID)
 	if err != nil || room.Status == "closed" {
 		return feishu.CardToast("warning", "房间不存在或已关闭"), nil
@@ -126,95 +137,48 @@ func (hub *Hub) handleConsoleAction(ctx context.Context, incoming *callback.Card
 	view.Refreshing = true
 	selectedBucket := view.Bucket
 	hub.consoleWorkers.Add(1)
-	cached := console.Snapshot{DisplayLimit: hub.Config.DisplayLimit, Rooms: []console.Room{{
-		ID: roomID, Name: room.Slug, Kind: room.Kind, Status: room.Status}}}
-	if hub.consoleState != nil {
-		cached = *hub.consoleState
-	}
 	hub.consoleMu.Unlock()
+	defer hub.finishConsoleAction(roomID)
 	if err := hub.Cards.Hold(ctx, roomID, true); err != nil {
-		hub.finishConsoleAction(roomID)
 		return feishu.CardToast("warning", "控制台更新繁忙，请稍后重试"), nil
 	}
 	if incoming.Event.Context == nil || incoming.Event.Context.OpenMessageID == "" {
 		current, err := hub.Store.Room(ctx, roomID)
 		if err != nil || current.PinnedCardID == "" {
-			hub.finishConsoleAction(roomID)
 			return feishu.CardToast("warning", "没有可更新的控制台卡片"), nil
 		}
 		messageID = current.PinnedCardID
 	}
-	if command == "console_bucket" {
-		defer hub.finishConsoleAction(roomID)
-		state, err := hub.consoleRead(ctx)
-		if err != nil {
+	state, err := hub.consoleRead(ctx)
+	if err != nil {
+		slog.Warn("Manual console snapshot failed", "room", roomID, "action", command, "error", err)
+		if command == "console_bucket" {
 			return feishu.CardToast("warning", "读取失败，请重试"), nil
 		}
-		card := console.RenderCardView(state, roomID, hub.Config.ConsoleURL, bucket, false)
-		if err := hub.Cards.AcceptCallbackCard(ctx, roomID, messageID, card); err != nil {
-			return feishu.CardToast("warning", "更新失败，请重试"), nil
-		}
-		if incoming.Event.Context == nil || incoming.Event.Context.OpenMessageID == "" {
-			if err := hub.Cards.ForceUpdateCard(ctx, roomID, messageID, card, state.At); err != nil {
-				return feishu.CardToast("warning", "更新失败，请重试"), nil
-			}
-		}
-		hub.consoleMu.Lock()
-		view.Bucket = bucket
-		hub.cacheConsoleState(state)
-		hub.consoleMu.Unlock()
-		return consoleResponse(card, state.At, "已切换到 "+bucket)
+		return feishu.CardToast("warning", "刷新失败，请重试"), nil
 	}
-	loading := console.RenderCardView(cached, roomID, hub.Config.ConsoleURL, selectedBucket, true)
-	if err := hub.Cards.AcceptCallbackCard(ctx, roomID, messageID, loading); err != nil {
-		hub.finishConsoleAction(roomID)
+	targetBucket := selectedBucket
+	if command == "console_bucket" {
+		targetBucket = bucket
+	}
+	card := console.RenderCardView(state, roomID, hub.Config.ConsoleURL, targetBucket, false)
+	if err := hub.Cards.AcceptCallbackCard(ctx, roomID, messageID, card); err != nil {
 		return feishu.CardToast("warning", "更新失败，请重试"), nil
 	}
-	response, err := consoleResponse(loading, cached.At, "正在刷新控制台状态…")
-	if err != nil {
-		hub.finishConsoleAction(roomID)
-		return nil, err
-	}
-	go hub.refreshConsole(roomID, messageID, selectedBucket, cached)
-	return response, nil
-}
-
-func (hub *Hub) refreshConsole(roomID, messageID, bucket string, cached console.Snapshot) {
-	defer hub.finishConsoleAction(roomID)
-	ctx, cancel := context.WithTimeout(hub.consoleContext, 15*time.Second)
-	defer cancel()
-	ready := time.NewTimer(300 * time.Millisecond)
-	defer ready.Stop()
-	state, readErr := hub.consoleRead(ctx)
-	if readErr != nil {
-		slog.Warn("Manual console snapshot failed", "room", roomID, "error", readErr)
-		state = cached
-	} else {
-		hub.consoleMu.Lock()
-		hub.cacheConsoleState(state)
-		hub.consoleMu.Unlock()
-	}
-	card := console.RenderCardView(state, roomID, hub.Config.ConsoleURL, bucket, false)
-	if readErr != nil {
-		card["header"].(map[string]any)["subtitle"] = map[string]string{"tag": "plain_text", "content": "刷新失败，保留上次状态；请重试"}
-	}
-	select {
-	case <-ready.C:
-	case <-ctx.Done():
-		return
-	}
-	for attempt := 0; attempt < 3; attempt++ {
-		err := hub.Cards.ForceUpdateCard(ctx, roomID, messageID, card, state.At)
-		if err == nil {
-			return
-		}
-		slog.Warn("Manual console PATCH failed", "room", roomID, "error", err)
-		timer := time.NewTimer(feishu.RetryDelay(err, attempt+1))
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
+	if incoming.Event.Context == nil || incoming.Event.Context.OpenMessageID == "" {
+		if err := hub.Cards.ForceUpdateCard(ctx, roomID, messageID, card, state.At); err != nil {
+			slog.Warn("Manual console PATCH failed", "room", roomID, "action", command, "error", err)
+			return feishu.CardToast("warning", "更新失败，请重试"), nil
 		}
 	}
+	hub.consoleMu.Lock()
+	if command == "console_bucket" {
+		view.Bucket = targetBucket
+	}
+	hub.cacheConsoleState(state)
+	hub.consoleMu.Unlock()
+	if command == "console_bucket" {
+		return consoleResponse(card, state.At, "info", "已切换到 "+targetBucket)
+	}
+	return consoleResponse(card, state.At, "success", refreshToast(state.At))
 }
