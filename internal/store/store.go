@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
-	_ "modernc.org/sqlite"
+	sqlite "modernc.org/sqlite"
 )
 
 //go:embed migrations/*.sql
@@ -109,8 +109,11 @@ func (store *Store) Close() error {
 
 func (store *Store) Write(ctx context.Context, action func(*Tx) error) (err error) {
 	defer func() {
-		if errors.Is(err, sql.ErrTxDone) && ctx.Err() != nil {
-			err = ctx.Err()
+		if err != nil && ctx.Err() != nil {
+			var sqliteErr *sqlite.Error
+			if errors.Is(err, sql.ErrTxDone) || (errors.As(err, &sqliteErr) && sqliteErr.Code() == 9) {
+				err = ctx.Err()
+			}
 		}
 	}()
 	transaction, err := store.WriteDB.BeginTx(ctx, nil)
