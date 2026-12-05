@@ -732,12 +732,15 @@ func TestWorkerSayRejectedWhileExternalSayStillWorks(t *testing.T) {
 		if _, err := control.Execute(ctx, command); err != nil {
 			t.Fatal("external say rejected", role, err)
 		}
-		var target string
-		want := role
-		if want == "" {
-			want = "coordinator"
+		if role == "worker" {
+			var target string
+			if err := control.Store.ReadDB.QueryRow("SELECT role_id FROM turns WHERE turn_id=?", command.MessageID).Scan(&target); err != nil || target != "worker" {
+				t.Fatal("external worker say lost dispatch turn", target, err)
+			}
+			continue
 		}
-		if err := control.Store.ReadDB.QueryRow("SELECT target_role FROM inbox_events WHERE message_id=?", command.MessageID).Scan(&target); err != nil || target != want {
+		var target string
+		if err := control.Store.ReadDB.QueryRow("SELECT target_role FROM inbox_events WHERE message_id=?", command.MessageID).Scan(&target); err != nil || target != "coordinator" {
 			t.Fatal("external say lost normal ingest", target, err)
 		}
 	}
