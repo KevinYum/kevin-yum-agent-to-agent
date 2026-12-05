@@ -28,12 +28,13 @@ import (
 )
 
 type RunRecord struct {
-	TurnID       string `json:"turn_id"`
-	SessionEpoch int64  `json:"session_epoch"`
-	PID          int    `json:"pid"`
-	PGID         int    `json:"pgid"`
-	StartTime    string `json:"start_time"`
-	State        string `json:"state"`
+	SessionUpdates []model.SessionUpdate `json:"session_updates,omitempty"`
+	TurnID         string                `json:"turn_id"`
+	SessionEpoch   int64                 `json:"session_epoch"`
+	PID            int                   `json:"pid"`
+	PGID           int                   `json:"pgid"`
+	StartTime      string                `json:"start_time"`
+	State          string                `json:"state"`
 }
 
 type Node struct {
@@ -42,6 +43,7 @@ type Node struct {
 	routerChecked   bool
 	routerClosed    bool
 	router          *gptrouter.Server
+	roomCeilings    map[string]int
 	BinDir          string
 	GuardianSocket  string
 	ReadyFile       string
@@ -228,7 +230,12 @@ func (node *Node) recover() error {
 		}
 		CleanupOrphan(record)
 		result := model.Result{TurnID: turnID, SessionEpoch: record.SessionEpoch, Phase: model.Interrupted,
-			Reason: "node_crashed", InputEvidence: "Unknown", StepIndex: -1}
+			Reason: "node_crashed", InputEvidence: "Unknown", StepIndex: -1, SessionUpdates: record.SessionUpdates}
+		for _, update := range record.SessionUpdates {
+			if update.ID != "" && !update.Clear {
+				result.SessionID = update.ID
+			}
+		}
 		result.Health.Interrupted = true
 		if err := node.saveResult(result); err != nil {
 			return err
@@ -252,6 +259,7 @@ func (node *Node) fail(err error) {
 }
 
 func (node *Node) Inventory() model.NodeHello {
+	routerAvailable := node.gptRouter() != nil
 	node.mu.Lock()
 	defer node.mu.Unlock()
 	inventory := model.NodeHello{RunEpoch: node.RunEpoch, Caps: []string{model.HealthRequestV1},
@@ -264,7 +272,9 @@ func (node *Node) Inventory() model.NodeHello {
 		inventory.TargetVersion = ""
 	}
 	inventory.UpgradeOperationID = node.upgrade.Request.OperationID
-	inventory.Caps = append(inventory.Caps, model.GPTRouterV1)
+	if routerAvailable {
+		inventory.Caps = append(inventory.Caps, model.GPTRouterV1, model.CodexSessionPoolV1)
+	}
 	if node.BinDir != "" {
 		inventory.Caps = append(inventory.Caps, model.UpgradeV1)
 	}
@@ -279,13 +289,6 @@ func (node *Node) Inventory() model.NodeHello {
 
 func (node *Node) Start(ctx context.Context, start model.Start) error {
 	start.RouterBaseURL, start.RouterToken = "", ""
-	if start.Agent.Node == node.Name && start.Agent.Runner == "codex" &&
-		(start.Agent.Provider == "" || start.Agent.Provider == "auto") {
-		if router := node.gptRouter(); router != nil {
-			router.RegisterTurn(start.TurnID, start.Agent.RoomID, start.Agent.RoleID)
-			start.RouterBaseURL, start.RouterToken = router.BaseURL(start.TurnID), router.Token()
-		}
-	}
 	node.mu.Lock()
 	defer node.mu.Unlock()
 	if start.Agent.Node != node.Name || start.TurnID == "" || start.SessionEpoch != start.Agent.SessionEpoch {
@@ -320,7 +323,7 @@ func (node *Node) Start(ctx context.Context, start model.Start) error {
 				onHealth(snapshots)
 			}
 		}
-		result := executor.Run(runContext, start, func(pid, pgid int) error {
+		onPID := func(pid, pgid int) error {
 			actualGroup, started, err := ProcessIdentity(pid)
 			if err != nil {
 				return err
@@ -330,18 +333,27 @@ func (node *Node) Start(ctx context.Context, start model.Start) error {
 			}
 			node.mu.Lock()
 			defer node.mu.Unlock()
+			record := node.records[start.TurnID]
 			record.PID, record.PGID, record.StartTime, record.State = pid, pgid, started, "running"
 			return node.appendRecord(record)
-		})
+		}
+		var router *gptrouter.Server
+		if start.Agent.Runner == "codex" && (start.Agent.Provider == "" || start.Agent.Provider == "auto") {
+			router = node.gptRouter()
+		}
+		var result model.Result
+		if router != nil {
+			result = node.runRoutedCodex(runContext, start, executor, router, onPID)
+		} else {
+			if start.Guide != "" {
+				start.Prompt = start.Guide + "\n\n" + start.Prompt
+			}
+			result = executor.Run(runContext, start, onPID)
+		}
 		node.mu.Lock()
 		err := node.saveResult(result)
 		delete(node.running, start.TurnID)
 		node.mu.Unlock()
-		if start.RouterBaseURL != "" {
-			if router := node.gptRouter(); router != nil {
-				router.ReleaseTurn(start.TurnID)
-			}
-		}
 		if err != nil {
 			node.fail(err)
 		}

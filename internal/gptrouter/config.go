@@ -28,7 +28,6 @@ type Config struct {
 	MaxInFlight      int
 	FirstByteTimeout time.Duration
 	Cooldown         time.Duration
-	StickyCooldown   time.Duration
 	RampCleanCount   int
 	Primary          Upstream                                                                         `json:"-"`
 	Fallback         Upstream                                                                         `json:"-"`
@@ -46,17 +45,13 @@ func (config Config) normalized() (Config, error) {
 	if config.Cooldown == 0 {
 		config.Cooldown = 120 * time.Second
 	}
-	if config.StickyCooldown == 0 {
-		config.StickyCooldown = 3 * time.Minute
-	}
 	if config.RampCleanCount == 0 {
 		config.RampCleanCount = 3
 	}
-	if config.MaxInFlight < 1 || config.FirstByteTimeout < 0 || config.Cooldown < 0 || config.StickyCooldown < 0 || config.RampCleanCount < 1 {
+	if config.MaxInFlight < 1 || config.FirstByteTimeout < 0 || config.Cooldown < 0 || config.RampCleanCount < 1 {
 		return Config{}, errors.New("invalid GPT router limits")
 	}
 	config.Cooldown = min(config.Cooldown, 15*time.Minute)
-	config.StickyCooldown = min(config.StickyCooldown, 12*time.Minute)
 	if config.Now == nil {
 		config.Now = time.Now
 	}
@@ -118,7 +113,6 @@ func LoadFromCodexConfig(codexConfigPath string) (Config, error) {
 			MaxInFlight      int    `toml:"max_inflight"`
 			FirstByteTimeout string `toml:"first_byte_timeout"`
 			Cooldown         string `toml:"cooldown"`
-			StickyCooldown   string `toml:"sticky_cooldown"`
 			RampCleanCount   int    `toml:"ramp_clean_count"`
 		} `toml:"a2a_gpt_router"`
 	}
@@ -137,7 +131,6 @@ func LoadFromCodexConfig(codexConfigPath string) (Config, error) {
 	}{
 		{document.Router.FirstByteTimeout, &config.FirstByteTimeout},
 		{document.Router.Cooldown, &config.Cooldown},
-		{document.Router.StickyCooldown, &config.StickyCooldown},
 	} {
 		if duration.text != "" {
 			*duration.target, err = time.ParseDuration(duration.text)

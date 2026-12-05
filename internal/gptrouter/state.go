@@ -36,20 +36,34 @@ type RouterStatus struct {
 	LastEvent        string    `json:"last_event"`
 }
 
+type TurnBinding struct {
+	Provider string
+	Model    string
+	Primary  bool
+	Reason   string
+}
+
 type admission struct {
-	primary    bool
-	probe      bool
-	generation uint64
-	reason     string
-	turnID     string
-	roomID     string
-	roleID     string
-	returning  *stickyEntry
+	primary       bool
+	probe         bool
+	generation    uint64
+	reason        string
+	turnID        string
+	roomID        string
+	roleID        string
+	abortFailover bool
+	unknown       bool
 }
 
 type turnMeta struct {
-	roomID string
-	roleID string
+	roomID         string
+	roleID         string
+	primary        bool
+	probe          bool
+	reason         string
+	failover       bool
+	failoverReason string
+	onFailover     func()
 }
 
 type roomLimit struct {
@@ -59,13 +73,6 @@ type roomLimit struct {
 	peakWorkers   int
 	inFlight      int
 	lastTripGen   uint64
-}
-
-type stickyEntry struct {
-	until     time.Time
-	attempts  int
-	lastUsed  time.Time
-	returning bool
 }
 
 type controller struct {
@@ -79,7 +86,6 @@ type controller struct {
 	queueEvents      []time.Time
 	httpEvents       []time.Time
 	timeoutEvents    []time.Time
-	stickyFerry      map[string]*stickyEntry
 	turns            map[string]turnMeta
 	rooms            map[string]*roomLimit
 }
@@ -87,16 +93,65 @@ type controller struct {
 func newController(config Config) *controller {
 	return &controller{config: config, status: RouterStatus{
 		State: "closed", MaxInFlight: config.MaxInFlight, EffectiveLimit: config.MaxInFlight,
-	}, stickyFerry: make(map[string]*stickyEntry), turns: make(map[string]turnMeta), rooms: make(map[string]*roomLimit)}
+	}, turns: make(map[string]turnMeta), rooms: make(map[string]*roomLimit)}
 }
 
-func (control *controller) registerTurn(turnID, roomID, roleID string) {
-	if turnID == "" || roomID == "" {
-		return
+func (control *controller) binding(meta turnMeta) TurnBinding {
+	upstream := control.config.Fallback
+	if meta.primary {
+		upstream = control.config.Primary
 	}
+	return TurnBinding{Provider: upstream.Provider, Model: upstream.Model, Primary: meta.primary, Reason: meta.reason}
+}
+
+func (control *controller) assignTurn(turnID, roomID, roleID string, forceFerry bool, onFailover func()) TurnBinding {
 	control.mu.Lock()
-	control.turns[turnID] = turnMeta{roomID: roomID, roleID: roleID}
-	control.mu.Unlock()
+	defer control.mu.Unlock()
+	previous, exists := control.turns[turnID]
+	if exists {
+		return control.binding(previous)
+	}
+	meta := turnMeta{roomID: roomID, roleID: roleID, reason: "failover"}
+	room := control.roomState(roomID)
+	if !forceFerry {
+		bound := 0
+		for _, other := range control.turns {
+			if other.primary && !other.failover {
+				bound++
+			}
+		}
+		meta.primary, meta.probe, meta.reason = control.choosePrimary(max(bound, control.status.InFlightModelHub), control.roomCanAdmit(roomID, roleID))
+		if meta.primary {
+			meta.onFailover = onFailover
+			if room != nil {
+				room.modelHubRoles[roleID] = true
+				room.peakWorkers = max(room.peakWorkers, len(room.modelHubRoles))
+			}
+		}
+	}
+	control.turns[turnID] = meta
+	return control.binding(meta)
+}
+
+func (control *controller) choosePrimary(bound int, roomAvailable bool) (primary, probe bool, reason string) {
+	status := &control.status
+	reason = "overflow"
+	if !roomAvailable {
+		reason = "room_ceiling"
+	} else if status.State == "open" {
+		if control.config.Now().Before(status.CooldownUntil) {
+			reason = "breaker_open"
+		} else if bound < status.MaxInFlight {
+			status.State, status.LastEvent = "half_open", "half_open_probe"
+			primary, probe, reason = true, true, "half_open_probe"
+		}
+	} else if status.State == "closed" && bound < status.EffectiveLimit {
+		primary, reason = true, "primary"
+	}
+	if !primary && reason == "overflow" {
+		status.TotalOverflow++
+	}
+	return
 }
 
 func (control *controller) roomState(roomID string) *roomLimit {
@@ -111,32 +166,19 @@ func (control *controller) roomState(roomID string) *roomLimit {
 	return state
 }
 
-func (control *controller) roomCanAdmit(room *roomLimit, roleID string) bool {
+func (control *controller) roomCanAdmit(roomID, roleID string) bool {
+	room := control.roomState(roomID)
 	if room == nil || !room.limited {
 		return true
 	}
-	if room.ceiling <= 0 || room.inFlight >= room.ceiling {
-		return false
-	}
-	if roleID != "" && !room.modelHubRoles[roleID] && len(room.modelHubRoles) >= room.ceiling {
-		return false
-	}
-	return true
-}
-
-func (control *controller) markRoomAdmit(room *roomLimit, roleID string) {
-	if room == nil {
-		return
-	}
-	room.inFlight++
-	if roleID != "" {
-		room.modelHubRoles[roleID] = true
-		if len(room.modelHubRoles) > room.peakWorkers {
-			room.peakWorkers = len(room.modelHubRoles)
+	roomBound := 0
+	for _, meta := range control.turns {
+		if meta.roomID == roomID && meta.primary && !meta.failover {
+			roomBound++
 		}
-	} else if room.inFlight > room.peakWorkers {
-		room.peakWorkers = room.inFlight
 	}
+	return room.ceiling > max(roomBound, room.inFlight) &&
+		(room.modelHubRoles[roleID] || len(room.modelHubRoles) < room.ceiling)
 }
 
 func (control *controller) decrementRoomCeiling(roomID string) {
@@ -147,15 +189,34 @@ func (control *controller) decrementRoomCeiling(roomID string) {
 	room.lastTripGen = control.generation
 	current := room.ceiling
 	if !room.limited {
-		current = max(room.peakWorkers, len(room.modelHubRoles), room.inFlight, 1)
-		if current > control.status.MaxInFlight {
-			current = control.status.MaxInFlight
-		}
+		current = min(max(room.peakWorkers, len(room.modelHubRoles), room.inFlight, 1), control.status.MaxInFlight)
 		room.limited = true
 	}
 	room.ceiling = max(0, current-1)
-	room.peakWorkers = room.ceiling
-	clear(room.modelHubRoles)
+}
+
+func (control *controller) roomCeilings() map[string]int {
+	control.mu.Lock()
+	defer control.mu.Unlock()
+	ceilings := make(map[string]int)
+	for id, room := range control.rooms {
+		if room.limited {
+			ceilings[id] = room.ceiling
+		}
+	}
+	return ceilings
+}
+
+func (control *controller) restoreRoomCeiling(roomID string, ceiling int) {
+	control.mu.Lock()
+	defer control.mu.Unlock()
+	room := control.roomState(roomID)
+	if room != nil {
+		if !room.limited || ceiling < room.ceiling {
+			room.ceiling = max(0, ceiling)
+		}
+		room.limited = true
+	}
 }
 
 func (control *controller) snapshot() RouterStatus {
@@ -165,154 +226,107 @@ func (control *controller) snapshot() RouterStatus {
 }
 
 func (control *controller) admit() admission {
-	return control.admitTurn("")
+	return control.admitTurn("", false)
 }
 
-func (control *controller) pruneSticky(now time.Time) {
-	if len(control.stickyFerry) == 0 {
-		return
-	}
-	for id, entry := range control.stickyFerry {
-		if !entry.returning && now.Sub(entry.lastUsed) > 6*time.Hour {
-			delete(control.stickyFerry, id)
+func (control *controller) removeInactiveRole(meta turnMeta) {
+	for _, other := range control.turns {
+		if other.roomID == meta.roomID && other.roleID == meta.roleID && other.primary && !other.failover {
+			return
 		}
+	}
+	if room := control.rooms[meta.roomID]; room != nil {
+		delete(room.modelHubRoles, meta.roleID)
 	}
 }
 
 func (control *controller) releaseTurn(turnID string) {
-	if turnID == "" {
-		return
-	}
-	control.mu.Lock()
-	meta, ok := control.turns[turnID]
-	delete(control.turns, turnID)
-	delete(control.stickyFerry, turnID)
-	if ok && meta.roomID != "" && meta.roleID != "" {
-		stillActive := false
-		for _, other := range control.turns {
-			if other.roomID == meta.roomID && other.roleID == meta.roleID {
-				stillActive = true
-				break
-			}
-		}
-		if !stillActive {
-			if room := control.rooms[meta.roomID]; room != nil {
-				delete(room.modelHubRoles, meta.roleID)
-			}
-		}
-	}
-	control.mu.Unlock()
-}
-
-func (control *controller) admitTurn(turnID string) admission {
 	control.mu.Lock()
 	defer control.mu.Unlock()
-	now := control.config.Now()
-	control.pruneSticky(now)
-	status := &control.status
-	meta := control.turns[turnID]
-	room := control.roomState(meta.roomID)
-	result := admission{reason: "overflow", generation: control.generation, turnID: turnID, roomID: meta.roomID, roleID: meta.roleID}
-	if room != nil && room.limited && room.ceiling == 0 {
-		status.InFlightFerry++
-		result.reason = "room_ceiling"
-		if turnID != "" {
-			if entry := control.stickyFerry[turnID]; entry != nil {
-				entry.lastUsed = now
-			} else {
-				control.stickyFerry[turnID] = &stickyEntry{until: now.Add(control.config.StickyCooldown), lastUsed: now}
-			}
+	meta, exists := control.turns[turnID]
+	delete(control.turns, turnID)
+	if exists {
+		control.removeInactiveRole(meta)
+		if meta.probe && control.status.State == "half_open" {
+			control.status.State = "open"
+			control.status.CooldownUntil = control.config.Now()
 		}
+	}
+}
+
+func (control *controller) admitTurn(turnID string, compact bool) admission {
+	control.mu.Lock()
+	defer control.mu.Unlock()
+	meta, exists := control.turns[turnID]
+	result := admission{generation: control.generation, turnID: turnID, roomID: meta.roomID, roleID: meta.roleID}
+	if !exists && turnID != "" {
+		result.unknown = true
 		return result
 	}
-	if turnID != "" {
-		if entry, latched := control.stickyFerry[turnID]; latched {
-			entry.lastUsed = now
-			if now.Before(entry.until) || entry.returning || status.State != "closed" ||
-				status.InFlightModelHub >= status.EffectiveLimit || !control.roomCanAdmit(room, meta.roleID) {
-				status.InFlightFerry++
-				if !control.roomCanAdmit(room, meta.roleID) {
-					result.reason = "room_ceiling"
-				} else {
-					result.reason = "sticky_ferry"
-				}
+	room := control.roomState(meta.roomID)
+	if exists {
+		result.primary, result.probe, result.reason = meta.primary, meta.probe, meta.reason
+		if meta.primary {
+			if compact {
+				result.abortFailover, result.reason = true, "compact"
 				return result
 			}
-			// Give each return its own identity so a late completion cannot release a newer attempt.
-			returning := *entry
-			returning.returning = true
-			control.stickyFerry[turnID] = &returning
-			result.primary, result.reason, result.turnID, result.returning = true, "primary_return", turnID, &returning
-			status.InFlightModelHub++
-			status.TotalPrimary++
-			control.markRoomAdmit(room, meta.roleID)
-			return result
+			exceedsCeiling := false
+			if room != nil && room.limited {
+				rank := 0
+				for id, other := range control.turns {
+					if other.roomID == meta.roomID && other.primary && !other.failover && id <= turnID {
+						rank++
+					}
+				}
+				exceedsCeiling = rank > room.ceiling
+			}
+			if meta.failover || control.status.State == "open" || exceedsCeiling {
+				result.abortFailover = true
+				result.reason = "congestion"
+				return result
+			}
 		}
-	}
-	if !control.roomCanAdmit(room, meta.roleID) {
-		result.reason = "room_ceiling"
-	} else if status.State == "open" {
-		if now.Before(status.CooldownUntil) {
-			result.reason = "breaker_open"
-		} else if status.InFlightModelHub < status.MaxInFlight {
-			status.State = "half_open"
-			status.LastEvent = "half_open_probe"
-			result.primary, result.probe, result.reason = true, true, "half_open_probe"
-		}
-	} else if status.State == "closed" && status.InFlightModelHub < status.EffectiveLimit {
-		result.primary, result.reason = true, "primary"
+	} else {
+		result.primary, result.probe, result.reason = control.choosePrimary(control.status.InFlightModelHub, true)
 	}
 	if result.primary {
-		status.InFlightModelHub++
-		status.TotalPrimary++
-		control.markRoomAdmit(room, meta.roleID)
+		control.status.InFlightModelHub++
+		control.status.TotalPrimary++
+		if room != nil {
+			room.inFlight++
+		}
 	} else {
-		status.InFlightFerry++
-		if result.reason == "overflow" {
-			status.TotalOverflow++
-		}
-		if turnID != "" {
-			control.stickyFerry[turnID] = &stickyEntry{until: now.Add(control.config.StickyCooldown), lastUsed: now}
-		}
+		control.status.InFlightFerry++
 	}
 	return result
 }
 
-func (control *controller) directFallback(reason string) admission {
+func (control *controller) triggerFailover(turnID, reason string) bool {
 	control.mu.Lock()
-	defer control.mu.Unlock()
-	control.status.InFlightFerry++
-	return admission{reason: reason}
-}
-
-func (control *controller) failover(turnID ...string) admission {
-	control.mu.Lock()
-	defer control.mu.Unlock()
-	now := control.config.Now()
-	control.status.InFlightFerry++
+	meta, exists := control.turns[turnID]
+	if !exists || !meta.primary || meta.failover {
+		control.mu.Unlock()
+		return false
+	}
+	meta.failover = true
+	meta.failoverReason = reason
+	control.turns[turnID] = meta
 	control.status.TotalFailover++
-	if len(turnID) > 0 && turnID[0] != "" {
-		if meta, ok := control.turns[turnID[0]]; ok && meta.roomID != "" && meta.roleID != "" {
-			if room := control.rooms[meta.roomID]; room != nil {
-				delete(room.modelHubRoles, meta.roleID)
-			}
-		}
-		if entry := control.stickyFerry[turnID[0]]; entry == nil {
-			control.stickyFerry[turnID[0]] = &stickyEntry{until: now.Add(control.config.StickyCooldown), lastUsed: now}
-		} else if entry.returning {
-			control.backoffSticky(entry, now)
-		}
+	control.removeInactiveRole(meta)
+	callback := meta.onFailover
+	control.mu.Unlock()
+	if callback != nil {
+		callback()
 	}
-	return admission{reason: "failover"}
+	return true
 }
 
-func (control *controller) backoffSticky(entry *stickyEntry, now time.Time) {
-	entry.attempts = min(entry.attempts+1, 32)
-	delay := control.config.StickyCooldown
-	for count := 0; count < entry.attempts && delay < 12*time.Minute; count++ {
-		delay = min(delay*2, 12*time.Minute)
-	}
-	entry.until, entry.lastUsed, entry.returning = now.Add(delay), now, false
+func (control *controller) takeFailover(turnID string) (bool, string) {
+	control.mu.Lock()
+	defer control.mu.Unlock()
+	meta := control.turns[turnID]
+	return meta.failover, meta.failoverReason
 }
 
 func recent(events []time.Time, now time.Time, window time.Duration, add bool, capCount int) []time.Time {
@@ -357,18 +371,6 @@ func (control *controller) finish(ticket admission, ok bool, tags MetricTags) {
 		}
 	}
 	now := control.config.Now()
-	if ticket.returning != nil && control.stickyFerry[ticket.turnID] == ticket.returning && ticket.returning.returning {
-		switch {
-		case tags.Cancelled:
-			// Cancellation is not evidence of primary failure.
-			ticket.returning.returning = false
-		case ok:
-			delete(control.stickyFerry, ticket.turnID)
-		default:
-			// A subsequent failover sees returning=false and cannot back off twice.
-			control.backoffSticky(ticket.returning, now)
-		}
-	}
 	if tags.Cancelled {
 		if ticket.probe && control.status.State == "half_open" {
 			control.status.State = "open"
@@ -408,6 +410,10 @@ func (control *controller) finish(ticket admission, ok bool, tags MetricTags) {
 	}
 	if ticket.probe && control.status.State == "half_open" {
 		control.status.State, control.status.EffectiveLimit = "closed", 1
+		if meta, exists := control.turns[ticket.turnID]; exists {
+			meta.probe = false
+			control.turns[ticket.turnID] = meta
+		}
 		control.status.CooldownUntil = time.Time{}
 		control.status.LastEvent = "probe_succeeded"
 		control.reTripCount, control.consecutiveClean = 0, 0

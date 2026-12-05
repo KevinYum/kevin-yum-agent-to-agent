@@ -79,8 +79,20 @@ func (server *Server) Status() RouterStatus {
 	return server.control.snapshot()
 }
 
-func (server *Server) RegisterTurn(turnID, roomID, roleID string) {
-	server.control.registerTurn(turnID, roomID, roleID)
+func (server *Server) AssignTurn(turnID, roomID, roleID string, forceFerry bool, onFailover func()) TurnBinding {
+	return server.control.assignTurn(turnID, roomID, roleID, forceFerry, onFailover)
+}
+
+func (server *Server) TakeFailover(turnID string) (bool, string) {
+	return server.control.takeFailover(turnID)
+}
+
+func (server *Server) RoomCeilings() map[string]int {
+	return server.control.roomCeilings()
+}
+
+func (server *Server) RestoreRoomCeiling(roomID string, ceiling int) {
+	server.control.restoreRoomCeiling(roomID, ceiling)
 }
 
 func (server *Server) ReleaseTurn(turnID string) {
@@ -140,14 +152,20 @@ func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 	if request.Context().Err() != nil {
 		return
 	}
-	if path := parts[3]; path == "responses/compact" || strings.HasSuffix(path, "/compact") {
-		server.attempt(writer, request, turnID, path, payload, server.control.directFallback("compact_fallback"))
+	ticket := server.control.admitTurn(turnID, strings.HasSuffix(parts[3], "/compact"))
+	if ticket.unknown {
+		http.Error(writer, "GPT route is no longer active", http.StatusGone)
 		return
 	}
-	ticket := server.control.admitTurn(turnID)
+	if ticket.abortFailover {
+		server.control.triggerFailover(turnID, ticket.reason)
+		http.Error(writer, "GPT session handoff required", http.StatusServiceUnavailable)
+		return
+	}
 	retry := server.attempt(writer, request, turnID, parts[3], payload, ticket)
 	if retry && request.Context().Err() == nil {
-		server.attempt(writer, request, turnID, parts[3], payload, server.control.failover(turnID))
+		server.control.triggerFailover(turnID, "congestion")
+		http.Error(writer, "GPT session handoff required", http.StatusServiceUnavailable)
 	}
 }
 
@@ -213,13 +231,6 @@ func (server *Server) attempt(writer http.ResponseWriter, incoming *http.Request
 	tags.StatusCode = response.StatusCode
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		errorBody, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-		if ticket.primary && isCrossProviderHistoryMismatch(response.StatusCode, errorBody) {
-			tags.Cancelled = true
-			slog.Warn("GPT primary rejected cross-provider encrypted history; failing over to ferry",
-				"provider", upstream.Provider, "status", response.StatusCode,
-				"body_snippet", string(errorBody[:min(len(errorBody), 256)]))
-			return incoming.Context().Err() == nil
-		}
 		tags.HTTP = true
 		mergeTags(&tags, classifyErrorText(response.StatusCode, errorBody))
 		slog.Warn("GPT upstream rejected request", "provider", upstream.Provider, "status", response.StatusCode,

@@ -53,7 +53,6 @@ x-actor = "ROUTER_TEST_ACTOR"
 				t.Fatal(err)
 			}
 			if config.MaxInFlight != 5 || config.FirstByteTimeout != 25*time.Second || config.Cooldown != 120*time.Second ||
-				config.StickyCooldown != 3*time.Minute ||
 				config.RampCleanCount != 3 || config.Primary.Model != "gpt-6-astra" || config.Fallback.Model != "ferry-gpt-6-astra-ap" ||
 				config.Primary.Headers.Get("Authorization") != "Bearer fixture-credential" ||
 				config.Fallback.Headers.Get("X-Actor") != "fixture-actor" {
@@ -93,7 +92,7 @@ env_key = "NOT_DEFINED_ROUTER_TEST"
 
 func TestInvalidLimitsAndURLs(t *testing.T) {
 	for _, config := range []Config{
-		{MaxInFlight: -1}, {FirstByteTimeout: -1}, {Cooldown: -1}, {StickyCooldown: -1}, {RampCleanCount: -1},
+		{MaxInFlight: -1}, {FirstByteTimeout: -1}, {Cooldown: -1}, {RampCleanCount: -1},
 		{Primary: Upstream{BaseURL: "file:///tmp/token"}},
 		{Primary: Upstream{BaseURL: "http://credential@upstream.invalid/v1"}},
 	} {
@@ -121,10 +120,10 @@ sticky_cooldown = "80ms"
 ramp_clean_count = 4
 `))
 	if err != nil || config.MaxInFlight != 2 || config.FirstByteTimeout != 3*time.Second ||
-		config.Cooldown != time.Minute || config.StickyCooldown != 80*time.Millisecond || config.RampCleanCount != 4 {
+		config.Cooldown != time.Minute || config.RampCleanCount != 4 {
 		t.Fatal("router tuning not loaded", err)
 	}
-	for _, tuning := range []string{`first_byte_timeout = "broken"`, `cooldown = "-1s"`, `sticky_cooldown = "-1s"`, `sticky_cooldown = "broken"`, `max_inflight = -1`} {
+	for _, tuning := range []string{`first_byte_timeout = "broken"`, `cooldown = "-1s"`, `max_inflight = -1`} {
 		if _, err := LoadFromCodexConfig(writeConfig(t, base+"\n[a2a_gpt_router]\n"+tuning)); err == nil {
 			t.Fatal("invalid router tuning accepted")
 		}

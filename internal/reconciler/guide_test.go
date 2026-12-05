@@ -93,10 +93,14 @@ func TestGuideHashRefreshAndCodexRoles(t *testing.T) {
 				h := newWorkflowHarness(t, model.WorkflowSpec{Nodes: []model.WorkflowNode{{ID: "step", Role: "worker-coder"}}})
 				h.write(func(tx *store.Tx) error {
 					kind := "worker"
+					provider := ""
+					if runner == "codex" {
+						provider = "ark_lujq"
+					}
 					if role == "coordinator" {
 						kind = "coordinator"
 					}
-					return tx.PutAgent(model.Agent{RoomID: "room", RoleID: role, RoleType: kind, Node: "mac", Runner: runner,
+					return tx.PutAgent(model.Agent{RoomID: "room", RoleID: role, RoleType: kind, Node: "mac", Runner: runner, Provider: provider,
 						SessionID: "existing-session", Enabled: true, Workdir: "/isolated/" + role})
 				})
 				key := "guide_hash:room:" + role
@@ -221,6 +225,7 @@ func TestGuideRefreshSurvivesDeliveryRetry(t *testing.T) {
 				h.write(func(tx *store.Tx) error {
 					agent, _ := tx.Agent("room", "coordinator")
 					agent.SessionID = "resumed"
+					agent.Provider = "ark_lujq"
 					if err := tx.PutAgent(agent); err != nil {
 						return err
 					}

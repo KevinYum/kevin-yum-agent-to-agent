@@ -47,6 +47,7 @@ func TestHealthBufferAckRacesRetentionAndReconnect(t *testing.T) {
 }
 
 func TestNodeEpochChangesOnlyOnProcessStart(t *testing.T) {
+	t.Setenv("CODEX_HOME", t.TempDir())
 	first, err := Open("mac", t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -57,7 +58,7 @@ func TestNodeEpochChangesOnlyOnProcessStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	if a.RunEpoch == "" || a.RunEpoch != b.RunEpoch || a.RunEpoch == second.Inventory().RunEpoch ||
-		len(a.Caps) != 2 || a.Caps[0] != model.HealthRequestV1 || a.Caps[1] != model.GPTRouterV1 {
+		len(a.Caps) != 1 || a.Caps[0] != model.HealthRequestV1 {
 		t.Fatal("invalid process identity or capabilities", a, b)
 	}
 }

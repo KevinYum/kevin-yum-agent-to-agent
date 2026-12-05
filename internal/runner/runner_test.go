@@ -404,7 +404,7 @@ printf '%s\n' 'earlier diagnostic' '` + strings.Repeat("错", 260) + `' '' '  ' 
 }
 
 func TestExpiredResumeClearsSessionWithoutRetry(t *testing.T) {
-	for _, marker := range []string{"SESSION NOT FOUND", "Conversation Not Found", "thread not found", "Invalid Session", "unknown session"} {
+	for _, marker := range []string{"SESSION NOT FOUND", "Conversation Not Found", "thread not found", "Invalid Session", "unknown session", "Encrypted content could not be decrypted"} {
 		for _, output := range []string{"stdout", "stderr"} {
 			t.Run(marker+"/"+output, func(t *testing.T) {
 				body := `printf '%s\n' '{"type":"error","message":"` + marker + `"}'`
@@ -420,6 +420,79 @@ func TestExpiredResumeClearsSessionWithoutRetry(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+func TestCodexMainThreadSessionAndProgress(t *testing.T) {
+	for _, session := range []string{"", "resumed"} {
+		var observed []string
+		progressCalls := 0
+		executor := Runner{Executables: map[string]string{"codex": script(t, `
+printf '%s\n' '{"thread_id":"fallback"}'
+printf '%s\n' '{"type":"thread.started","thread_id":"main"}'
+printf '%s\n' '{"type":"item.started","thread_id":"nested","item":{"type":"command_execution"}}'
+printf '%s\n' '{"type":"thread.started","thread_id":"nested","parent_thread_id":"main"}'
+printf '%s\n' '{"type":"item.completed","thread_id":"nested","item":{"type":"agent_message","text":"done"}}'
+printf '%s\n' '{"type":"turn.completed","thread_id":"nested"}'
+`)}, OnSession: func(id string) { observed = append(observed, id) }, OnProgress: func() { progressCalls++ }}
+		result := executor.Run(context.Background(), model.Start{Agent: model.Agent{Runner: "codex", SessionID: session}}, nil)
+		if result.SessionID != "main" || len(observed) != 1 || observed[0] != "main" || !result.MadeProgress || progressCalls != 1 {
+			t.Fatal(result, observed)
+		}
+	}
+	for _, test := range []struct {
+		event, session string
+		progress       bool
+	}{
+		{`{"thread_id":"fallback"}`, "fallback", false},
+		{`{"type":"item.started","thread_id":"child","item":{"type":"user_message"}}`, "", false},
+		{`{"type":"item.started"}`, "", false},
+		{`{"type":"item.completed","item":{}}`, "", false},
+		{`{"type":"item.completed","item":{"type":"command_execution"}}`, "", true},
+		{`{"type":"turn.completed"}`, "", true},
+		{`{"type":"result","result":{"text":"output"}}`, "", true},
+	} {
+		progressCalls := 0
+		executor := Runner{Executables: map[string]string{"codex": script(t, "printf '%s\\n' '"+test.event+"'")},
+			OnProgress: func() { progressCalls++ }}
+		result := executor.Run(context.Background(), model.Start{Agent: model.Agent{Runner: "codex"}}, nil)
+		if result.SessionID != test.session || result.MadeProgress != test.progress || (progressCalls == 1) != test.progress {
+			t.Fatal(test, result)
+		}
+	}
+}
+
+func TestCodexCallbacksFinishAfterReaderDrainTimeout(t *testing.T) {
+	var sessions []string
+	progressCalls := 0
+	executor := Runner{Grace: time.Millisecond, Executables: map[string]string{"codex": script(t, `
+printf '%s\n' '{"type":"thread.started","thread_id":"main"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+`)}, OnSession: func(sessionID string) {
+		time.Sleep(300 * time.Millisecond)
+		sessions = append(sessions, sessionID)
+	}, OnProgress: func() { progressCalls++ }}
+	result := executor.Run(context.Background(), model.Start{Agent: model.Agent{Runner: "codex"}}, nil)
+	if result.Phase != model.Succeeded || result.SessionID != "main" || !result.MadeProgress || result.Reply != "done" ||
+		len(sessions) != 1 || progressCalls != 1 {
+		t.Fatal("reader callbacks outlived result snapshot", result, sessions, progressCalls)
+	}
+}
+
+func TestCodexEncryptedItemClearsOnlyFailedResume(t *testing.T) {
+	if !invalidSession("Item with id 'rs_123' not found") || !invalidSession("Encrypted content could not be decrypted") {
+		t.Fatal("encrypted session markers not recognized")
+	}
+	executor := Runner{Executables: map[string]string{"codex": script(t, `
+printf '%s\n' '{"type":"thread.started","thread_id":"old"}'
+echo "Item with id 'rs_123' not found" >&2
+exit 1
+`)}}
+	for _, session := range []string{"old", ""} {
+		result := executor.Run(context.Background(), model.Start{Agent: model.Agent{Runner: "codex", SessionID: session}}, nil)
+		if !result.ClearSession || result.SessionID != "" || result.Phase != model.Failed {
+			t.Fatal(result)
 		}
 	}
 }

@@ -1,66 +1,78 @@
 # GPT 动态模型来源路由
 
-`internal/gptrouter` 是 Node 内嵌的进程级 HTTP 路由器，不是新 Hub、守护进程或飞书监听。每个 Node 进程共享一个 ModelHub 并发预算，覆盖所有接入的 Turn 及其 Codex 内部子 Agent；不同 Node 的预算独立。
+自动模式优先使用 ModelHub，拥堵时改用 Ferry。两边的加密历史不能互通，因此每个 Codex 进程从启动到退出，只使用一个上游和一个实际模型。换通道必须换进程，并使用该通道自己的会话；同一通道连续多轮仍接着原会话聊，不会每轮重新开局。
+
+`internal/gptrouter` 内嵌在 Node 中，不新增 Hub、守护进程或飞书监听。不同 Node 的并发预算独立。
 
 ## 启用与配置
 
-- Codex Turn 的 `Agent.Provider=auto`，或直接收到未指定 provider 的 Turn 时，Node 首次按需读取 `$CODEX_HOME/config.toml`（默认 `~/.codex/config.toml`）。两段 `[model_providers.model_hub]` 与 `[model_providers.ferry]` 均加载成功才启用；缺失、凭据失败或配置无效时不阻止原有节点运行，`auto` 不传给 Codex，回退到 Codex 自身默认 provider。
-- 显式 `provider=ferry` / `model_hub` 仍直连，不受自适应限流影响。既有 Agent 不会被修改；新挂载且未显式指定 `--provider` 的 Codex Worker 默认采用 `provider=auto`（`model=gpt-6-astra`），自动接入动态路由；如需固定来源可显式指定 `--provider model_hub` 或 `--provider ferry`。
-- 上游读取 `base_url`、`http_headers`、`env_http_headers`；凭据优先级为 `env_key` → `auth.env_key` / `auth.env` → `auth.token_file` / `auth.file` → `auth.command` + `auth.args` → 已配置的认证 Header。相对 token 文件路径基于 config 所在目录，支持 `~/`。命令不隐式经过 shell，超时 5s、输出上限 64KiB，错误不携带命令、输出或凭据。配置及凭据按 Node 进程首次启用时读取，轮换后须经授权重启 Node。
-- TOML 使用 `github.com/pelletier/go-toml/v2` 解析，不自行实现不完整的 TOML 子集；无 CGO、无额外运行进程。
+- Codex 的 provider 为 `auto` 或未指定时，Node 首次按需读取 `$CODEX_HOME/config.toml`，默认 `~/.codex/config.toml`。`model_hub` 和 `ferry` 都配置成功才启用，也只有这时才向 Hub 声明路由与独立会话能力。配置缺失、无效或认证加载失败时，新 Hub 按原有直连 Ferry 方式派发，保留原会话与自定义模型；旧 Hub 派发的自动模式则继续使用 Codex 自身默认配置，不向 CLI 传 `provider=auto`。
+- 显式指定 `ferry`、`model_hub`、`ark_lujq` 等来源时仍直连；agy、Claude 的会话和提示词处理不变。
+- 上游支持 `base_url`、`http_headers`、`env_http_headers`。凭据优先级为 `env_key` → `auth.env_key` / `auth.env` → `auth.token_file` / `auth.file` → `auth.command` + `auth.args` → 已配置的认证 Header。相对路径以配置文件目录为准，支持 `~/`；认证命令不经过隐式 shell，超时 5 秒、输出上限 64KiB。
+- 配置和凭据按 Node 进程首次启用时读取，轮换后须经授权重启。TOML 继续使用已有解析库，无新依赖。
 
-可在 Codex 配置中增加独立可选段（不要把真实凭据提交到仓库）：
+可选配置示例（不要提交真实凭据）：
 
 ```toml
 [a2a_gpt_router]
 max_inflight = 5
 first_byte_timeout = "25s"
 cooldown = "120s"
-sticky_cooldown = "3m"
 ramp_clean_count = 3
 ```
 
-Go `Config` 同样可以直接指定上游、参数、`Now` 时钟和 `OnMetric` 回调。零值采用默认值，负数无效；TOML 时长必须为正。全局熔断冷却上限 15 分钟，Turn 级 `StickyCooldown` 默认 3 分钟、上限 12 分钟，测试可配置更短窗口。
+零值使用默认值，负数无效；TOML 时长必须为正。原 `sticky_cooldown` 已不再使用：不会在一个仍运行的 Codex 进程里先去 Ferry、过几分钟又回 ModelHub。
 
-## 请求路径与安全
+## 会话如何续接
 
-1. 只绑定 `127.0.0.1:0`，生成进程随机 256-bit Bearer Token。每个 Turn 使用 `/t/<turn_id>/v1`；只接受带正确认证的 POST，请求体上限 32MiB，必须为 JSON 对象。
-2. Node 给 `model.Start` 注入 `RouterBaseURL` / `RouterToken`，两字段均 `json:"-"`，不进入 WS、SQLite、journal 或结果 outbox。Runner 以 `-c model_provider=a2a_gpt` 等配置覆盖 provider，将 key 仅放入 `A2A_GPT_ROUTER_KEY` 环境变量，不放命令行。resume 使用相同机制；子 Agent 继承同一地址与 Turn 关联。非路由 CLI 不继承残留的 router key。
-3. 上游请求保留 JSON 各字段（包括大整数、`store`、`previous_response_id` 与输入内容），仅重写 `model`：ModelHub 为 `gpt-6-astra`，Ferry 为 `ferry-gpt-6-astra-ap`。本地认证不会转发，使用各上游独立凭据；禁止跟随 HTTP 重定向。`responses/compact`（远程上下文压缩端点，仅 Ferry 支持）直接走 Ferry（`reason=compact_fallback`），不消耗 ModelHub 错误分母，也不把当前 Turn 锁死到 Ferry，后续正常 `/responses` 请求继续优先走 ModelHub。ModelHub 不支持的 `/responses/compact`（或 `*/compact`）端点直接走 Ferry（`reason=compact_fallback`），不计入主站失败，也不触发该 Turn 的 Ferry 粘滞锁定。
-4. 在提交下游 Headers 前，最多预读 64KiB 诊断前缀：SSE 以首个完整事件为界，非流式 JSON 以响应结束或上限为界。首字节超时覆盖连接、响应 Headers 和此前缀；开始流式转发后撤销超时，每个读取块立即 Flush，不缓存整个 SSE。超时同样约束 Ferry 的响应前缀，但 Ferry 失败不重试。
-5. ModelHub 的传输错误、429、5xx、前缀错误/排队/公平份额/限流或首字节超时，先释放主站槽位、更新状态并报告主站失败，再立即在 Ferry 重放一次。**只要 Headers 或任何字节已交给调用者，就绝不 failover**；之后发生错误仅统计，截断流中止下游连接，不能伪装正常 EOF。
-6. 这是无输出重复的传输边界，不是对任意上游业务操作的 exactly-once 承诺：超时无法证明上游未进行推理或计费。跨源切换依赖已验证的 Codex 无状态 Responses 调用（`store=false`、`previous_response_id=null`），不应把它当作任意有副作用 API 的重试网关。
+- 每个房间、每个角色保存一个会话池，按 `provider:model` 区分，例如 `model_hub:gpt-6-astra` 与 `ferry:ferry-gpt-6-astra-ap`。实际模型变化也会使用不同会话。池存入现有 `meta` 表的 `codex_sessions:<room>:<role>`，SQLite 版本保持 **8**。
+- **同通道继续工作**：准确 resume 该通道原有会话；不清空历史、不重复加入交接说明。工作指引也按各会话单独记录，只有新会话或指引版本变化才补发。
+- **换通道继续工作**：如果另一会话有更新的工作进展，而且当前会话还没接收过这段进展，提示词加入 `[会话交接]`，让 Codex 只读另一会话 JSONL 末尾的近期消息、工具调用和工具结果，再接着做。不会把 `rs_*` 等加密历史塞进另一上游请求。
+- JSONL 从 `$CODEX_HOME/sessions/*/*/*/rollout-*-<session_id>.jsonl` 查找；同名文件选最近修改的。优先使用已保存且仍存在的路径。文件找不到，或记录来自另一 Node，就跳过交接，不让这一轮因此失败；不会跨机器取文件。路由配置文件的覆盖路径不影响会话目录。
+- 只创建了会话、没有实际进展的失败尝试，不会触发回程交接。工具开始/完成、整轮完成或有回复都算进展；单纯用户输入不算。已经成功接收的交接不会重复加入。
+- 新 Hub 与具备 `codex_session_pool_v1` 能力的 Node 配合时，升级前来源不明的旧会话放在 `legacy`，只作为只读交接来源，不直接 resume。Hub 分开发送会话池和工作指引，由 Node 选好通道后决定如何续接。池数据损坏时只告警并从空池继续，不阻塞派发或结果保存。
+- **混合版本保持原有续聊体验**：只有 `gpt_router_v1` 的旧 Node 仍收到原会话编号，工作指引按旧规则放在提示词中，不下发会话池；没有路由能力的 Node 直连 Ferry，保留原会话，仅把空模型或默认 `gpt-6-astra` 替换为 Ferry 默认模型。旧 Hub 未下发会话池时，新 Node 也继续 resume 原会话，不每轮重开或重复交接。完整的跨通道会话隔离需要 Hub 与 Node 都支持新协议。
+- Codex 发出主线程的 `thread.started` 时立刻把会话编号写入 Node 日志，子线程编号不会覆盖主会话；首次有效工具活动或输出也立即记下进展。Node 意外退出后，恢复结果仍带上已捕获的会话与进展；切换途中两段会话都保留。每次尝试结束后不再接受迟到回调，已保存的更新使用独立副本。Hub 只结算一次，重复结果不会重复增加进展序号。
+- `/new` 在同一事务中清除该房间全部会话池、递增会话代次。旧轮次迟到结果不能恢复已清除的会话。删除使用精确前缀 `substr` 与数据库的字符长度，中文房间名也能正确清理，不会把 `_` 当通配符或误删其他房间。
 
-- **同任务 ModelHub 并发上限单调递减**：每个任务（`room_id`）首次在 ModelHub 触发 PTU 限流熔断后，其在该任务生命周期内的 ModelHub 最大 Worker 并发数永久 `-1`（例如原本 4 路 → 限流后最高只能回到 3 路、第 4 路留在 Ferry；再次限流 → 2 → 1 → 0，降到 0 后该任务永久留在 Ferry，绝不反弹冲回旧上限）。
-- **跨源加密推理历史 400 自动切回 Ferry**：若某会话在 Ferry 产生了带签名的 `rs_*` 加密推理项，重启或回切打到 ModelHub 收到 HTTP 400（`encrypted content` 解密失败或 `Item with id 'rs_...' not found`）时，不计入主站故障，立刻透明 failover 到 Ferry 并锁回 Ferry。
-- **保守迟滞回切（Ferry → ModelHub）**：Turn 因溢出、熔断或预吐流 failover 切到 Ferry 后，按 `turn_id` 记录冷却期限和回切失败次数。初始 3 分钟内的后续 ReAct 请求固定走 Ferry（`reason=sticky_ferry`），不随瞬时空闲抖动。
-- 仅当 Turn 冷却到期、全局熔断器为 `closed` 且 `InFlightModelHub < EffectiveLimit` 时，放行该 Turn **一条** `reason=primary_return` 请求；该请求未结算时，同 Turn 其他请求仍走 Ferry。`open` / `half_open` 不允许此回切，原有全局探针逻辑不变。
-- 回切成功清除 Turn 锁定，恢复 ModelHub 优先；回切失败（包括已吐流后失败）按 `3m → 6m → 12m` 退避，上限 12m，`finish` 后紧接的 failover 不重复加倍。主动取消只释放回切占位、不算失败；Turn 结束释放锁定。新 Turn 仍在 ModelHub 有空闲容量且未熔断时优先使用 ModelHub。
+## 请求与切换
 
-## AIMD 与熔断
+1. Node 先验证任务、排除重复启动并检查是否正在排空，再为本轮分配通道。分配同时占用本轮名额，即使两次 HTTP 请求之间暂时空闲，也不会被当成空位反复分配。重复启动不再占名额。
+2. 本地只监听 `127.0.0.1:0`，使用进程随机 Bearer Token。初次尝试与 Ferry 补跑分别使用 `<turn_id>#0`、`<turn_id>#1`，通道绑定不可改写，指标仍归到原轮次。未知或已释放的地址返回 **410**，旧进程迟到请求不能借用新进程的 Ferry 通道。只接受认证后的 POST JSON，请求体上限 32MiB。上游认证互相独立，不跟随 HTTP 重定向。
+3. 本地地址和密钥仅通过运行时参数/环境变量传给 Codex，使用 `a2a_gpt` 配置；不写入 WS、SQLite、日志或结果文件。密钥不放命令行；非路由进程不继承残留密钥。CLI 的模型参数和实际通道一致。请求只重写模型，保留其他 JSON 字段和大整数。
+4. ModelHub 在尚未向 Codex 发送响应前出现网络错误、429、5xx、fair-share、错误响应前缀或首字节超时时，路由返回 **503** 并通知 Node 停掉这个进程，**不把同一个 HTTP 请求重放到 Ferry**。Node 等它退出、保存会话后，最多另启一次 Ferry 进程，使用 Ferry 自己的会话和必要的 JSONL 交接。已成功完成或用户取消时不补跑；Ferry 再失败也不继续重试。
+5. ModelHub 不支持 `/responses/compact`（以及其他 `*/compact`）。此时同样停掉原进程，由独立的 Ferry 会话接手；这不是拥堵，不降低房间上限，也不计入 ModelHub HTTP 错误。先让 Ferry 读取原会话交接，补跑结束后再清空超长 ModelHub 会话的续聊编号与指引记录，保留 JSONL 路径和进展。下次回到 ModelHub 会开新会话，不再反复触发压缩。Ferry 会话自己的压缩请求正常转给 Ferry。
+6. 加密历史损坏导致的 HTTP **400** 原样报给 CLI，不偷偷换上游。Runner 识别 `could not be decrypted`、`Item with id 'rs_` 等错误，只清理出错的那一个会话，另一通道的历史仍在。
+7. 流开始前最多读取 64KiB 诊断前缀；首字节超时包括连接、Headers 和这段前缀。开始转发后撤销该超时，每块立即发送。已经给 Codex 发出响应后，当前 HTTP 请求绝不重放；异常截断不伪装正常结束。
 
-| 状态 / 事件 | 行为 |
+交接提示要求避免重复已完成操作，但不能承诺任意工具副作用恰好执行一次；超时也无法证明上游没有推理或计费。
+
+## 并发与拥堵恢复
+
+| 情况 | 行为 |
 | --- | --- |
-| `closed` | 主站在途数小于 `effectiveLimit` 才接入，其余立即 `overflow` 至 Ferry；初始上限 K=5 |
-| 单次拥塞 | `effectiveLimit=max(1,effectiveLimit/2)`，例如 `5→2→1`，清零干净计数 |
-| 集中拥塞 | 60s 内 3 次 queue，或 30s 内 2 次 429/503/fair_share（PTU 限流错误），或 60s 内 2 次超时/超慢（含单次 >90s 次级限流错误），进入 `open`、有效限额置 0 |
-| `open` 冷却中 | 全部直接 Ferry，reason=`breaker_open`；首轮 120s，后续失败探针重开时 240s、480s、900s，上限 15m |
-| 冷却到期 | 按请求驱动进入 `half_open`，仅一条 ModelHub 探针；并发请求 `overflow` 至 Ferry，不主动发模型探测请求 |
-| 探针失败 / 成功 | 失败重新熔断；成功 `closed`、限额 1，清零重复熔断与滚动拥塞历史 |
-| 干净恢复 | 连续 3 次主站干净完成，且距上次加量/拥塞/探针恢复至少 15s，限额仅 `+1`，直至 K |
+| 正常 | 默认最多分配 5 个 ModelHub 轮次；其余轮次从 Ferry 起步 |
+| 单次拥堵 | 全局接入额度减半，最低 1；已经分配的进程不直接换上游 |
+| 集中拥堵 | 60 秒内 3 次排队，或 30 秒内 2 次 429/503/fair-share，或 60 秒内 2 次超时/超过 90 秒的慢请求，暂停新 ModelHub 接入 |
+| 暂停期间 | 新轮次用 Ferry；原 ModelHub 轮次再次请求时停止并交接，不混用历史 |
+| 冷却结束 | 下一轮可试用一次 ModelHub；试用中其他新轮次用 Ferry，不主动发探测请求 |
+| 试用失败 | 再次冷却，按 120、240、480、900 秒递增，上限 15 分钟 |
+| 试用成功 | 恢复到全局额度 1；连续 3 次干净成功且间隔至少 15 秒才加 1，最高回到配置上限 |
 
-已发出的请求不被熔断强杀，仍占槽至结束；旧代际请求的迟到成功不能关闭新熔断或帮助加量。主动取消只释放槽位，不减半、不判为模型错误；取消的探针允许后续请求重新探测。任何时刻都不突破硬上限 K。Ferry 的结果不影响 ModelHub 状态。
+**房间自身的上限只降不升**：例如一开始有 4 路 ModelHub，触发拥堵熔断后变成 `4 → 3 → 2 → 1 → 0`。全局恢复不会突破房间已降低的额度，降到 0 的房间继续用 Ferry；新房间不继承别人的上限。减额不删除仍活跃的角色记录，超过新上限的轮次在下次请求时交接。
+
+房间上限每次变化后原子写入 Node 本地 `room-ceilings.json`；Node 重启会恢复，合并只取更低值，不能反弹。文件损坏或读取失败时告警并按空表继续；写入失败时告警，保留当前内存上限，后续指标到来时重试，不让整个 Node 退出。全局短期拥堵状态仍在内存。没有新增数据库表、迁移、全局锁或线上 CI/CD。
 
 ## 指标与生命周期
 
-- `OnMetric(turnID, provider, modelName, ok, tags, at)` 每次上游 HTTP 尝试完成恰好调用一次；主站失败 + Ferry 成功就是两条来源独立的请求结果。未完成时主动取消仍标记 `Cancelled`，不计入模型错误分母。如果成功结束事件已写给客户端，Codex 随即断开连接仍计为成功，不丢失成功样本，也不阻断并发恢复和回切 ModelHub。
-- 正常响应只检查结构化 error/status/SSE 诊断字段，不扫描正常模型输出、工具参数或工具正文；支持分块、CRLF 与多行 SSE。超过 64KiB 的诊断负载仍跳过解析，但保留 `event: response.completed` 表示的正常结束，不增大缓存。
-- HTTP 非 2xx 在原首字节超时内最多读 4096 字节错误正文，纯文本和 JSON 都可识别已确认的 fair-share、排队、限额与超时提示，429 仍计限额。日志只附来源、状态码、重试时间、请求编号和前 256 字节错误摘要；不回退时向调用方保留最多 512 字节摘要及 `Retry-After`，不再吞掉真实原因。成功请求超过 60 秒只记一次等待/总耗时提醒，不计错误、不改变回退规则；不记录请求内容或凭据。
-- 自动路由默认从 ModelHub 起步，卡片始终只按实际来源显示 `ModelHub GPT (gpt-6-astra)` 或 `Ferry-GPT (gpt-6-astra)`，不再显示策略类占位标签。
-- Node 在现有内存 health buffer 内原子累加为 `(node,run_epoch,turn_id,runner,provider,model,minute)` 累积桶，复用现有 HealthReport/ACK/重连重放及 `model_request_metrics_1m` 的 MAX 幂等合并。路由 Codex Turn 禁用 Runner 的估算请求计数，避免一条请求既按真实上游计数又按 CLI 输出计数；非路由 Codex、agy、Claude 行为不变。
-- `Server.Status()` / `Node.RouterStatus()` 提供无密钥快照：`state`、`max_inflight`、`effective_limit`、`inflight_model_hub`、`inflight_ferry`、`cooldown_until`、`total_primary`、`total_overflow`、`total_failover`、`last_event`。`total_primary` 含探针；`total_overflow` 不含 breaker-open 与失败重放，后者单列 `total_failover`。
-- Node Shutdown 取消 Turn 并等待 Runner 收尾后关闭监听。Hub 断连不关闭 Router，也不杀在途请求。所有自适应状态仅驻内存，Node 重启重新从 K 开始；本次不增加持久状态、控制接口或 schema migration，不修改 `005.sql` / `006.sql` / `007.sql`。
+- 每次真实上游 HTTP 尝试记录一条来源明确的指标；两个进程先后请求两个来源时分别计数。成功结束事件已送达后客户端断连，仍算成功。主动取消不算模型错误。
+- 仅解析错误/状态/SSE 诊断字段，不扫描正常模型回复、工具参数或工具正文；支持分块、CRLF、多行 SSE。超过 64KiB 的诊断正文跳过解析，但保留正常结束事件。
+- 非 2xx 最多读 4096 字节错误正文；日志保留来源、状态码、重试时间、请求编号和前 256 字节摘要，不记录密钥或请求正文。不切换时向 CLI 保留最多 512 字节摘要和 `Retry-After`。成功请求超过 90 秒按慢请求统计并影响额度。
+- 继续复用现有健康报告、ACK、重连重放和分钟指标合并；路由 Codex 不再由 Runner 估算请求数，避免重复计算。状态接口仍提供当前额度、在途数、拥堵恢复时间和累计请求/溢出/交接数；溢出按新轮次分配计数，交接每轮最多一次。
+- Node 退出时取消轮次、等待 CLI 收尾后关闭路由；Hub 断连不杀在途任务。上线或重启真实服务仍须另行授权。
 
 ## 离线验收
 
-`go test -race ./internal/gptrouter ./internal/node ./internal/runner ./internal/model` 覆盖固定时钟熔断/指数退避/加法恢复、Turn 级回切冷却/单请求探测/失败退避与 HTTP 来源指标、并发 K=5、首字节超时、取消、单次 fallback、流后禁止重试、分块诊断、配置认证、resume、子进程继承、运行态保密、分钟累积桶与临时 SQLite 重放。完整门禁仍为 `bash scripts/ci.sh`。测试不需要真实模型、生产数据库、Hub/Node 或飞书；配置修改不代表获准上线。
+`go test -race ./internal/gptrouter ./internal/node ./internal/runner ./internal/reconciler ./internal/model` 覆盖通道固定、压缩交接、首字节失败不重放、加密错误单会话清理、同通道 resume、跨通道进展交接、主线程识别、崩溃日志、房间上限重启持久化、旧 Node 兼容、精确 `/new` 清理和重复/迟到结果。
+
+完整门禁为 `bash scripts/ci.sh`，包括 Python 测试、Go 静态检查、全部包 race 测试和 Linux/macOS 无 CGO 构建。测试只用临时目录、临时 SQLite 和本机假上游，不调用真实模型、生产数据库、Hub/Node 或飞书。

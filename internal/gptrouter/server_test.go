@@ -57,6 +57,7 @@ func callRouter(t *testing.T, router *Server, ctx context.Context) *http.Respons
 
 func callRouterTurn(t *testing.T, router *Server, ctx context.Context, turnID string) *http.Response {
 	t.Helper()
+	router.AssignTurn(turnID, "", "", false, nil)
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, router.BaseURL(turnID)+"/responses",
 		strings.NewReader(`{"model":"ignored","store":false,"previous_response_id":null,"input":[{"content":"preserve cache"}],"number":9007199254740993}`))
 	if err != nil {
@@ -68,6 +69,15 @@ func callRouterTurn(t *testing.T, router *Server, ctx context.Context, turnID st
 		t.Fatal(err)
 	}
 	return response
+}
+
+func failoverReason(t *testing.T, router *Server, turnID string) string {
+	t.Helper()
+	triggered, reason := router.TakeFailover(turnID)
+	if triggered != (reason != "") {
+		t.Fatal("inconsistent failover reason", triggered, reason)
+	}
+	return reason
 }
 
 func drain(t *testing.T, response *http.Response) string {
@@ -145,9 +155,18 @@ func TestPreStreamFailoverAndExactMetrics(t *testing.T) {
 				}
 				success(writer, request)
 			}, func(config *Config) { config.FirstByteTimeout = 250 * time.Millisecond })
+			var cancelled atomic.Int32
+			router.AssignTurn("turn-one", "room", "worker", false, func() { cancelled.Add(1) })
 			response := callRouter(t, router, context.Background())
+			drain(t, response)
+			if response.StatusCode != 503 || fallbackCalls.Load() != 0 || cancelled.Load() != 1 || failoverReason(t, router, "turn-one") != "congestion" {
+				t.Fatal("primary request crossed providers", response.StatusCode, fallbackCalls.Load(), cancelled.Load())
+			}
+			router.ReleaseTurn("turn-one")
+			router.AssignTurn("turn-one", "room", "worker", true, nil)
+			response = callRouter(t, router, context.Background())
 			if got := drain(t, response); got != completedSSE || response.StatusCode != 200 {
-				t.Fatal("exposed failed primary response", response.StatusCode, got)
+				t.Fatal(response.StatusCode, got)
 			}
 			first, second := nextMetric(t, metrics), nextMetric(t, metrics)
 			if first.provider != "model_hub" || first.ok || second.provider != "ferry" || !second.ok ||
@@ -228,11 +247,11 @@ func TestFiveSlotsSpillAndRelease(t *testing.T) {
 		success(writer, request)
 	}, success, nil)
 	var workers sync.WaitGroup
-	for range 5 {
+	for index := range 5 {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			drain(t, callRouter(t, router, context.Background()))
+			drain(t, callRouterTurn(t, router, context.Background(), fmt.Sprintf("turn-%d", index)))
 		}()
 	}
 	for range 5 {
@@ -265,6 +284,7 @@ func TestCancellationIsNotCongestion(t *testing.T) {
 		<-request.Context().Done()
 	}, success, nil)
 	ctx, cancel := context.WithCancel(context.Background())
+	router.AssignTurn("cancelled", "", "", false, nil)
 	request, _ := http.NewRequestWithContext(ctx, "POST", router.BaseURL("cancelled")+"/responses", strings.NewReader(`{}`))
 	request.Header.Set("Authorization", "Bearer "+router.Token())
 	done := make(chan struct{})
@@ -352,6 +372,13 @@ func TestFallbackFailsOnlyOnce(t *testing.T) {
 	router, metrics := routerFixture(t, fail, fail, nil)
 	response := callRouter(t, router, context.Background())
 	drain(t, response)
+	if response.StatusCode != 503 || failoverReason(t, router, "turn-one") != "congestion" {
+		t.Fatal("primary failure did not request a session handoff")
+	}
+	router.ReleaseTurn("turn-one")
+	router.AssignTurn("turn-one", "", "", true, nil)
+	response = callRouter(t, router, context.Background())
+	drain(t, response)
 	first, second := nextMetric(t, metrics), nextMetric(t, metrics)
 	if response.StatusCode != 503 || first.ok || second.ok || second.provider != "ferry" ||
 		router.Status().TotalFailover != 1 || router.Status().InFlightFerry != 0 {
@@ -378,9 +405,15 @@ func TestHTTPErrorBodyTagsAndSummary(t *testing.T) {
 					_, _ = io.WriteString(w, test.body)
 				}
 				router, metrics := routerFixture(t, fail, fail, nil)
-				if !failover {
-					router.control.stickyFerry["turn-one"] = &stickyEntry{until: time.Now().Add(time.Hour), lastUsed: time.Now()}
+				if failover {
+					response := callRouter(t, router, context.Background())
+					drain(t, response)
+					if response.StatusCode != 503 || failoverReason(t, router, "turn-one") != "congestion" {
+						t.Fatal("primary did not request failover")
+					}
 				}
+				router.ReleaseTurn("turn-one")
+				router.AssignTurn("turn-one", "", "", true, nil)
 				response := callRouter(t, router, context.Background())
 				if body := strings.TrimSpace(drain(t, response)); body != test.body || response.StatusCode != test.status || response.Header.Get("Retry-After") != "7" {
 					t.Fatalf("upstream error lost: status=%d body=%q retry=%q", response.StatusCode, body, response.Header.Get("Retry-After"))
@@ -472,12 +505,14 @@ func TestHTTPErrorBodyReadUsesFirstByteTimeout(t *testing.T) {
 	}, success, func(config *Config) { config.FirstByteTimeout = 50 * time.Millisecond })
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if body := drain(t, callRouter(t, router, ctx)); body != completedSSE {
-		t.Fatal(body)
+	response := callRouter(t, router, ctx)
+	drain(t, response)
+	if response.StatusCode != 503 || failoverReason(t, router, "turn-one") != "congestion" {
+		t.Fatal(response.StatusCode)
 	}
-	first, second := nextMetric(t, metrics), nextMetric(t, metrics)
-	if first.ok || !first.tags.FairShare || !first.tags.HTTP || !second.ok || second.tags.Reason != "failover" {
-		t.Fatal(first, second)
+	first := nextMetric(t, metrics)
+	if first.ok || !first.tags.FairShare || !first.tags.HTTP {
+		t.Fatal(first)
 	}
 }
 
@@ -546,7 +581,7 @@ func TestBreakerProbeAndRampOverHTTP(t *testing.T) {
 	for i := range 2 {
 		drain(t, callRouterTurn(t, router, context.Background(), fmt.Sprintf("trip-%d", i)))
 		nextMetric(t, metrics)
-		nextMetric(t, metrics)
+		router.ReleaseTurn(fmt.Sprintf("trip-%d", i))
 	}
 	drain(t, callRouterTurn(t, router, context.Background(), "open-turn"))
 	if value := nextMetric(t, metrics); value.tags.Reason != "breaker_open" || value.provider != "ferry" {
@@ -555,9 +590,8 @@ func TestBreakerProbeAndRampOverHTTP(t *testing.T) {
 	clock.Add(120)
 	failing.Store(false)
 	probing.Store(true)
-	// The Turn cooldown and open breaker still prevent a return to ModelHub.
 	drain(t, callRouterTurn(t, router, context.Background(), "open-turn"))
-	if value := nextMetric(t, metrics); value.tags.Reason != "sticky_ferry" || value.provider != "ferry" {
+	if value := nextMetric(t, metrics); value.tags.Reason != "breaker_open" || value.provider != "ferry" {
 		t.Fatal(value)
 	}
 	done := make(chan struct{})
@@ -579,11 +613,13 @@ func TestBreakerProbeAndRampOverHTTP(t *testing.T) {
 	if status := router.Status(); status.State != "closed" || status.EffectiveLimit != 1 {
 		t.Fatal(status)
 	}
+	router.ReleaseTurn("probe-turn")
 	for limit := 2; limit <= 5; limit++ {
 		clock.Add(15)
 		for j := range 3 {
 			drain(t, callRouterTurn(t, router, context.Background(), fmt.Sprintf("ramp-%d-%d", limit, j)))
 			nextMetric(t, metrics)
+			router.ReleaseTurn(fmt.Sprintf("ramp-%d-%d", limit, j))
 		}
 		if status := router.Status(); status.EffectiveLimit != limit {
 			t.Fatal(status)
@@ -591,73 +627,25 @@ func TestBreakerProbeAndRampOverHTTP(t *testing.T) {
 	}
 }
 
-// ReAct requests must return conservatively after cooldown, not remain sticky forever or fan out probes.
-func TestStickyPrimaryReturnOverHTTP(t *testing.T) {
+func TestTurnNeverBouncesProvidersOverHTTP(t *testing.T) {
 	var clock atomic.Int64
-	clock.Store(time.Now().UnixMilli())
-	var failing, block atomic.Bool
-	failing.Store(true)
-	entered, release := make(chan struct{}, 1), make(chan struct{})
-	router, metrics := routerFixture(t, func(writer http.ResponseWriter, request *http.Request) {
-		if failing.Load() {
-			writer.WriteHeader(500)
-			return
-		}
-		if block.Load() {
-			entered <- struct{}{}
-			select {
-			case <-release:
-			case <-request.Context().Done():
-				return
-			}
-		}
-		success(writer, request)
-	}, success, func(config *Config) {
-		config.Now = func() time.Time { return time.UnixMilli(clock.Load()) }
-		config.StickyCooldown = 80 * time.Millisecond
+	clock.Store(time.Now().Unix())
+	router, metrics := routerFixture(t, success, success, func(config *Config) {
+		config.Now = func() time.Time { return time.Unix(clock.Load(), 0) }
 	})
-	check := func(reason, provider string, ok bool) {
-		t.Helper()
-		value := nextMetric(t, metrics)
-		if value.tags.Reason != reason || value.provider != provider || value.ok != ok || value.turn != "turn-one" {
+	router.ReleaseTurn("turn-one")
+	router.AssignTurn("turn-one", "room", "worker", true, nil)
+	for range 3 {
+		clock.Add(3600)
+		drain(t, callRouter(t, router, context.Background()))
+		if value := nextMetric(t, metrics); value.provider != "ferry" || !value.ok {
 			t.Fatal(value)
 		}
 	}
-	drain(t, callRouter(t, router, context.Background()))
-	check("primary", "model_hub", false)
-	check("failover", "ferry", true)
-	drain(t, callRouter(t, router, context.Background()))
-	check("sticky_ferry", "ferry", true)
-	clock.Add(80)
-	drain(t, callRouter(t, router, context.Background()))
-	check("primary_return", "model_hub", false)
-	check("failover", "ferry", true)
-	clock.Add(80)
-	drain(t, callRouter(t, router, context.Background()))
-	check("sticky_ferry", "ferry", true)
-	clock.Add(80)
-	failing.Store(false)
-	block.Store(true)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		drain(t, callRouter(t, router, context.Background()))
-	}()
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("return did not reach ModelHub")
-	}
-	drain(t, callRouter(t, router, context.Background()))
-	check("sticky_ferry", "ferry", true)
-	block.Store(false)
-	close(release)
-	<-done
-	check("primary_return", "model_hub", true)
-	drain(t, callRouter(t, router, context.Background()))
-	check("primary", "model_hub", true)
-	if status := router.Status(); status.InFlightModelHub != 0 || status.InFlightFerry != 0 || status.TotalFailover != 2 {
-		t.Fatal(status)
+	router.ReleaseTurn("turn-one")
+	drain(t, callRouterTurn(t, router, context.Background(), "next-turn"))
+	if value := nextMetric(t, metrics); value.provider != "model_hub" || !value.ok {
+		t.Fatal(value)
 	}
 }
 
@@ -752,7 +740,7 @@ func TestCompletedStreamDisconnectPreservesSuccess(t *testing.T) {
 			router.client = &http.Client{Transport: disconnectTransport{io.MultiReader(
 				strings.NewReader(test.prefix), strings.NewReader(test.ending), strings.NewReader(test.trailer))}}
 			router.control.status.EffectiveLimit = 1
-			router.control.stickyFerry["completed"] = &stickyEntry{lastUsed: router.config.Now()}
+			router.AssignTurn("completed", "", "", false, nil)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			ending := test.ending
@@ -764,15 +752,15 @@ func TestCompletedStreamDisconnectPreservesSuccess(t *testing.T) {
 			request.Header.Set("Authorization", "Bearer "+router.Token())
 			router.ServeHTTP(writer, request)
 			value := nextMetric(t, metrics)
-			if value.ok != test.wantOK || value.tags.Cancelled == test.wantOK || value.tags.Reason != "primary_return" {
+			if value.ok != test.wantOK || value.tags.Cancelled == test.wantOK || value.tags.Reason != "primary" {
 				t.Fatalf("completion followed by disconnect misclassified: %+v", value)
 			}
 			if router.Status().InFlightModelHub != 0 {
 				t.Fatal("request slot not released", router.Status())
 			}
 			if test.wantOK {
-				if router.Status().EffectiveLimit != 2 || router.control.stickyFerry["completed"] != nil {
-					t.Fatal("successful completion did not ramp up and unlock primary return", router.Status())
+				if router.Status().EffectiveLimit != 2 {
+					t.Fatal("successful completion did not ramp up", router.Status())
 				}
 				if writer.Body.String() != test.prefix+test.ending {
 					t.Fatal("successful stream was not fully delivered")
@@ -820,104 +808,128 @@ func TestCloseCancelsActiveRequestAndReleasesSlot(t *testing.T) {
 	}
 }
 
-func TestCompactEndpointRoutesDirectToFerryWithoutLatchingTurn(t *testing.T) {
-	var primaryCompact atomic.Int32
-	router, metrics := routerFixture(t, func(writer http.ResponseWriter, request *http.Request) {
-		if strings.HasSuffix(request.URL.Path, "/compact") {
-			primaryCompact.Add(1)
-			writer.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		success(writer, request)
-	}, success, nil)
-	request, err := http.NewRequestWithContext(context.Background(), http.MethodPost, router.BaseURL("turn-compact")+"/responses/compact", strings.NewReader(`{"model":"gpt-6-astra","input":"compact"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	request.Header.Set("Authorization", "Bearer "+router.Token())
-	request.Header.Set("Content-Type", "application/json")
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	drain(t, response)
-	if response.StatusCode != http.StatusOK || primaryCompact.Load() != 0 {
-		t.Fatalf("compact should bypass primary and succeed on ferry: status=%d primaryCalls=%d", response.StatusCode, primaryCompact.Load())
-	}
-	if value := nextMetric(t, metrics); !value.ok || value.provider != "ferry" || value.tags.Reason != "compact_fallback" {
-		t.Fatal("unexpected compact metric", value)
-	}
-	// Subsequent normal /responses request in the same turn must still use ModelHub.
-	drain(t, callRouterTurn(t, router, context.Background(), "turn-compact"))
-	if value := nextMetric(t, metrics); !value.ok || value.provider != "model_hub" || value.tags.Reason != "primary" {
-		t.Fatal("compact should not latch turn onto ferry", value)
-	}
-}
-
-func TestCompactEndpointRoutesDirectlyToFerryWithoutStickyLatch(t *testing.T) {
-	var primaryCalls atomic.Int32
-	var fallbackPath atomic.Value
-	router, metrics := routerFixture(t, func(writer http.ResponseWriter, request *http.Request) {
-		primaryCalls.Add(1)
-		success(writer, request)
-	}, func(writer http.ResponseWriter, request *http.Request) {
-		fallbackPath.Store(request.URL.Path)
-		success(writer, request)
-	}, nil)
-	request, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
-		router.BaseURL("turn-compact")+"/responses/compact", strings.NewReader(`{"model":"gpt-6-astra","input":"hi"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	request.Header.Set("Authorization", "Bearer "+router.Token())
-	request.Header.Set("Content-Type", "application/json")
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	drain(t, response)
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 for compact fallback, got %d", response.StatusCode)
-	}
-	if primaryCalls.Load() != 0 {
-		t.Fatalf("compact request must not hit model_hub, got %d calls", primaryCalls.Load())
-	}
-	if got, _ := fallbackPath.Load().(string); got != "/v1/responses/compact" {
-		t.Fatalf("expected fallback path /v1/responses/compact, got %q", got)
-	}
-	if value := nextMetric(t, metrics); !value.ok || value.provider != "ferry" || value.tags.Reason != "compact_fallback" {
-		t.Fatal("unexpected compact metric", value)
-	}
-	// Normal /responses request in the same turn must still use model_hub (not latched to ferry).
-	drain(t, callRouterTurn(t, router, context.Background(), "turn-compact"))
-	if value := nextMetric(t, metrics); !value.ok || value.provider != "model_hub" || value.tags.Reason != "primary" {
-		t.Fatal("compact fallback wrongly latched turn to ferry", value)
-	}
-	if status := router.Status(); status.InFlightFerry != 0 || status.InFlightModelHub != 0 || status.TotalFailover != 0 {
-		t.Fatal("unexpected router status after compact", status)
+func TestCompactRequiresSeparateFerryProcess(t *testing.T) {
+	for _, endpoint := range []string{"responses/compact", "other/compact"} {
+		t.Run(endpoint, func(t *testing.T) {
+			var primaryCalls, ferryCalls, callbacks atomic.Int32
+			router, metrics := routerFixture(t, func(writer http.ResponseWriter, request *http.Request) {
+				primaryCalls.Add(1)
+				success(writer, request)
+			}, func(writer http.ResponseWriter, request *http.Request) {
+				ferryCalls.Add(1)
+				if request.URL.Path != "/v1/"+endpoint {
+					t.Error(request.URL.Path)
+				}
+				success(writer, request)
+			}, nil)
+			router.AssignTurn("compact", "room", "worker", false, func() { callbacks.Add(1) })
+			call := func() int {
+				request, _ := http.NewRequest(http.MethodPost, router.BaseURL("compact")+"/"+endpoint, strings.NewReader(`{}`))
+				request.Header.Set("Authorization", "Bearer "+router.Token())
+				response, err := http.DefaultClient.Do(request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				drain(t, response)
+				return response.StatusCode
+			}
+			if status := call(); status != 503 || callbacks.Load() != 1 || failoverReason(t, router, "compact") != "compact" || primaryCalls.Load() != 0 || ferryCalls.Load() != 0 {
+				t.Fatal("compact crossed providers", status)
+			}
+			if status := router.Status(); status.State != "closed" || status.EffectiveLimit != 5 || len(router.RoomCeilings()) != 0 || status.TotalPrimary != 0 {
+				t.Fatal("compact changed congestion state", status)
+			}
+			response := callRouterTurn(t, router, context.Background(), "compact")
+			drain(t, response)
+			if response.StatusCode != 503 || ferryCalls.Load() != 0 || callbacks.Load() != 1 {
+				t.Fatal("dying process was allowed to continue")
+			}
+			router.ReleaseTurn("compact")
+			router.AssignTurn("compact", "room", "worker", true, nil)
+			if status := call(); status != 200 || ferryCalls.Load() != 1 {
+				t.Fatal(status)
+			}
+			if value := nextMetric(t, metrics); !value.ok || value.provider != "ferry" {
+				t.Fatal(value)
+			}
+		})
 	}
 }
 
-func TestCrossProviderEncryptedHistory400FailsOverToFerryWithoutTrippingPrimary(t *testing.T) {
+func TestEncryptedHistory400PassesThroughWithoutCrossProviderReplay(t *testing.T) {
 	for _, body := range []string{
 		`{"error":{"message":"The encrypted content for item rs_47a0 could not be verified. Reason: Encrypted content could not be decrypted or parsed."}}`,
 		`{"error":{"message":"Item with id 'rs_2c1d' not found. Items are not persisted when store is set to false."}}`,
 	} {
-		t.Run(body[:24], func(t *testing.T) {
-			router, metrics := routerFixture(t, func(w http.ResponseWriter, _ *http.Request) {
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = io.WriteString(w, body)
-			}, success, nil)
-			if got := drain(t, callRouterTurn(t, router, context.Background(), "turn-ferry-history")); got != completedSSE {
-				t.Fatalf("expected seamless ferry failover, got %q", got)
-			}
-			first, second := nextMetric(t, metrics), nextMetric(t, metrics)
-			if !first.tags.Cancelled || second.provider != "ferry" || !second.ok || second.tags.Reason != "failover" {
-				t.Fatalf("unexpected metrics: first=%+v second=%+v", first, second)
-			}
-			if status := router.Status(); status.State != "closed" || status.EffectiveLimit != 5 {
-				t.Fatalf("cross-provider history 400 must not trip primary breaker: %+v", status)
-			}
-		})
+		for _, forceFerry := range []bool{false, true} {
+			t.Run(fmt.Sprint(forceFerry, body[:24]), func(t *testing.T) {
+				var calls atomic.Int32
+				failure := func(writer http.ResponseWriter, _ *http.Request) {
+					calls.Add(1)
+					writer.WriteHeader(400)
+					_, _ = io.WriteString(writer, body)
+				}
+				router, metrics := routerFixture(t, failure, failure, nil)
+				binding := router.AssignTurn("turn-one", "room", "worker", forceFerry, nil)
+				response := callRouter(t, router, context.Background())
+				if got := strings.TrimSpace(drain(t, response)); got != body || response.StatusCode != 400 || calls.Load() != 1 || failoverReason(t, router, "turn-one") != "" {
+					t.Fatal(response.StatusCode, got, calls.Load())
+				}
+				if value := nextMetric(t, metrics); value.tags.Cancelled || value.provider != binding.Provider || value.ok {
+					t.Fatal(value)
+				}
+				if status := router.Status(); status.State != "closed" || status.EffectiveLimit != 5 || status.TotalFailover != 0 {
+					t.Fatal(status)
+				}
+			})
+		}
+	}
+}
+
+func TestUnknownReleasedAndLatePrimaryRoutesNeverReachFerry(t *testing.T) {
+	var primaryCalls, ferryCalls atomic.Int32
+	router, _ := routerFixture(t, func(writer http.ResponseWriter, request *http.Request) {
+		primaryCalls.Add(1)
+		success(writer, request)
+	}, func(writer http.ResponseWriter, request *http.Request) {
+		ferryCalls.Add(1)
+		success(writer, request)
+	}, nil)
+	call := func(route, endpoint string) int {
+		request, _ := http.NewRequest(http.MethodPost, router.BaseURL(route)+"/"+endpoint, strings.NewReader(`{}`))
+		request.Header.Set("Authorization", "Bearer "+router.Token())
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		drain(t, response)
+		return response.StatusCode
+	}
+	for _, endpoint := range []string{"responses", "responses/compact"} {
+		if status := call("unknown", endpoint); status != http.StatusGone {
+			t.Fatal("unknown route was registered", status)
+		}
+	}
+	router.AssignTurn("turn#0", "room", "worker", false, nil)
+	if status := call("turn#0", "responses/compact"); status != 503 || failoverReason(t, router, "turn#0") != "compact" {
+		t.Fatal(status)
+	}
+	if binding := router.AssignTurn("turn#0", "room", "worker", true, nil); !binding.Primary {
+		t.Fatal("existing route was rewritten to Ferry")
+	}
+	router.AssignTurn("turn#1", "room", "worker", true, nil)
+	if status := call("turn#0", "responses"); status != 503 || primaryCalls.Load() != 0 || ferryCalls.Load() != 0 {
+		t.Fatal("late primary request crossed providers", status)
+	}
+	router.ReleaseTurn("turn#0")
+	if status := call("turn#0", "responses"); status != http.StatusGone {
+		t.Fatal("released primary route was revived", status)
+	}
+	if status := call("turn#1", "responses"); status != 200 || ferryCalls.Load() != 1 {
+		t.Fatal("replacement route failed", status)
+	}
+	router.ReleaseTurn("turn#1")
+	if status := call("turn#1", "responses/compact"); status != http.StatusGone || ferryCalls.Load() != 1 || len(router.control.turns) != 0 {
+		t.Fatal("released Ferry route was revived", status)
 	}
 }

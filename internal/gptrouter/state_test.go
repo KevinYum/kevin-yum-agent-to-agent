@@ -194,246 +194,167 @@ func TestLateFailureCannotStrandHalfOpenProbe(t *testing.T) {
 	}
 }
 
-func TestStickyFerryDuringCooldownAndFreshTurnUsesModelHub(t *testing.T) {
-	control, _ := testController(t)
-	first := control.admitTurn("turn-1")
-	if !first.primary {
-		t.Fatal("initial turn should admit primary", first)
-	}
-	control.finish(first, false, MetricTags{StatusCode: 429})
-	fallback := control.failover("turn-1")
-	control.finish(fallback, true, MetricTags{})
-
-	// Requests during cooldown stay on Ferry even though ModelHub has capacity.
-	second := control.admitTurn("turn-1")
-	if second.primary || second.reason != "sticky_ferry" {
-		t.Fatalf("expected sticky_ferry for turn-1, got %+v", second)
-	}
-	control.finish(second, true, MetricTags{})
-
-	// A brand-new turn picks up ModelHub cleanly.
-	fresh := control.admitTurn("turn-2")
-	if !fresh.primary || fresh.reason != "primary" {
-		t.Fatalf("expected fresh turn-2 to use primary, got %+v", fresh)
-	}
-	control.finish(fresh, true, MetricTags{})
-
-	// Releasing turn-1 cleans up its sticky latch.
-	control.releaseTurn("turn-1")
-	if _, exists := control.stickyFerry["turn-1"]; exists {
-		t.Fatal("sticky latch not cleaned up after releaseTurn")
-	}
-}
-
-// A long Turn used to remain on Ferry forever; one successful return now clears its latch.
-func TestStickyCooldownReturnIsSingleFlightAndClearsOnSuccess(t *testing.T) {
+func TestTurnBindingIsStableAndFailoverCallsBackOnce(t *testing.T) {
 	control, now := testController(t)
-	control.finish(control.failover("turn"), true, MetricTags{})
-	*now = now.Add(3*time.Minute - time.Nanosecond)
-	early := control.admitTurn("turn")
-	if early.primary || early.reason != "sticky_ferry" {
-		t.Fatal("returned before cooldown", early)
+	callbacks := 0
+	binding := control.assignTurn("turn", "room", "worker", false, func() {
+		callbacks++
+		control.snapshot()
+	})
+	if !binding.Primary || binding.Provider != "model_hub" || binding.Model != "gpt-6-astra" {
+		t.Fatal(binding)
 	}
-	control.finish(early, true, MetricTags{})
-	*now = now.Add(time.Nanosecond)
-	returning := control.admitTurn("turn")
-	if !returning.primary || returning.reason != "primary_return" || returning.turnID != "turn" {
-		t.Fatal(returning)
+	if again := control.assignTurn("turn", "other-room", "other-role", false, nil); again != binding || len(control.turns) != 1 {
+		t.Fatal(again, control.turns)
 	}
-	var workers sync.WaitGroup
-	for range 20 {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			ticket := control.admitTurn("turn")
-			if ticket.primary || ticket.reason != "sticky_ferry" {
-				t.Error("parallel return escaped single-flight", ticket)
-			}
-			control.finish(ticket, true, MetricTags{})
-		}()
+	control.finish(control.admitTurn("turn", false), false, MetricTags{StatusCode: 429})
+	if !control.triggerFailover("turn", "congestion") || control.triggerFailover("turn", "congestion") || callbacks != 1 {
+		t.Fatal("failover not delivered exactly once", callbacks)
 	}
-	workers.Wait()
-	control.finish(returning, true, MetricTags{})
-	if _, exists := control.stickyFerry["turn"]; exists {
-		t.Fatal("successful return retained sticky entry")
+	if ticket := control.admitTurn("turn", false); !ticket.abortFailover || !ticket.primary {
+		t.Fatal("primary process was sent to Ferry", ticket)
 	}
-	ticket := control.admitTurn("turn")
-	if !ticket.primary || ticket.reason != "primary" {
-		t.Fatal(ticket)
+	if triggered, reason := control.takeFailover("turn"); !triggered || reason != "congestion" {
+		t.Fatal(triggered, reason)
 	}
-	control.finish(ticket, true, MetricTags{})
-	if status := control.snapshot(); status.InFlightModelHub != 0 || status.InFlightFerry != 0 {
-		t.Fatal(status)
-	}
-}
-
-// Expired Turn cooldown cannot bypass global open/half-open state or consume a full primary slot.
-func TestStickyReturnRequiresClosedBreakerAndCapacity(t *testing.T) {
-	for _, state := range []string{"open", "half_open", "full"} {
-		t.Run(state, func(t *testing.T) {
-			control, now := testController(t)
-			control.finish(control.failover("turn"), true, MetricTags{})
-			*now = now.Add(3 * time.Minute)
-			if state == "full" {
-				control.status.InFlightModelHub = control.status.EffectiveLimit
-			} else {
-				control.status.State = state
-			}
-			ticket := control.admitTurn("turn")
-			if ticket.primary || ticket.reason != "sticky_ferry" {
-				t.Fatal("return bypassed global state", ticket)
-			}
-			control.finish(ticket, true, MetricTags{})
-			control.status.State, control.status.InFlightModelHub = "closed", 0
-			ticket = control.admitTurn("turn")
-			if ticket.reason != "primary_return" {
-				t.Fatal("eligible return was stranded", ticket)
-			}
-			control.finish(ticket, true, MetricTags{})
-		})
-	}
-}
-
-// A failed return must back off once, whether failure is followed by failover or streaming already began.
-func TestStickyReturnFailureBackoffAndCap(t *testing.T) {
-	for _, failover := range []bool{false, true} {
-		t.Run(fmt.Sprint(failover), func(t *testing.T) {
-			control, now := testController(t)
-			control.finish(control.failover("turn"), true, MetricTags{})
-			for attempt, cooldown := range []time.Duration{6 * time.Minute, 12 * time.Minute, 12 * time.Minute} {
-				*now = control.stickyFerry["turn"].until
-				ticket := control.admitTurn("turn")
-				if ticket.reason != "primary_return" {
-					t.Fatal(ticket)
-				}
-				control.finish(ticket, false, MetricTags{})
-				if failover {
-					control.finish(control.failover("turn"), true, MetricTags{})
-				}
-				entry := control.stickyFerry["turn"]
-				if entry.attempts != attempt+1 || !entry.until.Equal(now.Add(cooldown)) || entry.returning {
-					t.Fatal("incorrect backoff", entry, cooldown)
-				}
-				early := control.admitTurn("turn")
-				if early.primary {
-					t.Fatal("failed return immediately retried")
-				}
-				control.finish(early, true, MetricTags{})
-			}
-		})
-	}
-}
-
-// Cancellation and late completion after release must not leave or recreate a stuck return latch.
-func TestStickyReturnCancellationAndRelease(t *testing.T) {
-	control, now := testController(t)
-	control.config.StickyCooldown = 80 * time.Millisecond
-	control.finish(control.failover("turn"), true, MetricTags{})
-	*now = now.Add(80 * time.Millisecond)
-	ticket := control.admitTurn("turn")
-	control.finish(ticket, false, MetricTags{Cancelled: true})
-	if entry := control.stickyFerry["turn"]; entry.returning || entry.attempts != 0 {
-		t.Fatal(entry)
-	}
-	ticket = control.admitTurn("turn")
-	if ticket.reason != "primary_return" {
-		t.Fatal(ticket)
+	if forced := control.assignTurn("turn", "room", "worker", true, nil); forced != binding {
+		t.Fatal("existing route was rewritten", forced)
 	}
 	control.releaseTurn("turn")
-	control.finish(ticket, false, MetricTags{})
-	if _, exists := control.stickyFerry["turn"]; exists {
-		t.Fatal("late failure resurrected a released Turn")
+	binding = control.assignTurn("turn-ferry", "room", "worker", true, nil)
+	if binding.Primary || binding.Provider != "ferry" || binding.Model != "ferry-gpt-6-astra-ap" {
+		t.Fatal(binding)
+	}
+	*now = now.Add(24 * time.Hour)
+	for range 3 {
+		ticket := control.admitTurn("turn-ferry", false)
+		if ticket.primary {
+			t.Fatal("Ferry process bounced back to ModelHub")
+		}
+		control.finish(ticket, true, MetricTags{})
+	}
+	if !control.assignTurn("next-turn", "room", "worker", false, nil).Primary {
+		t.Fatal("new turn did not readmit primary")
+	}
+	control.releaseTurn("turn-ferry")
+	if !control.rooms["room"].modelHubRoles["worker"] {
+		t.Fatal("release removed another active primary turn")
+	}
+	control.releaseTurn("next-turn")
+	if len(control.rooms["room"].modelHubRoles) != 0 || len(control.turns) != 0 {
+		t.Fatal("turn reservations leaked")
 	}
 }
 
-// Failover may invalidate a return before its late completion; backoff must happen only once.
-func TestStickyFailoverInvalidatesPendingReturn(t *testing.T) {
+func TestAssignmentReservesIdleTurnsAndProbe(t *testing.T) {
 	control, now := testController(t)
-	control.finish(control.failover("turn"), true, MetricTags{})
-	*now = now.Add(3 * time.Minute)
-	ticket := control.admitTurn("turn")
-	control.finish(control.failover("turn"), true, MetricTags{})
-	control.finish(ticket, false, MetricTags{})
-	entry := control.stickyFerry["turn"]
-	if entry.attempts != 1 || !entry.until.Equal(now.Add(6*time.Minute)) || entry.returning {
-		t.Fatal(entry)
+	for index := range 6 {
+		binding := control.assignTurn(fmt.Sprint(index), "room", fmt.Sprint(index), false, nil)
+		if binding.Primary != (index < 5) {
+			t.Fatal(index, binding)
+		}
 	}
-}
-
-// A late success from an invalidated return must not clear a newer return's single-flight lock.
-func TestStickyLateReturnCannotReleaseNewAttempt(t *testing.T) {
-	control, now := testController(t)
-	control.finish(control.failover("turn"), true, MetricTags{})
-	*now = now.Add(3 * time.Minute)
-	old := control.admitTurn("turn")
-	control.finish(control.failover("turn"), true, MetricTags{})
-	*now = control.stickyFerry["turn"].until
-	current := control.admitTurn("turn")
-	if current.reason != "primary_return" {
-		t.Fatal(current)
+	if status := control.snapshot(); status.TotalOverflow != 1 || status.InFlightModelHub != 0 {
+		t.Fatal(status)
 	}
-	control.finish(old, true, MetricTags{})
-	if entry := control.stickyFerry["turn"]; entry == nil || !entry.returning {
-		t.Fatal("late success cleared the new return")
+	for id := range control.turns {
+		control.releaseTurn(id)
 	}
-	control.finish(current, false, MetricTags{})
-	if entry := control.stickyFerry["turn"]; entry.attempts != 2 || !entry.until.Equal(now.Add(12*time.Minute)) {
-		t.Fatal(entry)
+	control.status.State, control.status.CooldownUntil = "open", *now
+	if binding := control.assignTurn("probe", "room", "probe", false, nil); !binding.Primary || binding.Reason != "half_open_probe" {
+		t.Fatal(binding)
+	}
+	if binding := control.assignTurn("overflow", "room", "other", false, nil); binding.Primary {
+		t.Fatal("concurrent probe admitted")
+	}
+	control.releaseTurn("probe")
+	if !control.assignTurn("replacement", "room", "probe", false, nil).Primary {
+		t.Fatal("cancelled idle probe stranded breaker")
+	}
+	control.triggerFailover("replacement", "compact")
+	control.releaseTurn("replacement")
+	control.assignTurn("replacement-ferry", "room", "probe", true, nil)
+	if !control.assignTurn("compact-replacement", "room", "probe", false, nil).Primary {
+		t.Fatal("compact handoff stranded half-open probe")
+	}
+	control.finish(control.admitTurn("compact-replacement", false), true, MetricTags{})
+	if control.turns["compact-replacement"].probe {
+		t.Fatal("successful probe remained marked as a probe")
+	}
+	control.finish(control.admitTurn("compact-replacement", false), false, MetricTags{Other: true})
+	if control.status.State != "closed" {
+		t.Fatal("later ordinary failure was mistaken for probe failure")
 	}
 }
 
 func TestPerRoomCeilingDecrementsMonotonicallyOnLimitTrip(t *testing.T) {
 	control, now := testController(t)
-	// Room A starts with 4 workers on ModelHub.
-	for i := 1; i <= 4; i++ {
-		control.registerTurn(fmt.Sprintf("a-%d", i), "room-a", fmt.Sprintf("worker-exec-%d", i))
-	}
-	var tickets []admission
-	for i := 1; i <= 4; i++ {
-		ticket := control.admitTurn(fmt.Sprintf("a-%d", i))
-		if !ticket.primary {
-			t.Fatalf("worker %d should start on primary: %+v", i, ticket)
+	for current := 4; current > 0; current-- {
+		control.status.State, control.status.EffectiveLimit = "closed", 5
+		*now = now.Add(time.Hour)
+		control.httpEvents = nil
+		for index := range current {
+			id := fmt.Sprintf("worker-%d", index)
+			if binding := control.assignTurn(id, "room-a", id, false, nil); !binding.Primary {
+				t.Fatal(current, binding)
+			}
 		}
-		tickets = append(tickets, ticket)
-	}
-	// Rate limit trip: 4 -> 3 permanent ceiling for room-a.
-	control.finish(tickets[0], false, MetricTags{HTTP: true, StatusCode: 503, FairShare: true})
-	control.finish(tickets[1], false, MetricTags{HTTP: true, StatusCode: 503, FairShare: true})
-	control.finish(tickets[2], true, MetricTags{})
-	control.finish(tickets[3], true, MetricTags{})
-	if control.rooms["room-a"].ceiling != 3 || !control.rooms["room-a"].limited {
-		t.Fatalf("expected room-a ceiling 3, got %+v", control.rooms["room-a"])
-	}
-	// Even after global breaker fully recovers to EffectiveLimit=5, room-a can only put 3 workers on ModelHub.
-	control.status.State = "closed"
-	control.status.EffectiveLimit = 5
-	*now = now.Add(20 * time.Minute)
-	admittedPrimary := 0
-	var round2 []admission
-	for i := 1; i <= 4; i++ {
-		ticket := control.admitTurn(fmt.Sprintf("a-%d", i))
-		if ticket.primary {
-			admittedPrimary++
-		} else if ticket.reason != "room_ceiling" {
-			t.Fatalf("4th worker should stay on ferry via room_ceiling, got %+v", ticket)
+		first, second := control.admitTurn("worker-0", false), control.admitTurn("worker-0", false)
+		control.finish(first, false, MetricTags{StatusCode: 503})
+		control.finish(second, false, MetricTags{StatusCode: 503})
+		room := control.rooms["room-a"]
+		if room.ceiling != current-1 || len(room.modelHubRoles) != current {
+			t.Fatal("ceiling not decremented or active roles lost", current, room)
 		}
-		round2 = append(round2, ticket)
+		if ticket := control.admitTurn("worker-0", false); !ticket.abortFailover {
+			t.Fatal("open breaker did not abort locked primary", ticket)
+		}
+		control.status.State, control.status.EffectiveLimit = "closed", 5
+		last := fmt.Sprintf("worker-%d", current-1)
+		if ticket := control.admitTurn(last, false); !ticket.abortFailover {
+			t.Fatal("turn above reduced ceiling was not stopped", ticket)
+		}
+		for index := range current {
+			control.releaseTurn(fmt.Sprintf("worker-%d", index))
+		}
 	}
-	if admittedPrimary != 3 {
-		t.Fatalf("expected at most 3 workers on ModelHub after decrement, got %d", admittedPrimary)
+	if binding := control.assignTurn("zero", "room-a", "worker", false, nil); binding.Primary || binding.Reason != "room_ceiling" {
+		t.Fatal(binding)
 	}
-	// Another limit trip decrements room-a ceiling 3 -> 2; a fresh room-b is unaffected.
-	control.finish(round2[0], false, MetricTags{HTTP: true, StatusCode: 429, Quota: true})
-	control.finish(round2[1], false, MetricTags{HTTP: true, StatusCode: 429, Quota: true})
-	control.finish(round2[2], true, MetricTags{})
-	control.finish(round2[3], true, MetricTags{})
-	if control.rooms["room-a"].ceiling != 2 {
-		t.Fatalf("expected room-a ceiling 2, got %+v", control.rooms["room-a"])
+	if !control.assignTurn("fresh", "room-b", "worker", false, nil).Primary {
+		t.Fatal("fresh room inherited another room's ceiling")
 	}
-	control.status.State = "closed"
-	control.status.EffectiveLimit = 5
-	control.registerTurn("b-1", "room-b", "worker-exec-1")
-	if bTicket := control.admitTurn("b-1"); !bTicket.primary {
-		t.Fatalf("fresh room-b must not inherit room-a ceiling: %+v", bTicket)
+	if ceilings := control.roomCeilings(); ceilings["room-a"] != 0 || len(ceilings) != 1 {
+		t.Fatal(ceilings)
+	}
+}
+
+func TestRestoreRoomCeilingAndSameRoleTurns(t *testing.T) {
+	control, _ := testController(t)
+	control.restoreRoomCeiling("room", 3)
+	control.restoreRoomCeiling("room", 4)
+	control.restoreRoomCeiling("room", 2)
+	if control.roomCeilings()["room"] != 2 {
+		t.Fatal(control.roomCeilings())
+	}
+	for index := range 3 {
+		binding := control.assignTurn(fmt.Sprint(index), "room", "same-role", false, nil)
+		if binding.Primary != (index < 2) {
+			t.Fatal("per-room turn count ignored", index, binding)
+		}
+	}
+	control.triggerFailover("0", "congestion")
+	if !control.rooms["room"].modelHubRoles["same-role"] {
+		t.Fatal("failover removed a still-running primary role")
+	}
+	control.releaseTurn("1")
+	control.assignTurn("1-ferry", "room", "same-role", true, nil)
+	if len(control.rooms["room"].modelHubRoles) != 0 {
+		t.Fatal("forced Ferry retained primary role")
+	}
+	control.restoreRoomCeiling("room", 0)
+	control.restoreRoomCeiling("room", 3)
+	if control.roomCeilings()["room"] != 0 {
+		t.Fatal("zero ceiling rebounded")
 	}
 }

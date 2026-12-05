@@ -39,6 +39,7 @@ type NodeStatus struct {
 const HealthRequestV1 = "health_req_v1"
 const UpgradeV1 = "upgrade_v1"
 const GPTRouterV1 = "gpt_router_v1"
+const CodexSessionPoolV1 = "codex_session_pool_v1"
 
 type RequestMetricSnapshot struct {
 	Node      string `json:"node"`
@@ -239,20 +240,86 @@ func Wrap(kind MessageType, turnID string, epoch int64, payload any) Envelope {
 	return Envelope{Type: kind, ID: uuid.NewString(), TurnID: turnID, SessionEpoch: epoch, Payload: data}
 }
 
+type SessionRef struct {
+	ID             string `json:"id,omitempty"`
+	Path           string `json:"path,omitempty"`
+	Node           string `json:"node,omitempty"`
+	ProgressSeq    int64  `json:"progress_seq,omitempty"`
+	HandoffFromID  string `json:"handoff_from_id,omitempty"`
+	HandoffFromSeq int64  `json:"handoff_from_seq,omitempty"`
+	GuideHash      string `json:"guide_hash,omitempty"`
+}
+
+type SessionPool struct {
+	Epoch    int64                 `json:"epoch"`
+	LastSlot string                `json:"last_slot,omitempty"`
+	LastSeq  int64                 `json:"last_seq,omitempty"`
+	Slots    map[string]SessionRef `json:"slots,omitempty"`
+}
+
+type SessionUpdate struct {
+	Slot           string `json:"slot"`
+	ID             string `json:"id,omitempty"`
+	Path           string `json:"path,omitempty"`
+	Node           string `json:"node,omitempty"`
+	MadeProgress   bool   `json:"made_progress,omitempty"`
+	Clear          bool   `json:"clear,omitempty"`
+	HandoffFromID  string `json:"handoff_from_id,omitempty"`
+	HandoffFromSeq int64  `json:"handoff_from_seq,omitempty"`
+	GuideHash      string `json:"guide_hash,omitempty"`
+}
+
+func (pool *SessionPool) Apply(update SessionUpdate) {
+	if update.Slot == "" {
+		return
+	}
+	if pool.Slots == nil {
+		pool.Slots = make(map[string]SessionRef)
+	}
+	ref := pool.Slots[update.Slot]
+	if update.ID != "" {
+		ref.ID = update.ID
+	}
+	if update.Path != "" {
+		ref.Path = update.Path
+	}
+	if update.Node != "" {
+		ref.Node = update.Node
+	}
+	if update.MadeProgress {
+		pool.LastSeq++
+		ref.ProgressSeq, pool.LastSlot = pool.LastSeq, update.Slot
+	}
+	if update.HandoffFromID != "" {
+		ref.HandoffFromID, ref.HandoffFromSeq = update.HandoffFromID, update.HandoffFromSeq
+	}
+	if update.GuideHash != "" {
+		ref.GuideHash = update.GuideHash
+	}
+	if update.Clear {
+		ref.ID, ref.GuideHash = "", ""
+	}
+	pool.Slots[update.Slot] = ref
+}
+
 type Start struct {
-	RouterBaseURL  string   `json:"-"`
-	RouterToken    string   `json:"-"`
-	AdminSocket    string   `json:"admin_socket"`
-	TimeoutSeconds int      `json:"timeout_seconds"`
-	TurnID         string   `json:"turn_id"`
-	SessionEpoch   int64    `json:"session_epoch"`
-	Agent          Agent    `json:"agent"`
-	Prompt         string   `json:"prompt"`
-	InputIDs       []string `json:"input_ids"`
-	GuideHash      string   `json:"guide_hash,omitempty"`
+	SessionPool    *SessionPool `json:"session_pool,omitempty"`
+	Guide          string       `json:"guide,omitempty"`
+	RouterBaseURL  string       `json:"-"`
+	RouterToken    string       `json:"-"`
+	AdminSocket    string       `json:"admin_socket"`
+	TimeoutSeconds int          `json:"timeout_seconds"`
+	TurnID         string       `json:"turn_id"`
+	SessionEpoch   int64        `json:"session_epoch"`
+	Agent          Agent        `json:"agent"`
+	Prompt         string       `json:"prompt"`
+	InputIDs       []string     `json:"input_ids"`
+	GuideHash      string       `json:"guide_hash,omitempty"`
 }
 
 type Result struct {
+	SessionUpdates    []SessionUpdate   `json:"session_updates,omitempty"`
+	MadeProgress      bool              `json:"-"`
 	TurnID            string            `json:"turn_id"`
 	SessionEpoch      int64             `json:"session_epoch"`
 	Phase             Phase             `json:"phase"`

@@ -54,3 +54,40 @@ func TestRouterOptionsNeverSerializeOrDeserialize(t *testing.T) {
 		t.Fatal("remote message injected runtime credentials")
 	}
 }
+
+func TestSessionProtocolOptionalFieldsAndProgressMerge(t *testing.T) {
+	for _, value := range []any{Start{}, Result{MadeProgress: true}} {
+		data, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{"session_pool", "session_updates", "made_progress", `"guide"`} {
+			if strings.Contains(string(data), key) {
+				t.Fatal("optional or local-only field serialized", string(data))
+			}
+		}
+	}
+	pool := SessionPool{Epoch: 3}
+	pool.Apply(SessionUpdate{Slot: "model_hub:model", ID: "primary", Path: "/primary", Node: "mac", MadeProgress: true})
+	pool.Apply(SessionUpdate{Slot: "ferry:model", ID: "ferry", MadeProgress: true, HandoffFromID: "primary", HandoffFromSeq: 1, GuideHash: "guide"})
+	pool.Apply(SessionUpdate{Slot: "ferry:model", ID: "ferry"})
+	pool.Apply(SessionUpdate{Slot: "", MadeProgress: true})
+	if pool.LastSeq != 2 || pool.Slots["ferry:model"].HandoffFromSeq != 1 || pool.Slots["ferry:model"].GuideHash != "guide" {
+		t.Fatal(pool)
+	}
+	start := Start{SessionPool: &pool, Guide: "instructions"}
+	data, _ := json.Marshal(start)
+	var restored Start
+	if err := json.Unmarshal(data, &restored); err != nil || !reflect.DeepEqual(start, restored) {
+		t.Fatal(restored, err)
+	}
+	pool.Apply(SessionUpdate{Slot: "ferry:model", Clear: true})
+	if len(pool.Slots) != 2 || pool.Slots["ferry:model"].ID != "" || pool.Slots["ferry:model"].GuideHash != "" || pool.Slots["ferry:model"].ProgressSeq != 2 || pool.Slots["model_hub:model"].ID != "primary" || pool.LastSeq != 2 {
+		t.Fatal(pool)
+	}
+	pool.Apply(SessionUpdate{Slot: "new:model", ID: "broken", Path: "/new", Node: "mac", MadeProgress: true, Clear: true, GuideHash: "guide"})
+	cleared := pool.Slots["new:model"]
+	if cleared.ID != "" || cleared.GuideHash != "" || cleared.Path != "/new" || cleared.Node != "mac" || cleared.ProgressSeq != 3 || pool.LastSeq != 3 {
+		t.Fatal("clearing a new slot lost readable history", pool)
+	}
+}

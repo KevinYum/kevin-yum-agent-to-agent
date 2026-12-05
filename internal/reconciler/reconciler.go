@@ -573,6 +573,10 @@ func (reconciler *Reconciler) control(transaction *store.Tx, event model.InboxEv
 		}
 	} else {
 		if command == "/new" {
+			prefix := "codex_sessions:" + room.RoomID + ":"
+			if _, err = transaction.Exec("DELETE FROM meta WHERE substr(key, 1, length(?)) = ?", prefix, prefix); err != nil {
+				return err
+			}
 			if _, err = transaction.Exec("UPDATE agents SET session_epoch=session_epoch+1,session_id='',step_index=-1 WHERE room_id=?", room.RoomID); err != nil {
 				return err
 			}
@@ -784,6 +788,29 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 	if err != nil || !changed {
 		return err
 	}
+	var updates []model.SessionUpdate
+	if turn.Request.SessionPool != nil {
+		updates = result.SessionUpdates
+	}
+	clearDisplay := result.ClearSession && len(updates) == 0
+	if len(updates) > 0 {
+		pool, err := loadSessionPool(transaction, turn.RoomID, turn.RoleID, agent)
+		if err != nil {
+			return err
+		}
+		for _, update := range updates {
+			if update.Slot != "" && update.Clear && pool.Slots[update.Slot].ID == agent.SessionID {
+				clearDisplay = true
+			}
+			pool.Apply(update)
+		}
+		if err := saveSessionPool(transaction, turn.RoomID, turn.RoleID, pool); err != nil {
+			return err
+		}
+	}
+	if len(updates) > 0 && result.SessionID != "" {
+		clearDisplay = false
+	}
 	if result.Phase == model.Succeeded && turn.Request.GuideHash != "" {
 		if err := transaction.SetMeta("guide_hash:"+turn.RoomID+":"+turn.RoleID, turn.Request.GuideHash); err != nil {
 			return err
@@ -794,7 +821,7 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 			return err
 		}
 	}
-	if result.ClearSession {
+	if clearDisplay {
 		if err := addEvent(transaction, turn.RoomID, turn.TurnID, "SessionFlagged", agent.SessionID); err != nil {
 			return err
 		}
@@ -1030,8 +1057,20 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 				turn.Reason = "waiting_node"
 			default:
 				dispatchAgent := agent
-				if dispatchAgent.Runner == "codex" && dispatchAgent.Provider == "auto" &&
-					!slices.Contains(states[dispatchAgent.Node].Caps, model.GPTRouterV1) {
+				isCodexAuto := agent.Runner == "codex" && (agent.Provider == "" || agent.Provider == "auto")
+				routed := slices.Contains(states[agent.Node].Caps, model.GPTRouterV1)
+				sessionPoolCapable := slices.Contains(states[agent.Node].Caps, model.CodexSessionPoolV1)
+				var pool *model.SessionPool
+				if isCodexAuto && sessionPoolCapable {
+					pool, err = loadSessionPool(transaction, turn.RoomID, agent.RoleID, agent)
+					if err != nil {
+						return err
+					}
+					if err := saveSessionPool(transaction, turn.RoomID, agent.RoleID, pool); err != nil {
+						return err
+					}
+					dispatchAgent.SessionID = ""
+				} else if isCodexAuto && !routed {
 					dispatchAgent.Provider = "ferry"
 					if dispatchAgent.Model == "" || dispatchAgent.Model == "gpt-6-astra" {
 						dispatchAgent.Model = "ferry-gpt-6-astra-ap"
@@ -1064,16 +1103,20 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 				}
 				hash := sha256.Sum256([]byte(guide))
 				guideHash := fmt.Sprintf("%x", hash[:8])
-				key := "guide_hash:" + turn.RoomID + ":" + agent.RoleID
-				previous, err := transaction.Meta(key)
-				if err != nil {
-					return err
-				}
-				if agent.SessionID == "" || previous != guideHash {
-					if guide != "" {
-						turn.Request.Prompt = guide + "\n\n" + turn.Request.Prompt
+				if isCodexAuto && sessionPoolCapable {
+					turn.Request.SessionPool = pool
+					turn.Request.Guide, turn.Request.GuideHash = guide, guideHash
+				} else {
+					previous, err := transaction.Meta("guide_hash:" + turn.RoomID + ":" + agent.RoleID)
+					if err != nil {
+						return err
 					}
-					turn.Request.GuideHash = guideHash
+					if dispatchAgent.SessionID == "" || previous != guideHash {
+						if guide != "" {
+							turn.Request.Prompt = guide + "\n\n" + turn.Request.Prompt
+						}
+						turn.Request.GuideHash = guideHash
+					}
 				}
 				*jobs = append(*jobs, job{kind: model.StartTurn, start: *turn.Request})
 				if err := addEvent(transaction, turn.RoomID, turn.TurnID, "TurnStarted", agent.Node); err != nil {

@@ -69,6 +69,21 @@ func TestUnroutedProvidersKeepExistingCommand(t *testing.T) {
 	}
 }
 
+func TestRouterUsesBoundActualModel(t *testing.T) {
+	start := model.Start{RouterBaseURL: "http://127.0.0.1:1234/t/turn/v1", RouterToken: "fixture",
+		Agent: model.Agent{Runner: "codex", Model: "ferry-gpt-6-astra-ap", SessionID: "ferry-only"}}
+	command, output, err := (&Runner{}).command(start)
+	if output != "" {
+		defer os.Remove(output)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if args := strings.Join(command.Args, " "); !strings.Contains(args, "--model ferry-gpt-6-astra-ap ferry-only") || strings.Contains(args, "--model gpt-6-astra ") {
+		t.Fatal(args)
+	}
+}
+
 func TestRoutedCodexDoesNotPublishEstimatedRequestCounts(t *testing.T) {
 	executor := Runner{Executables: map[string]string{"codex": script(t, `
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done","id":"a"}}'

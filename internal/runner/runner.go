@@ -23,6 +23,8 @@ type Runner struct {
 	Executables map[string]string
 	Grace       time.Duration
 	OnHealth    func([]model.RequestMetricSnapshot)
+	OnSession   func(sessionID string)
+	OnProgress  func()
 	HealthEvery time.Duration
 }
 
@@ -74,7 +76,9 @@ func (runner *Runner) command(start model.Start) (*exec.Cmd, string, error) {
 				"-c", `model_providers.a2a_gpt.wire_api="responses"`,
 				"-c", `model_providers.a2a_gpt.env_key="A2A_GPT_ROUTER_KEY"`,
 			)
-			agent.Model = "gpt-6-astra"
+			if agent.Model == "" {
+				agent.Model = "gpt-6-astra"
+			}
 		} else if agent.Provider != "" && agent.Provider != "auto" {
 			args = append(args, "-c", "model_provider="+agent.Provider)
 		}
@@ -136,6 +140,14 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 	}
 	result = model.Result{TurnID: start.TurnID, SessionEpoch: start.SessionEpoch, Phase: model.Failed,
 		SessionID: start.Agent.SessionID, StepIndex: start.Agent.StepIndex, InputEvidence: "Unknown"}
+	markProgress := func() {
+		if start.Agent.Runner == "codex" && !result.MadeProgress {
+			result.MadeProgress = true
+			if runner.OnProgress != nil {
+				runner.OnProgress()
+			}
+		}
+	}
 	health := NewHealth(time.Now())
 	requests := NewRequestHealth(start)
 	report := func() {
@@ -295,6 +307,8 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 		scanner := bufio.NewScanner(stdout)
 		scanner.Buffer(make([]byte, 4096), 16*1024*1024)
 		validEvents := 0
+		fallbackSession := ""
+		threadStarted := false
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
 			if line == "" {
@@ -316,14 +330,31 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 			}
 			tracker.Observe(event)
 			step, final := object(event["step_update"]), object(event["result"])
-			for _, value := range []any{event["conversation_id"], event["conversationId"], event["session_id"],
-				event["thread_id"], step["conversation_id"], final["conversation_id"]} {
-				if session := strings.TrimSpace(text(value)); session != "" {
-					result.SessionID = session
-					break
+			kind := eventType(event)
+			if start.Agent.Runner == "codex" {
+				if session := strings.TrimSpace(text(event["thread_id"])); session != "" {
+					if kind == "thread.started" && !threadStarted {
+						result.SessionID, threadStarted = session, true
+						if runner.OnSession != nil {
+							runner.OnSession(session)
+						}
+					} else if kind == "" && fallbackSession == "" {
+						fallbackSession = session
+					}
+				}
+				itemType := text(object(event["item"])["type"])
+				if ((kind == "item.started" || kind == "item.completed") && itemType != "" && itemType != "user_message") || kind == "turn.completed" {
+					markProgress()
+				}
+			} else {
+				for _, value := range []any{event["conversation_id"], event["conversationId"], event["session_id"],
+					event["thread_id"], step["conversation_id"], final["conversation_id"]} {
+					if session := strings.TrimSpace(text(value)); session != "" {
+						result.SessionID = session
+						break
+					}
 				}
 			}
-			kind := eventType(event)
 			if kind == "error" || kind == "turn.failed" || final["error"] != nil {
 				result.Reason = "runner_error"
 				expiredSession = expiredSession || invalidSession(line)
@@ -339,6 +370,15 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 					result.Reply = reply
 					break
 				}
+			}
+			if result.Reply != "" {
+				markProgress()
+			}
+		}
+		if result.SessionID == "" && fallbackSession != "" {
+			result.SessionID = fallbackSession
+			if runner.OnSession != nil {
+				runner.OnSession(fallbackSession)
 			}
 		}
 		if validEvents == 0 {
@@ -406,6 +446,9 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 			result.Reply = strings.TrimSpace(string(reply))
 		}
 	}
+	if start.Agent.Runner == "codex" && result.Reply != "" {
+		markProgress()
+	}
 	switch {
 	case interrupted && errors.Is(ctx.Err(), context.DeadlineExceeded):
 		result.Phase, result.Reason = model.Failed, "turn_timeout"
@@ -431,7 +474,7 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 				result.Reason += ": " + string(summary[:min(len(summary), 240)])
 			}
 		}
-		if start.Agent.SessionID != "" && expiredSession {
+		if expiredSession && (start.Agent.SessionID != "" || (start.Agent.Runner == "codex" && result.SessionID != "")) {
 			result.ClearSession, result.SessionID = true, ""
 		}
 	}
@@ -446,7 +489,7 @@ func (runner *Runner) Run(ctx context.Context, start model.Start, started func(p
 
 func invalidSession(output string) bool {
 	output = strings.ToLower(output)
-	for _, marker := range []string{"session not found", "conversation not found", "thread not found", "invalid session", "unknown session"} {
+	for _, marker := range []string{"session not found", "conversation not found", "thread not found", "invalid session", "unknown session", "could not be decrypted", "item with id 'rs_"} {
 		if strings.Contains(output, marker) {
 			return true
 		}
