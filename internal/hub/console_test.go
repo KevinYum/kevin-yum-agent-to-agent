@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/console"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/feishu"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
@@ -141,7 +142,7 @@ func TestPinnedConsoleButtonOnlyForConcierge(t *testing.T) {
 					wantButton := enabled && payload["receive_id"] == "concierge"
 					if strings.Contains(content, `"open_url"`) != wantButton ||
 						strings.Contains(content, config.ConsoleSecret) ||
-						(wantButton && (!strings.Contains(content, config.ConsoleURL) || !strings.Contains(content, "🖥️ 打开实时控制台"))) {
+						(wantButton && (!strings.Contains(content, config.ConsoleURL) || !strings.Contains(content, "🖥️ 打开 Web 控制台（内网）"))) {
 						t.Fatal("incorrect pinned button", payload)
 					}
 				case <-time.After(3 * time.Second):
@@ -186,7 +187,7 @@ func TestMigratedPinnedCardUpdatesOrRotatesWithoutDuplicatePin(t *testing.T) {
 					if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
 						t.Error(err)
 					}
-					for _, text := range []string{"🌐 A2A 全局控制台", "🖥️ 打开实时控制台", "http://console.test"} {
+					for _, text := range []string{`"schema":"2.0"`, "🌐 A2A 全局控制台", "🖥️ 打开 Web 控制台（内网）", "http://console.test", "console_refresh", "console_bucket"} {
 						if !strings.Contains(payload["content"], text) {
 							t.Error("upgraded card missing content", text)
 						}
@@ -207,8 +208,11 @@ func TestMigratedPinnedCardUpdatesOrRotatesWithoutDuplicatePin(t *testing.T) {
 			}
 			control.Cards.Limiter = rate.NewLimiter(rate.Inf, 1)
 			for range 2 {
-				err := control.Cards.Update(context.Background(), "legacy", "🌐 A2A 全局控制台", "snapshot", time.Now(),
-					feishu.Button{Text: "🖥️ 打开实时控制台", URL: "http://console.test"})
+				state, err := control.consoleRead(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = control.Cards.UpdateCard(context.Background(), "legacy", console.RenderCard(state, "legacy", "http://console.test"), time.Now())
 				if err != nil {
 					t.Fatal(err)
 				}

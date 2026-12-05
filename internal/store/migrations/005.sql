@@ -1,0 +1,14 @@
+ALTER TABLE model_health ADD COLUMN quota INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE model_health ADD COLUMN affected_turns INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE model_health ADD COLUMN classified_turns INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind);
+CREATE TABLE model_health_1m (
+ minute INTEGER NOT NULL, node TEXT NOT NULL, runner TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+ turns INTEGER NOT NULL DEFAULT 0, errors INTEGER NOT NULL DEFAULT 0, interrupted INTEGER NOT NULL DEFAULT 0,
+ fair_share INTEGER NOT NULL DEFAULT 0, queue INTEGER NOT NULL DEFAULT 0, reconnect INTEGER NOT NULL DEFAULT 0,
+ http INTEGER NOT NULL DEFAULT 0, timeout INTEGER NOT NULL DEFAULT 0, max_wait REAL NOT NULL DEFAULT 0,
+ slow_wait_count INTEGER NOT NULL DEFAULT 0, quota INTEGER NOT NULL DEFAULT 0,
+ affected_turns INTEGER NOT NULL DEFAULT 0, classified_turns INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(minute, node, runner, provider, model)
+);
+UPDATE meta SET value='5' WHERE key='compat_min';

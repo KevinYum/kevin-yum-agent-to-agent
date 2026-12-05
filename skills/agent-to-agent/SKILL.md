@@ -27,7 +27,9 @@ description: Coordinate multi-role engineering tasks and persistent Devbox conci
    - **语音输入**：群内直接发语音条 → Hub 经 `ffmpeg` 转 16kHz PCM → 飞书 `speech_to_text` 转写并回显。
    - **零 debounce 抢占**：`agy` 人类轮次可被新人类消息立即抢占（基于 `stream-json` `step_index` 精确 ACK）；`/new`、`/pause`、`/stop`、`/close` 立即生效。
    - **基础异常保护**：单轮墙钟超时（Coordinator 默认 15m、Worker 默认 30m，超时 `StopGroup` 清理整组）、失败附带 stderr 摘要、损坏/过期会话（`session/conversation/thread not found`）自动置 `ClearSession=true` 下轮自愈、`BudgetExceeded` 防无限互踢、剥离 `NEXT_TARGET` 后防空卡兜底。
-   - **模型健康监测（仅观测不自动切模型）**：按 `(runner, provider, model)` 记录 24h `turns / errors / http(429,503) / timeouts`，并针对 `model_hub` 专项追踪 `fair_share / queue / reconnect / slow_wait_count(>45s) / peak_wait_seconds`，展示于控制台 `Models` 视图。
+   - **模型健康监测（仅观测不自动切模型）**：按 `(runner, provider, model)` 同时记录 10m / 24h `turns / errors / http / timeout / max_wait(s)`，统一以 `error_rate` 展示；普通模型为 errors/turns，`model_hub` 为出现 errors 或 quota/insufficient/限流/排队/重连/HTTP/timeout 的去重非中断轮次/turns。旧 model_hub 样本缺失新版采集口径时标 N/A 与覆盖量，不伪装 0%；无样本配置显式显示 `0 turns (暂无样本)`，默认模型显示 `default`。
+   - **控制台卡片**：群名优先读取真实飞书名缓存；Worker 与 coordinator 按任务群分组。模型默认 10m 分钟桶，可切 24h 小时桶；离散态/新异常/10m 错误率跨档触发 5s Debounce / 15s MaxWait，正常指标每 2m 合刷，无业务变化零 PATCH。Owner 可点刷新或切桶：已有 WS 需开启 `card.action.trigger` 回调；刷新先显示工作中态，再异步强制 PATCH。保留内网 Web 按钮，统一「最近刷新：… 北京时间」。
+   - **展示优先级与配额**：房间 error > need_input > active > done/paused（不展示 P 前缀），同级最近活动优先；角色 Error > Running > Idle 后按最近活动排序。角色当前 Running 优先于历史 Failed，重试标 `Running（上轮失败重试中）` 而非 Error；组标题同时统计 error / running。NEED_INPUT 属于高优活跃，DONE_PAUSED 才是完成待验收。Hub 根配置 `display_limit` 默认 8，所有 error/need_input/active 永不截断，仅用余量展示 done/paused，省略数指向全量 Web。人工 `/pause` 清除旧等待 meta；只有活动重排不触发高频卡片更新。
    - **待拍板与完结提醒**：`NEED_INPUT` / `DONE_PAUSED` / `ROLE_ERROR` 自动原生 `@owner`；非 persistent 群 `DONE_PAUSED` 前置 `[SOLVED]`，恢复 active 时自动移除。
 4. **群内快捷命令（零大模型秒回）**
    - 直接发文字 / 🎤 语音 → `coordinator`

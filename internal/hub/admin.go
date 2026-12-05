@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -111,7 +112,8 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 		if existing != 0 {
 			return nil, errors.New("room already exists")
 		}
-		if room.ChatID == "" {
+		createdChat := room.ChatID == ""
+		if createdChat {
 			if hub.Config.Offline {
 				return nil, errors.New("offline room creation requires chat_id")
 			}
@@ -131,8 +133,18 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 			if err := transaction.PutRoom(room); err != nil {
 				return err
 			}
+			if createdChat {
+				if err := transaction.SetMeta("chat_name:"+room.RoomID, room.Slug); err != nil {
+					return err
+				}
+			}
 			return transaction.PutAgent(agent)
 		})
+		if err == nil && !createdChat && !hub.Config.Offline {
+			if refreshErr := hub.Feishu.RefreshChatName(ctx, room.RoomID, room.ChatID); refreshErr != nil {
+				slog.Warn("Initial chat name refresh failed", "room", room.RoomID, "error", refreshErr)
+			}
+		}
 		hub.Reconciler.Wake()
 		return room, err
 	case "dispatch":

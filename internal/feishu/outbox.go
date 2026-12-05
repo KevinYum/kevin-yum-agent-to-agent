@@ -164,6 +164,9 @@ func (adapter *Adapter) SyncNames(ctx context.Context) error {
 			}
 		}
 		if err := adapter.Store.Write(ctx, func(transaction *store.Tx) error {
+			if err := transaction.SetMeta("chat_name:"+room.RoomID, name); err != nil {
+				return err
+			}
 			return transaction.SetMeta("room_name_state:"+room.RoomID, desired)
 		}); err != nil {
 			return err

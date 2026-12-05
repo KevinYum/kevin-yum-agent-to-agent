@@ -50,7 +50,7 @@ section{margin-top:22px;scroll-margin-top:70px}section>.spread{margin-bottom:12p
   <section data-section="tasks"><div class="spread"><h2>Tasks <small id="tasks-count"></small></h2><small>任务 / 常驻总控 · 活跃 Turn = Running</small></div><div id="tasks" class="grid"></div></section>
   <section data-section="coordinators"><div class="spread"><h2>Coordinators <small id="coordinators-count"></small></h2><small>面向用户的唯一发声角色</small></div><div id="coordinators" class="grid"></div></section>
   <section data-section="workers"><div class="spread"><h2>Workers <small id="workers-count"></small></h2><small>按任务归属 · 异步执行</small></div><div id="workers" class="grid"></div></section>
-  <section data-section="models"><div class="spread"><h2>Models <small id="models-count"></small></h2><small id="health-window">最近 24h · 按小时桶聚合</small></div><div id="models" class="grid"></div></section>
+  <section data-section="models"><div class="spread"><h2>Models <small id="models-count"></small></h2><small id="health-window">最近 10 分钟</small><button id="model-bucket" type="button">📊 切到 24h</button></div><div id="models" class="grid"></div></section>
   <section><div class="spread"><h2>Events</h2><small>最近 50 条 · 新事件在前</small></div><div id="events" class="panel timeline"></div></section>
   <footer><span id="updated">尚未同步</span> · 本地时间 · 自动重连 · 零外部资源</footer>
 </main>
@@ -90,6 +90,11 @@ function list(id, values, renderItem) {
   if (!values.length) byID(id).append(element('div', 'panel empty', '暂无数据'));
 }
 let snapshot = null;
+let modelBucket = '10m';
+byID('model-bucket').addEventListener('click', () => {
+  modelBucket = modelBucket === '10m' ? '24h' : '10m';
+  if (snapshot) render(snapshot);
+});
 let receivedAt = 0;
 let heartbeatAt = 0;
 let eventsSignature = '';
@@ -102,11 +107,12 @@ document.querySelectorAll('[data-view]').forEach(button => button.addEventListen
 function agentPanel(agent) {
   const panel = element('article', 'panel' + (agent.enabled ? '' : ' disabled'));
   const header = element('div', 'spread');
-  header.append(element('h3', 'mono', agent.role_id), pill(agent.enabled ? 'Enabled' : 'Disabled', agent.enabled ? 'good' : ''));
+  const status = agent.display_state === 'Running' && agent.last_outcome === 'Failed' ? 'Running（上轮失败重试中）' : agent.display_state;
+  header.append(element('h3', 'mono', agent.role_id), pill(status + (agent.enabled ? '' : ' · Disabled'), agent.display_state === 'Error' ? 'bad' : agent.display_state === 'Running' ? 'good' : ''));
   const fields = element('div', 'fields');
   fields.append(field('NODE', agent.node), field('RUNNER / PROVIDER', agent.runner + ' / ' + (agent.provider || '默认')),
-    field('MODEL', agent.model), field('SESSION PREFIX', agent.session_prefix));
-  panel.append(header, element('p', 'meta', agent.task_slug + ' / ' + agent.room_id), fields);
+    field('MODEL', agent.model), field('SESSION PREFIX', agent.session_prefix), field('LAST ACTIVITY', agent.last_activity_at ? date(agent.last_activity_at) : 'N/A'));
+  panel.append(header, element('p', 'meta', (agent.task_name || agent.task_slug) + ' / ' + agent.room_id), fields);
   for (const turn of agent.turns) {
     const row = element('div', 'turn');
     const elapsed = element('span', 'elapsed mono');
@@ -116,8 +122,14 @@ function agentPanel(agent) {
       element('span', '', turn.reason || '执行中'), element('span', 'turn-id mono', turn.turn_id), elapsed);
     panel.append(row);
   }
-  if (!agent.turns.length) panel.append(element('p', 'meta', '空闲 · 等待派发'));
+  if (!agent.turns.length) panel.append(element('p', 'meta', agent.display_state === 'Error' ? '未恢复错误 · 等待处理' : 'Idle · 等待派发'));
   return panel;
+}
+function roomLabel(state) {
+  return {error:'🚨 error', need_input:'🙋 need_input', active:'🟢 active', done:'✅ done', paused:'⏸️ paused', closed:'closed'}[state] || state;
+}
+function roomTone(state) {
+  return state === 'error' ? 'bad' : state === 'need_input' ? 'warn' : state === 'active' ? 'good' : '';
 }
 function render(state) {
   snapshot = state;
@@ -136,27 +148,39 @@ function render(state) {
   list('tasks', state.tasks, task => {
     const panel = element('article', 'panel');
     const header = element('div', 'spread');
-    header.append(element('h3', '', task.slug), pill(task.status, task.status === 'active' ? 'good' : task.status === 'paused' ? 'warn' : ''));
+    header.append(element('h3', '', task.name || task.slug), pill(roomLabel(task.display_state), roomTone(task.display_state)));
     const fields = element('div', 'fields');
     fields.append(field('COORDINATOR MODEL', task.coordinator_model), field('WORKERS', task.worker_count),
-      field('ACTIVE TURNS', task.active_turns), field('LAST EVENT', task.last_event_at ? date(task.last_event_at * 1000) : 'N/A'));
+      field('ACTIVE TURNS', task.active_turns), field('LAST ACTIVITY', task.last_activity_at ? date(task.last_activity_at) : 'N/A'));
     panel.append(header, element('p', 'meta mono', task.kind + (task.persistent ? ' · persistent' : '') + ' / ' + task.room_id), fields);
     return panel;
   });
   list('coordinators', state.coordinators, agentPanel);
-  list('workers', state.workers, agentPanel);
-  byID('health-window').textContent = '最近 24h · 小时桶起于 ' + date(state.health.from * 1000);
-  list('models', state.models, model => {
+  list('workers', state.rooms, room => {
     const panel = element('article', 'panel');
     const header = element('div', 'spread');
-    header.append(element('h3', 'mono', model.model || '默认模型'), pill(model.status, {healthy:'good', degraded:'warn', alert:'bad'}[model.status]));
+    const running = room.roles.filter(role => role.display_state === 'Running').length;
+    const errors = room.roles.filter(role => role.display_state === 'Error').length;
+    const counts = errors ? errors + ' error' + (running ? ' · ' + running + ' running' : '') : running + ' running';
+    header.append(element('h3', '', room.name || room.slug), pill(roomLabel(room.display_state) + ' · ' + counts, roomTone(room.display_state)));
+    panel.append(header);
+    for (const role of room.roles) panel.append(agentPanel({...role, room_id: room.room_id, task_name: room.name, task_slug: room.slug}));
+    return panel;
+  });
+  const health = modelBucket === '10m' ? state.health : state.health_24h;
+  byID('health-window').textContent = (modelBucket === '10m' ? '最近 10 分钟 · 分钟桶起于 ' : '最近 24h · 小时桶起于 ') + date(health.from * 1000);
+  byID('model-bucket').textContent = modelBucket === '10m' ? '📊 切到 24h' : '📊 切回 10m';
+  list('models', modelBucket === '10m' ? state.models_10m : state.models_24h, model => {
+    const panel = element('article', 'panel');
+    const header = element('div', 'spread');
+    header.append(element('h3', 'mono', model.model), pill(model.turns === 0 ? '0 turns (暂无样本)' : model.status === 'incomplete' ? '采集口径不足' : model.status, {healthy:'good', degraded:'warn', alert:'bad'}[model.status]));
     panel.append(header, element('p', 'meta mono', model.runner + ' / ' + (model.provider || '未记录 / 默认 provider')));
     const metrics = element('div', 'metrics');
-    const contention = [['Fair-share', model.fair_share], ['Queue', model.queue], ['Reconnect', model.reconnect],
-      ['Slow waits >45s', model.slow_wait_count], ['Peak wait', model.peak_wait_seconds.toFixed(1) + 's']];
-    const errors = [['Errors', model.errors], ['HTTP', model.http], ['Timeouts', model.timeouts]];
-    const primary = model.provider === 'model_hub' ? contention : errors;
-    const secondary = model.provider === 'model_hub' ? errors : contention;
+    const primary = [['error_rate', model.error_rate == null ? 'N/A' : model.error_rate.toFixed(1) + '%'],
+      ['err/turns', (model.error_rate == null ? 'N/A' : model.error_turns) + '/' + model.turns]];
+    const secondary = [['Errors', model.errors], ['HTTP', model.http], ['Timeouts', model.timeouts],
+      ['Quota', model.quota], ['Fair-share', model.fair_share], ['Queue', model.queue], ['Reconnect', model.reconnect],
+      ['max_wait(s)', model.peak_wait_seconds.toFixed(1)]];
     for (const metric of [...primary, ['Turns', model.turns], ...secondary]) {
       const [label, value] = metric;
       const cell = element('div', 'metric' + (primary.includes(metric) ? ' primary' : ''));
@@ -164,6 +188,7 @@ function render(state) {
       metrics.append(cell);
     }
     panel.append(metrics);
+    if (model.provider === 'model_hub') panel.append(element('p', 'meta', 'error_rate = 出现 errors / quota / HTTP / timeout / fair_share / queue / reconnect 的去重非中断轮次 ÷ turns；完整采集 ' + model.classified_turns + '/' + model.turns + '。旧样本缺失字段不视为零异常。'));
     return panel;
   });
   const signature = JSON.stringify(state.events);

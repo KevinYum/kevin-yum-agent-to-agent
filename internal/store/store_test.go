@@ -307,6 +307,10 @@ func TestHealthProviderMigrationPreservesLegacyAndSeparatesProviders(t *testing.
 	if err := database.QueryRow("SELECT provider,turns,errors FROM model_health").Scan(&provider, &turns, &failures); err != nil || provider != "" || turns != 2 || failures != 1 {
 		t.Fatal(provider, turns, failures, err)
 	}
+	var classified, affected, quota int
+	if err := database.QueryRow("SELECT classified_turns,affected_turns,quota FROM model_health").Scan(&classified, &affected, &quota); err != nil || classified != 0 || affected != 0 || quota != 0 {
+		t.Fatal("migration fabricated unavailable historical diagnostics", classified, affected, quota, err)
+	}
 	if err := Migrate(ctx, database, migrations, 3, "unused"); err == nil {
 		t.Fatal("old writer accepted incompatible health primary key")
 	}
@@ -378,6 +382,32 @@ func TestBackupFailureDoesNotMigrate(t *testing.T) {
 	}
 	if err := Migrate(context.Background(), database.WriteDB, fstest.MapFS{}, SchemaVersion+1, backup); err == nil {
 		t.Fatal("overwrote backup")
+	}
+}
+
+func TestSchemaFourUpgradeAddsEmptyMinuteBuckets(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "schema4.db")
+	database, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	ctx := context.Background()
+	if err := Migrate(ctx, database, migrations, 4, path+".empty"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`INSERT INTO model_health VALUES(0,'mac','codex','model_hub','shared',2,1,0,0,0,0,0,0,0,0)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, database, migrations, 5, path+".v4"); err != nil {
+		t.Fatal(err)
+	}
+	var count, turns int
+	if err := database.QueryRow("SELECT COUNT(*) FROM model_health_1m").Scan(&count); err != nil || count != 0 {
+		t.Fatal("fabricated minute history", count, err)
+	}
+	if err := database.QueryRow("SELECT turns FROM model_health").Scan(&turns); err != nil || turns != 2 {
+		t.Fatal("lost hourly history", turns, err)
 	}
 }
 

@@ -34,8 +34,12 @@ func TestRoomCreationDefaultsCursorAndPreservesExplicitCursor(t *testing.T) {
 			fmt.Fprint(writer, `{"code":0,"tenant_access_token":"test-token","expire":7200}`)
 			return
 		}
-		creations.Add(1)
-		fmt.Fprint(writer, `{"code":0,"data":{"chat_id":"created-chat"}}`)
+		if request.Method == "POST" {
+			creations.Add(1)
+			fmt.Fprint(writer, `{"code":0,"data":{"chat_id":"created-chat"}}`)
+		} else {
+			fmt.Fprint(writer, `{"code":0,"data":{"name":"Bound chat name"}}`)
+		}
 	}))
 	defer server.Close()
 	control.Feishu.Bot, err = feishu.NewBot("cli_create", "test-secret", lark.WithOpenBaseUrl(server.URL))
@@ -57,6 +61,14 @@ func TestRoomCreationDefaultsCursorAndPreservesExplicitCursor(t *testing.T) {
 		stored, err := control.Store.Room(context.Background(), room.RoomID)
 		if err != nil {
 			t.Fatal(err)
+		}
+		name, err := control.Store.Meta(context.Background(), "chat_name:"+room.RoomID)
+		expectedName := "Bound chat name"
+		if index == 0 {
+			expectedName = room.Slug
+		}
+		if err != nil || name != expectedName {
+			t.Fatal("created or bound chat name not cached", name, err)
 		}
 		if index == 2 {
 			if stored.LastSeenCreateTime != room.LastSeenCreateTime {
