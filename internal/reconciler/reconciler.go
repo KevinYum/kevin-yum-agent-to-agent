@@ -17,6 +17,7 @@ import (
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/broker"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/workflow"
 	"github.com/google/uuid"
 )
 
@@ -37,17 +38,18 @@ type job struct {
 }
 
 type Reconciler struct {
-	Store          *store.Store
-	Broker         *broker.Broker
-	OwnerOpenID    string
-	AdminSocket    string
-	Budget         int
-	NodeAlertGrace time.Duration
-	startedAt      time.Time
-	RestartReady   chan struct{}
-	requests       chan request
-	wake           chan struct{}
-	stopped        chan struct{}
+	Store               *store.Store
+	Broker              *broker.Broker
+	OwnerOpenID         string
+	AdminSocket         string
+	Budget              int
+	NodeAlertGrace      time.Duration
+	WorkerCheckInterval time.Duration
+	startedAt           time.Time
+	RestartReady        chan struct{}
+	requests            chan request
+	wake                chan struct{}
+	stopped             chan struct{}
 }
 
 func defaultWorkerTimeout() int {
@@ -71,7 +73,8 @@ func defaultBudget() int {
 func New(database *store.Store, transport *broker.Broker, owner string) *Reconciler {
 	reconciler := &Reconciler{Store: database, Broker: transport, OwnerOpenID: owner, Budget: defaultBudget(),
 		NodeAlertGrace: 15 * time.Second, startedAt: time.Now(),
-		RestartReady: make(chan struct{}, 1), requests: make(chan request, 128), wake: make(chan struct{}, 1), stopped: make(chan struct{})}
+		WorkerCheckInterval: defaultWorkerCheckInterval(),
+		RestartReady:        make(chan struct{}, 1), requests: make(chan request, 128), wake: make(chan struct{}, 1), stopped: make(chan struct{})}
 	transport.Handle = reconciler.Handle
 	transport.Changed = reconciler.Wake
 	return reconciler
@@ -109,6 +112,10 @@ func (reconciler *Reconciler) Ingest(ctx context.Context, event model.InboxEvent
 
 func (reconciler *Reconciler) Dispatch(ctx context.Context, turn model.Turn) error {
 	return reconciler.call(ctx, request{kind: "dispatch", turn: turn})
+}
+
+func (reconciler *Reconciler) Cancel(ctx context.Context, roomID, turnID, roleID, reason string) error {
+	return reconciler.call(ctx, request{kind: "cancel", turn: model.Turn{RoomID: roomID, TurnID: turnID, RoleID: roleID, Reason: reason}})
 }
 
 func (reconciler *Reconciler) Tick(ctx context.Context) error {
@@ -257,8 +264,14 @@ func addEvent(transaction *store.Tx, roomID, turnID, kind string, payload any) e
 
 func notice(transaction *store.Tx, roomID, turnID, kind, key string, payload any) error {
 	data, _ := json.Marshal(payload)
+	var meta json.RawMessage
+	if text, ok := payload.(string); ok && kind == "reply" {
+		if parsed, _ := ParseReplyMeta(text); parsed.State == "DONE_PAUSED" {
+			meta = json.RawMessage(`{"card_kind":"done","solve_on_ack":true}`)
+		}
+	}
 	return transaction.PutOutbox(model.OutboxItem{OutboxID: uuid.NewString(), RoomID: roomID, TurnID: turnID,
-		Kind: kind, FeishuUUID: uuid.NewSHA1(uuid.NameSpaceOID, []byte(turnID+":"+key)).String(), Payload: data, State: "pending"})
+		Kind: kind, FeishuUUID: uuid.NewSHA1(uuid.NameSpaceOID, []byte(turnID+":"+key)).String(), Payload: data, Meta: meta, State: "pending"})
 }
 
 func (reconciler *Reconciler) apply(transaction *store.Tx, input request, jobs *[]job) error {
@@ -282,6 +295,8 @@ func (reconciler *Reconciler) apply(transaction *store.Tx, input request, jobs *
 		}
 	case "dispatch":
 		return reconciler.dispatch(transaction, input.turn)
+	case "cancel":
+		return reconciler.cancelRequestedTurn(transaction, input.turn, jobs)
 	case "restart":
 		if input.turn.TurnID == "" {
 			return transaction.SetMeta("pending_restart", "ready")
@@ -431,7 +446,11 @@ func (reconciler *Reconciler) control(transaction *store.Tx, event model.InboxEv
 		if room.Status != "closed" {
 			room.Status = "active"
 		}
-		if err := transaction.SetMeta("room_state:"+room.RoomID, "RESUME"); err != nil {
+		if _, err := transaction.Workflow(room.RoomID); errors.Is(err, sql.ErrNoRows) {
+			if err := transaction.SetMeta("room_state:"+room.RoomID, "RESUME"); err != nil {
+				return err
+			}
+		} else if err != nil {
 			return err
 		}
 	} else {
@@ -457,6 +476,9 @@ func (reconciler *Reconciler) control(transaction *store.Tx, event model.InboxEv
 				if err := transaction.PutTurn(turn); err != nil {
 					return err
 				}
+				if err := reconciler.settleWorkflowTurn(transaction, turn); err != nil {
+					return err
+				}
 			} else if err := cancelTurn(transaction, turn, jobs); err != nil {
 				return err
 			}
@@ -469,6 +491,9 @@ func (reconciler *Reconciler) control(transaction *store.Tx, event model.InboxEv
 		}
 	}
 	if err := transaction.PutRoom(room); err != nil {
+		return err
+	}
+	if err := notice(transaction, room.RoomID, event.MessageID, "status_card", "command", command); err != nil {
 		return err
 	}
 	return transaction.InputState([]string{event.MessageID}, "committed", "")
@@ -566,14 +591,28 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 	if turn.Result != nil {
 		return nil
 	}
+	cancelReason, err := transaction.Meta("turn_cancel_reason:" + turn.TurnID)
+	if err != nil {
+		return err
+	}
+	if err := clearWorkerMarkers(transaction, turn.TurnID); err != nil {
+		return err
+	}
 	agent, err := transaction.Agent(turn.RoomID, turn.RoleID)
 	if err != nil {
 		return err
 	}
 	if result.SessionEpoch != agent.SessionEpoch {
-		_, err := transaction.Settle(model.Result{TurnID: turn.TurnID, SessionEpoch: turn.SessionEpoch,
-			Phase: model.Interrupted, Reason: "stale_epoch", InputEvidence: "Unknown"})
-		return err
+		stale := model.Result{TurnID: turn.TurnID, SessionEpoch: turn.SessionEpoch,
+			Phase: model.Interrupted, Reason: "stale_epoch", InputEvidence: "Exact"}
+		if cancelReason != "" {
+			stale.Reason = operatorCancelReason(cancelReason)
+		}
+		if _, err := transaction.Settle(stale); err != nil {
+			return err
+		}
+		turn.Phase, turn.Reason, turn.Result = stale.Phase, stale.Reason, &stale
+		return reconciler.settleWorkflowTurn(transaction, turn)
 	}
 	if !result.Phase.Terminal() || (result.InputEvidence != "Exact" && result.InputEvidence != "Unknown") {
 		return errors.New("invalid terminal result")
@@ -583,7 +622,10 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 			return errors.New("invalid committed input cursor")
 		}
 	}
-	unknown := result.Phase == model.Interrupted && result.InputEvidence == "Unknown"
+	if result.Phase == model.Interrupted && cancelReason != "" {
+		result.Reason = operatorCancelReason(cancelReason)
+	}
+	unknown := result.Phase == model.Interrupted && result.InputEvidence == "Unknown" && !operatorCancelled(result.Reason)
 	result.Health.Error = result.Phase == model.Failed
 	result.Health.Interrupted = result.Phase == model.Interrupted
 	changed, err := transaction.Settle(result)
@@ -615,7 +657,7 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 	if err := transaction.InputState(result.CommittedInputIDs, "committed", turn.TurnID); err != nil {
 		return err
 	}
-	if result.Phase != model.Interrupted {
+	if result.Phase != model.Interrupted || operatorCancelled(result.Reason) {
 		if err := transaction.InputState(turn.InputIDs, "superseded", turn.TurnID); err != nil {
 			return err
 		}
@@ -625,6 +667,12 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 	}
 	if err := addEvent(transaction, turn.RoomID, turn.TurnID, "Turn"+string(result.Phase), result.Reason); err != nil {
 		return err
+	}
+	if turn.WorkflowNodeID != "" {
+		turn.Phase, turn.Reason, turn.Result = result.Phase, result.Reason, &result
+		if err := reconciler.settleWorkflowTurn(transaction, turn); err != nil {
+			return err
+		}
 	}
 	if result.Phase == model.Failed || unknown {
 		if err := notice(transaction, turn.RoomID, turn.TurnID, "alert", "error", map[string]string{
@@ -637,11 +685,27 @@ func (reconciler *Reconciler) result(transaction *store.Tx, node string, result 
 		"action": "remove", "input_ids": turn.InputIDs}); err != nil {
 		return err
 	}
+	if turn.WorkflowNodeID != "" {
+		return nil
+	}
+	_, workflowErr := transaction.Workflow(turn.RoomID)
+	if workflowErr != nil && !errors.Is(workflowErr, sql.ErrNoRows) {
+		return workflowErr
+	}
+	meta, _ := ParseReplyMeta(result.Reply)
+	if meta.RetryNode != "" {
+		if err := notice(transaction, turn.RoomID, turn.TurnID, "status_card", "node_retry",
+			"临时轮次忽略 NODE_RETRY；请使用 a2a ctl workflow retry --step <step>。"); err != nil {
+			return err
+		}
+	}
 	if agent.RoleType == "coordinator" {
 		if result.Phase == model.Succeeded {
 			reply, targets := nextTargets(result.Reply)
-			if err := applyReplyState(transaction, turn.RoomID, reply); err != nil {
-				return err
+			if errors.Is(workflowErr, sql.ErrNoRows) {
+				if err := applyReplyState(transaction, turn.RoomID, reply); err != nil {
+					return err
+				}
 			}
 			_, body := ReplyState(reply)
 			room, err := transaction.Room(turn.RoomID)
@@ -748,6 +812,12 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 	if err := reconciler.mergeInputs(transaction, jobs); err != nil {
 		return err
 	}
+	if err := reconciler.reconcileWorkflows(transaction, jobs); err != nil {
+		return err
+	}
+	if err := reconciler.checkLongRunningWorkers(transaction, time.Now()); err != nil {
+		return err
+	}
 	turns, err := transaction.Turns("WHERE phase='Queued'")
 	if err != nil {
 		return err
@@ -798,8 +868,10 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 				turn.Request = &model.Start{TurnID: turn.TurnID, SessionEpoch: turn.SessionEpoch,
 					Agent: agent, Prompt: turn.Prompt, InputIDs: turn.InputIDs,
 					TimeoutSeconds: defaultWorkerTimeout()}
-				if agent.RoleType == "coordinator" {
+				if agent.RoleType == "coordinator" || strings.HasPrefix(turn.CauseID, "long_check:") {
 					turn.Request.AdminSocket = reconciler.AdminSocket
+				}
+				if agent.RoleType == "coordinator" {
 					turn.Request.TimeoutSeconds = 900
 					if agent.SessionID == "" {
 						turn.Request.Prompt = coordinatorGuide + "\n\n" + turn.Prompt
@@ -814,14 +886,22 @@ func (reconciler *Reconciler) reconcile(transaction *store.Tx, states map[string
 		if err := transaction.PutTurn(turn); err != nil {
 			return err
 		}
+		if turn.Phase.Terminal() {
+			if err := reconciler.settleWorkflowTurn(transaction, turn); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
 
 const coordinatorGuide = `你是唯一向用户发声的角色；收到指令先简短、及时回复用户。
+回复可用独立行 CARD_TITLE: <24字内标题>、TASK_STATE: NEED_INPUT|DONE_PAUSED|ACTIVE。
+工作流由 DAG 自动调度；用 a2a ctl workflow show|set|retry|skip 管理，activate/approve、/solved 仅可转达人类确认，禁止自批；完成只发待验收绿卡。
+[WORKFLOW_NODE] 验收需打回时用 NODE_RETRY: <上游step> <原因>；工作流轮次不要使用 NEXT_TARGET 或自行派单。
 fork worker 用 a2a ctl role attach --role worker-<name> --workdir <dir>；异步派单用 a2a ctl dispatch --role worker-<name> --text "..."，或回复末尾独立行 NEXT_TARGET: @worker-<name>。
 独立子任务群用 a2a ctl room create --room-id t_<id> --slug "<name>" --workdir <dir>。
-Worker 完工或失败后，Hub 会自动以 [WORKER_RESULT] 唤醒你汇总回复用户。
+自由派单 Worker 完工或失败后以 [WORKER_RESULT] 唤醒你；[LONG_RUNNING_TURN] 只检查进展，确认卡死才用 a2a ctl turn cancel --room <room> --turn-id <turn>，不可因耗时长盲杀。
 长报告用 a2a ctl artifact publish --room "$A2A_ROOM_ID" --file <md> 发布飞书云文档；Hub 重启一律由总控群统一统筹，子任务群调用 a2a ctl hub restart --text "<原因>" 将自动转交总控群处理。`
 
 func (reconciler *Reconciler) mergeInputs(transaction *store.Tx, jobs *[]job) error {
@@ -829,7 +909,7 @@ func (reconciler *Reconciler) mergeInputs(transaction *store.Tx, jobs *[]job) er
 	if err != nil {
 		return err
 	}
-	turns, err := transaction.Turns("WHERE phase IN ('Queued','Running') OR (phase='Interrupted' AND reason='Unknown')")
+	turns, err := transaction.Turns("WHERE workflow_node_id='' AND (phase IN ('Queued','Running') OR (phase='Interrupted' AND reason='Unknown'))")
 	if err != nil {
 		return err
 	}
@@ -893,13 +973,31 @@ func (reconciler *Reconciler) mergeInputs(transaction *store.Tx, jobs *[]job) er
 			}
 			queued.Prompt += event.Body
 		}
-		parents, err := transaction.Turns("WHERE room_id=? AND role_id=? AND session_epoch=? AND phase='Interrupted'", first.RoomID, first.TargetRole, agent.SessionEpoch)
+		parents, err := transaction.Turns("WHERE room_id=? AND role_id=? AND session_epoch=? AND phase='Interrupted' AND workflow_node_id=''", first.RoomID, first.TargetRole, agent.SessionEpoch)
 		if err != nil {
 			return err
 		}
 		for _, parent := range parents {
 			if len(queued.InputIDs) > 0 && slices.Contains(parent.InputIDs, queued.InputIDs[0]) {
 				queued.ParentTurnID, queued.CauseID = parent.TurnID, parent.CauseID
+			}
+		}
+		if agent.RoleType == "coordinator" {
+			wf, err := transaction.Workflow(first.RoomID)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if err == nil && (wf.Status == model.WorkflowActive || wf.Status == model.WorkflowDraft || wf.Status == model.WorkflowWaitingGate) {
+				done, total := workflow.Progress(wf)
+				var steps []string
+				for _, node := range wf.Spec.Nodes {
+					state := wf.State.Nodes[node.ID]
+					if !workflow.Complete(state) {
+						steps = append(steps, node.ID+"="+string(state.Status))
+					}
+				}
+				queued.Prompt = fmt.Sprintf("[WORKFLOW_STATE]\ntemplate=%s status=%s done=%d/%d\n%s\n\n",
+					wf.Template, wf.Status, done, total, strings.Join(steps, " ")) + queued.Prompt
 			}
 		}
 		if err := transaction.PutTurn(*queued); err != nil {

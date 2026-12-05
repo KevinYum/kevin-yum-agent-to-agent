@@ -7,7 +7,7 @@
 - **灵活拓扑（`1 Coordinator + 0–N Worker + 0–1 Auditor`）**：支持纯 Coordinator 常驻群（如 `A2A 总控台`，`patrol=0m`，可直接查代码/答问题/改简单文件），也支持随时用 `attach-role` 热挂载/卸载多个并行 Worker（`worker` / `worker-1` / `worker-fe`）与 Auditor。
 - **原生飞书群语音输入（方案 3 · 飞书 `speech_to_text`）**：在群里直接按住发语音条，自动经 `lark-cli` 下载 → `uv` 缓存的 `imageio-ffmpeg` 解码 16kHz PCM → 飞书开放平台 ASR（>55s 自动按 50s 分片）→ 蓝卡顶部回显转写原文并缓存归档。
 - **即时表情确认 + 人类对话零 debounce 抢占**：收到消息 `<300ms` 自动贴 `OnIt` 表情确认、回复完成后自动撤销；连发消息直接 `SIGINT` 打断 Coordinator 的人类对话轮次，基于 `agy` `stream-json` 的 `user_input DONE` 精确 ACK 合并 Confirm 回显。巡检/Worker 交棒轮次不被普通消息误杀，排队后立即处理；`/new /pause /stop /close` 仍立即抢占。
-- **置顶实时状态与收口提醒**：每群一张原位刷新的状态活卡，列清启用角色、模型@主机、运行态与 `始于 HH:MM`；仅状态变更和 `/status` 刷新，无定时推送。底部直接聚合 `model-health.jsonl` 的错误率、fair-share/排队/重连与慢步峰值。`NEED_INPUT` / `DONE_PAUSED` 自动 `@owner`；一次性群全部交付与合入完成才标 `[SOLVED]`，待拍板合入/推送时用 `NEED_INPUT`，恢复时移除前缀。
+- **置顶实时状态与收口提醒**：Go 工作流任务双置顶「任务档案 + 实时进度」，静态结构/动态状态 DAG 分离，图片不可用时自动回退文字；总控仍单卡。`NEED_INPUT` / `DONE_PAUSED` 自动 `@owner`，完成只发待验收绿卡；群主点完成卡 👍/OK/DONE、发 `/solved` 或批准最终门后才标 `[SOLVED]`，新工作自动移除。详见 [工作流指南](docs/workflow-v2.md)。
 - **双模式通信 + 统一运行目录**：支持 `feishu`（默认）与 `local`（零飞书文件总线）双模式；所有任务与常驻群运行态统一存放在本仓被 `.gitignore` 忽略的 `tasks/` 目录下。
 
 ---
@@ -78,7 +78,7 @@ Models 按 `(runner, provider, model)` 跨节点聚合，空模型名归一化�
 
 Schema 5 增加 quota、去重异常轮次和完整采集轮次；Runner 的 `signal_version=1` 标识新版诊断采集，仅扫描错误/状态/重连事件及 stderr，禁止扫描工具输出或正常回复。主动中断不进入错误率分子或分母；绝对诊断计数仍保留。旧桶/旧 Node 的 model_hub 样本缺失新采集口径，不伪造为 0%，显示 `error_rate N/A · 采集口径不足` 与完整采集覆盖量，直到窗口内样本全部由新版采集。统计在轮次结算时入库，不将尚未结算的 Running 轮次当作成功样本。历史空 provider 仍不推断归属；升级后不支持旧版写入器回退。
 
-置顶卡使用三层刷新契约：Class 1 为节点 Ready/NotReady、房间状态/群名、角色运行态、TurnFailed、新模型异常与 **10m** 错误率跨档，事件唤醒后立即 Request，5s Debounce / 15s MaxWait；Class 2 为正常成功的统计微变和 Recent Events，每 **2m** 合刷；Class 3 对不含底部时间戳的完整业务 JSON 做 SHA-256，未变化零 PATCH，指纹持久化并保留折叠面板状态。底部统一为 `最近刷新：YYYY-MM-DD HH:mm:ss 北京时间`，手动刷新绕过去重，先返回工作中卡片，再异步原位 PATCH 最新全量快照。Web SSE 仍为 2s，不受卡片合刷频率限制。
+置顶卡使用三层刷新契约：Class 1 为节点 Ready/NotReady、房间状态/群名、角色运行态、TurnFailed、新模型异常与 **10m** 错误率跨档，事件唤醒后立即 Request，5s Debounce / 15s MaxWait；Class 2 为正常成功的统计微变和 Recent Events，每 **2m** 合刷；Class 3 对不含底部时间戳的完整业务 JSON 做 SHA-256，未变化零 PATCH，指纹持久化。所有面板及房间子面板默认折叠，刷新不强制展开；任务房间标题附 error / need_input / active 摘要，模型标题标明窗口。底部统一为 `最近刷新：YYYY-MM-DD HH:mm:ss 北京时间`，手动刷新绕过去重，先返回工作中卡片，再异步原位 PATCH 最新全量快照。Web SSE 仍为 2s，不受卡片合刷频率限制。
 
 房间等待输入/完成、角色错误/恢复和展示配额改变属于 Class 1；离散指纹先按房间/角色 ID 规范化，因此仅活动时间改变引起的顺序变化仍走 Class 2，不会突破 2m 合刷契约。
 
@@ -95,9 +95,13 @@ a2a ctl dispatch --role worker-dev --text "完成实现并回报验证结果"
 a2a ctl artifact publish --room "$A2A_ROOM_ID" --file report.md
 ```
 
-子进程接收 `A2A_ADMIN_SOCKET / A2A_ROOM_ID / A2A_ROLE_ID / A2A_TURN_ID`，不继承节点令牌与飞书密钥。Unix socket 必须在执行节点可访问。`dispatch` 从当前 Turn 继承 CauseID / ParentTurnID；外部调用无 Turn 时建立新 CauseID，不允许 Coordinator 自派发。Coordinator 首次会话带五行操作引导，回复中的独立 `NEXT_TARGET: @worker-dev` 行会被剥离并派发（支持多个目标），控制行之外无正文时发送确认卡。
+子进程接收 `A2A_ADMIN_SOCKET / A2A_ROOM_ID / A2A_ROLE_ID / A2A_TURN_ID`，不继承节点令牌与飞书密钥。Unix socket 必须在执行节点可访问。`dispatch` 从当前 Turn 继承 CauseID / ParentTurnID；外部调用无 Turn 时建立新 CauseID，不允许 Coordinator 自派发。Coordinator 首次会话带精简操作引导，自由聊天回复中的独立 `NEXT_TARGET: @worker-dev` 行会被剥离并派发（支持多个目标），控制行之外无正文时发送确认卡。
 
-Coordinator / Worker 单轮硬超时分别为 900 / 1800 秒，超时清理进程组并上报 `turn_timeout`；主动取消仍为 `Interrupted / cancelled`。恢复会话失效时清空会话，下一轮重新建立、不当轮自动重试。Worker 所有终态通过 `[WORKER_RESULT] role=… phase=… reason=…` 回传 Coordinator；暂停房间保留待处理回调，关闭房间不再启动新轮次。失败红卡携带角色、阶段、Turn 与 stderr 末行摘要，Coordinator 失败时提示重试或 `/new`。
+Coordinator 单轮硬超时为 900 秒；Worker 无固定硬超时，默认每 20 分钟软巡检（`A2A_WORKER_CHECK_INTERVAL`，`<=0` 关闭），优先唤醒 worker-auditor，否则 Coordinator。巡检只检查进展，确认卡死才用 `a2a ctl turn cancel --room <id> --turn-id <id>`（或 `--role <role>`、群内 `/cancel <role>`）显式取消；DAG 节点停在失败，需 `/retry` 或 `/skip`，不会自动循环重启。详见 [工作流执行与恢复](docs/workflow-v2.md)。恢复会话失效时清空会话，下一轮重新建立、不当轮自动重试。自由派单 Worker 的终态通过 `[WORKER_RESULT] role=… phase=… reason=…` 回传 Coordinator；暂停房间保留待处理回调，关闭房间不再启动新轮次。失败红卡携带角色、阶段、Turn 与 stderr 末行摘要，Coordinator 失败时提示重试或 `/new`。
+
+### 标准任务工作流（RFC-002 v2.1）
+
+新任务默认 `dev-ship` 草稿（设计确认 → worker-coder 实现 → 验收），可选 `batch-case`、`quick-fix` 或 `--template none`；总控默认无工作流。`/approve` 激活或批准门，`/retry <step>` 重跑，`/skip <step>` 跳过，`/workflow` 查看。门不暂停房间，Worker 默认静默，任务置顶卡及 Web Tasks 展示实时 DAG。CLI、状态隔离、自审批护栏和 Schema 6 回退要求见 [工作流说明](docs/workflow-v2.md)；隔离试验用 `python3 scripts/workflow_trial.py`。
 
 ### 1. Mac 与 `BOE-CN` 软链全局 Skill `agent-to-agent`
 ```bash

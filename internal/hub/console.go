@@ -4,7 +4,9 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"slices"
 	"time"
@@ -111,6 +113,29 @@ func (hub *Hub) snapshots(ctx context.Context) error {
 		for _, room := range state.Rooms {
 			if room.Status == "closed" {
 				continue
+			}
+			if room.Kind == "task" {
+				wf, err := hub.Store.Workflow(ctx, room.ID)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					slog.Warn("Snapshot workflow read failed", "room", room.ID, "error", err)
+					continue
+				}
+				if err == nil {
+					taskRoom, err := hub.Store.Room(ctx, room.ID)
+					if err != nil {
+						slog.Warn("Snapshot task room read failed", "room", room.ID, "error", err)
+						continue
+					}
+					turns, err := hub.Store.Turns(ctx, "WHERE room_id=? AND phase IN ('Queued','Running')", room.ID)
+					if err != nil {
+						slog.Warn("Snapshot workflow turns read failed", "room", room.ID, "error", err)
+						continue
+					}
+					if err := hub.workflowCards(ctx, taskRoom, wf, turns); err != nil {
+						slog.Warn("Workflow cards failed", "room", room.ID, "error", err)
+					}
+					continue
+				}
 			}
 			hub.consoleMu.Lock()
 			view := hub.consoleView(room.ID)

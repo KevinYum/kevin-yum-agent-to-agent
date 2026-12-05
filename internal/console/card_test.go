@@ -221,3 +221,54 @@ func TestCardModelBucketAndLoadingActions(t *testing.T) {
 		}
 	}
 }
+
+func TestCardRefreshKeepsEveryPanelCollapsed(t *testing.T) {
+	state := Snapshot{Rooms: []Room{
+		{ID: "concierge", Kind: "concierge", Status: "active"},
+		{ID: "error", Kind: "task", Status: "active", Roles: []Role{{ID: "worker-error", Enabled: true, LastOutcome: "Failed"}}},
+		{ID: "waiting", Kind: "task", Status: "active", RoomState: "NEED_INPUT"},
+		{ID: "running", Kind: "task", Status: "paused", RoomState: "NEED_INPUT",
+			Roles: []Role{{ID: "worker-run", Enabled: true, Turns: []Turn{{Phase: "Running"}}}}},
+		{ID: "done", Kind: "task", Status: "paused", RoomState: "DONE_PAUSED"},
+	}}
+	for _, roomID := range []string{"concierge", "running"} {
+		for _, bucket := range []string{"10m", "24h"} {
+			for _, refreshing := range []bool{false, true} {
+				card := RenderCardView(state, roomID, "", bucket, refreshing)
+				panels := 0
+				var check func(any)
+				check = func(value any) {
+					switch value := value.(type) {
+					case map[string]any:
+						if value["tag"] == "collapsible_panel" {
+							panels++
+							if value["expanded"] != false {
+								t.Fatalf("refresh or bucket rendering reopened a collapsed panel: room=%s bucket=%s refreshing=%t panel=%v", roomID, bucket, refreshing, value["header"])
+							}
+						}
+						for _, child := range value {
+							check(child)
+						}
+					case []any:
+						for _, child := range value {
+							check(child)
+						}
+					}
+				}
+				check(card)
+				if panels < 4 {
+					t.Fatal("fixture must cover top-level panels and room subpanels", panels)
+				}
+				elements := card["body"].(map[string]any)["elements"].([]any)
+				modelTitle := elements[2].(map[string]any)["header"].(map[string]any)["title"].(map[string]string)["content"]
+				wantTitle := "模型 · 最近 10 分钟"
+				if bucket == "24h" {
+					wantTitle = "模型 · 最近 24h（小时桶）"
+				}
+				if modelTitle != wantTitle {
+					t.Fatal("collapsed model panel lost its window label", modelTitle)
+				}
+			}
+		}
+	}
+}

@@ -14,19 +14,24 @@ import (
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/reconciler"
 	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/workflow"
 	"github.com/google/uuid"
 )
 
 type Command struct {
-	Operation string      `json:"operation"`
-	Room      model.Room  `json:"room"`
-	Agent     model.Agent `json:"agent"`
-	Timer     model.Timer `json:"timer"`
-	TurnID    string      `json:"turn_id"`
-	MessageID string      `json:"message_id"`
-	Text      string      `json:"text"`
-	Path      string      `json:"path"`
-	Name      string      `json:"name"`
+	Template  string          `json:"template,omitempty"`
+	Step      string          `json:"step,omitempty"`
+	Approve   string          `json:"approve,omitempty"`
+	Spec      json.RawMessage `json:"spec,omitempty"`
+	Operation string          `json:"operation"`
+	Room      model.Room      `json:"room"`
+	Agent     model.Agent     `json:"agent"`
+	Timer     model.Timer     `json:"timer"`
+	TurnID    string          `json:"turn_id"`
+	MessageID string          `json:"message_id"`
+	Text      string          `json:"text"`
+	Path      string          `json:"path"`
+	Name      string          `json:"name"`
 }
 
 func DefaultAgent(agent model.Agent) model.Agent {
@@ -95,6 +100,23 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 		if room.Kind == "" {
 			room.Kind = "task"
 		}
+		if room.Kind != "task" && room.Kind != "concierge" {
+			return nil, errors.New("room kind must be task or concierge")
+		}
+		template := command.Template
+		if template == "" {
+			template = "dev-ship"
+			if room.Kind == "concierge" {
+				template = "none"
+			}
+		}
+		spec, err := workflow.Template(template)
+		if err != nil {
+			return nil, err
+		}
+		if room.Kind == "concierge" && template != "none" {
+			return nil, errors.New("concierge rooms cannot have workflows")
+		}
 		room.Status = "active"
 		if room.LastSeenCreateTime == 0 {
 			room.LastSeenCreateTime = time.Now().UnixMilli()
@@ -124,7 +146,7 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 				return nil, err
 			}
 		}
-		err := hub.Store.Write(ctx, func(transaction *store.Tx) error {
+		err = hub.Store.Write(ctx, func(transaction *store.Tx) error {
 			if _, err := transaction.Room(room.RoomID); err == nil {
 				return errors.New("room already exists")
 			} else if !errors.Is(err, sql.ErrNoRows) {
@@ -138,7 +160,17 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 					return err
 				}
 			}
-			return transaction.PutAgent(agent)
+			if err := transaction.PutAgent(agent); err != nil {
+				return err
+			}
+			if template != "none" {
+				wf, err := workflow.New(room.RoomID, spec)
+				if err != nil {
+					return err
+				}
+				return transaction.PutWorkflow(wf)
+			}
+			return nil
 		})
 		if err == nil && !createdChat && !hub.Config.Offline {
 			if refreshErr := hub.Feishu.RefreshChatName(ctx, room.RoomID, room.ChatID); refreshErr != nil {
@@ -161,6 +193,13 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 		text := command.Text
 		if command.Operation != "say" {
 			text = "/" + strings.TrimPrefix(command.Operation, "room ")
+		}
+		if command.Operation == "say" && (strings.HasPrefix(strings.TrimSpace(text), "/approve") || strings.HasPrefix(strings.TrimSpace(text), "/solved")) {
+			if err := hub.Store.Write(ctx, func(transaction *store.Tx) error {
+				return requireHumanApprovalOrigin(transaction, command.TurnID)
+			}); err != nil {
+				return nil, err
+			}
 		}
 		if command.MessageID == "" {
 			command.MessageID = uuid.NewString()
@@ -186,7 +225,7 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 		}
 		return command.MessageID, hub.Reconciler.Ingest(ctx, model.InboxEvent{
 			MessageID: command.MessageID, RoomID: command.Room.RoomID, SenderOpenID: hub.Config.OwnerOpenID,
-			Source: "cli", TargetRole: command.Agent.RoleID, Body: text})
+			Source: "cli", TargetRole: command.Agent.RoleID, Body: text, CallerTurnID: command.TurnID})
 	case "role attach", "role detach", "role move":
 		err := hub.Store.Write(ctx, func(transaction *store.Tx) error {
 			agent := command.Agent
@@ -273,9 +312,98 @@ func (hub *Hub) Execute(ctx context.Context, command Command) (any, error) {
 		return hub.Artifacts.Publish(ctx, command.Path, command.Name, time.Now())
 	case "migrate-v1":
 		return hub.MigrateV1(ctx, command.Path)
+	case "workflow show", "workflow set", "workflow activate", "workflow approve", "workflow retry", "workflow skip":
+		return hub.workflowCommand(ctx, command)
+	case "turn cancel":
+		err := hub.Reconciler.Cancel(ctx, command.Room.RoomID, command.TurnID, command.Agent.RoleID, command.Text)
+		return map[string]bool{"ok": err == nil}, err
 	default:
 		return nil, fmt.Errorf("unknown operation %q", command.Operation)
 	}
+}
+
+func requireHumanApprovalOrigin(transaction *store.Tx, callerTurnID string) error {
+	if callerTurnID == "" {
+		return nil
+	}
+	turn, err := transaction.Turn(callerTurnID)
+	if err != nil || turn.Trigger != "human" || turn.WorkflowNodeID != "" {
+		return errors.New("workflow approval requires an ad-hoc human turn or terminal operator")
+	}
+	return nil
+}
+
+func (hub *Hub) workflowCommand(ctx context.Context, command Command) (any, error) {
+	var result any
+	err := hub.Store.Write(ctx, func(transaction *store.Tx) error {
+		room, err := transaction.Room(command.Room.RoomID)
+		if err != nil {
+			return err
+		}
+		if room.Kind == "concierge" || room.Status == "closed" {
+			return errors.New("workflow commands require a non-closed task room")
+		}
+		action := strings.TrimPrefix(command.Operation, "workflow ")
+		if action == "activate" || action == "approve" {
+			if err := requireHumanApprovalOrigin(transaction, command.TurnID); err != nil {
+				return err
+			}
+		}
+		if action == "set" {
+			existing, err := transaction.Workflow(room.RoomID)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if existing.State.Activated {
+				return errors.New("workflow set is draft-only")
+			}
+			if command.Template != "" && len(command.Spec) != 0 {
+				return errors.New("choose template or spec, not both")
+			}
+			if command.Template == "none" {
+				_, err := transaction.Exec("DELETE FROM workflows WHERE room_id=?", room.RoomID)
+				result = "none"
+				return err
+			}
+			var spec model.WorkflowSpec
+			if command.Template != "" {
+				spec, err = workflow.Template(command.Template)
+			} else {
+				err = json.Unmarshal(command.Spec, &spec)
+			}
+			if err != nil {
+				return err
+			}
+			wf, err := workflow.New(room.RoomID, spec)
+			if err != nil {
+				return err
+			}
+			if err := transaction.PutWorkflow(wf); err != nil {
+				return err
+			}
+		} else if action != "show" {
+			step := command.Step
+			if action == "activate" {
+				step = command.Approve
+			}
+			receipt, err := reconciler.WorkflowControl(transaction, room.RoomID, action, step, command.Text)
+			if err != nil {
+				return err
+			}
+			payload, _ := json.Marshal(receipt)
+			if err := transaction.PutOutbox(model.OutboxItem{OutboxID: uuid.NewString(), RoomID: room.RoomID,
+				Kind: "status_card", FeishuUUID: uuid.NewString(), Payload: payload, State: "pending"}); err != nil {
+				return err
+			}
+		}
+		wf, err := transaction.Workflow(room.RoomID)
+		result = wf
+		return err
+	})
+	if err == nil {
+		hub.Reconciler.Wake()
+	}
+	return result, err
 }
 
 func (hub *Hub) restartCommand(ctx context.Context, command Command) (any, error) {

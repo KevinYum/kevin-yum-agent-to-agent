@@ -1,0 +1,126 @@
+package feishu
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/model"
+	"github.com/KevinYum/kevin-yum-agent-to-agent/internal/store"
+	"golang.org/x/time/rate"
+)
+
+func TestSemanticCardsAndPreview(t *testing.T) {
+	for _, test := range []struct {
+		name, kind, room, text, metadata, title, color string
+		mention                                        bool
+	}{
+		{"alert", "alert", "task", `{"tag":"ROLE_ERROR","role_id":"worker-1","phase":"Failed","reason":"exit","node_id":"build","attempt":1,"limit":3,"disposition":"自动重试中"}`, "", "🚨 异常告警 · worker-1 (Failed)", "red", true},
+		{"receipt", "status_card", "task", `"TASK_STATE: NEED_INPUT\nreceipt"`, "", "⚙️ 系统回执", "grey", false},
+		{"node-warning", "status_card", "task", `{"tag":"waiting_node","reason":"boe-cn is NotReady"}`, "", "⚠️ 节点状态告警", "orange", false},
+		{"gate", "reply", "task", `"CARD_TITLE: 方案\nbody"`, `{"card_kind":"gate"}`, "🙋 待你拍板 · 方案", "purple", true},
+		{"done", "reply", "task", `"body"`, `{"card_kind":"done","title":"验收"}`, "✅ 已完成 · 待验收 · 验收", "green", true},
+		{"milestone", "reply", "task", `"TASK_STATE: ACTIVE\nbody"`, "", "📊 进展同步", "turquoise", false},
+		{"concierge", "reply", "concierge", `"body"`, "", "🧭 总控台", "blue", false},
+		{"coordinator", "reply", "task", `"body"`, "", "🧭 Coordinator", "blue", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			card := ReplyCardWithContext(json.RawMessage(test.text), test.kind, CardContext{RoomKind: test.room, Owner: "owner", Meta: json.RawMessage(test.metadata)})
+			header := card["header"].(map[string]any)
+			body := card["body"].(map[string]any)["elements"].([]any)[0].(map[string]string)["content"]
+			if header["template"] != test.color || header["title"].(map[string]string)["content"] != test.title ||
+				strings.Contains(body, "<at") != test.mention || strings.Contains(body, "TASK_STATE:") || strings.Contains(body, "CARD_TITLE:") {
+				t.Fatal(card)
+			}
+			config := card["config"].(map[string]any)
+			if config["update_multi"] != true || strings.Contains(config["summary"].(map[string]string)["content"], "<at") {
+				t.Fatal(config)
+			}
+		})
+	}
+	summary := CardSummary("**标题**", "<at id=owner></at>\n# `代码` [链接](https://example.test)\t"+strings.Repeat("界", 70))
+	if !utf8.ValidString(summary) || len([]rune(summary)) != 60 || !strings.HasSuffix(summary, "…") || !strings.HasPrefix(summary, "标题：代码 链接 界") ||
+		strings.ContainsAny(summary, "<>`#*") {
+		t.Fatal(summary)
+	}
+	board := pinnedCard("board", "任务看板 · **build** <at id=owner></at> (1/3)\nbody", "blue")
+	if preview := board["config"].(map[string]any)["summary"].(map[string]string)["content"]; preview != "任务看板 · build (1/3)" {
+		t.Fatal(preview)
+	}
+}
+
+func TestWorkflowOutboxAndPinnedColorSizeThroughTransport(t *testing.T) {
+	received := make(chan string, 10)
+	adapter, _ := setup(t, func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method == "PATCH" || strings.HasSuffix(request.URL.Path, "/messages") {
+			var payload struct {
+				Content string `json:"content"`
+			}
+			if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+				t.Error(err)
+			}
+			received <- payload.Content
+		}
+		fmt.Fprint(writer, `{"code":0,"data":{"message_id":"card"}}`)
+	})
+	ctx := context.Background()
+	if err := adapter.Store.Write(ctx, func(transaction *store.Tx) error {
+		if _, err := transaction.Exec("UPDATE rooms SET kind='task'"); err != nil {
+			return err
+		}
+		return transaction.PutOutbox(model.OutboxItem{OutboxID: "workflow", RoomID: "room", Kind: "reply", FeishuUUID: "workflow",
+			Payload: json.RawMessage(`"done"`), Meta: json.RawMessage(`{"card_kind":"done","title":"交付"}`), State: "pending"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := adapter.FlushMessages(ctx); err != nil {
+		t.Fatal(err)
+	}
+	raw := <-received
+	if !strings.Contains(raw, "✅ 已完成 · 待验收 · 交付") || !strings.Contains(raw, `"template":"green"`) {
+		t.Fatal(raw)
+	}
+	cards := NewCards(adapter.Store, adapter.Bot)
+	cards.Limiter = rate.NewLimiter(rate.Inf, 1)
+	now := time.Now()
+	for _, color := range []string{"blue", "purple", "purple"} {
+		if err := cards.UpdateWithColor(ctx, "room", "📋 任务看板 · test", "same", color, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(received) != 2 {
+		t.Fatal("color-only update suppressed or unchanged update repeated", len(received))
+	}
+	<-received
+	if raw = <-received; !strings.Contains(raw, `"template":"purple"`) {
+		t.Fatal(raw)
+	}
+	cards.RequestWithColor("room", "title", "body", "blue", now)
+	cards.mu.Lock()
+	update := cards.pending["room"]
+	update.dirty = false
+	cards.pending["room"] = update
+	cards.mu.Unlock()
+	cards.RequestWithColor("room", "title", "body", "red", now.Add(time.Second))
+	if !cards.pending["room"].dirty || cards.pending["room"].content.Color != "red" {
+		t.Fatal("color equality ignored")
+	}
+	large := "任务看板 · active (1/32)\n**状态**：active\n✅ 1 已完成\n🔄 build\n🙋 review\n❌ failed\n" + strings.Repeat("<&字", 20000)
+	if err := cards.UpdateWithColor(ctx, "room", "📋 任务看板 · test", large, "red", now); err != nil {
+		t.Fatal(err)
+	}
+	raw = <-received
+	if len(raw) > 24*1024 || !strings.Contains(raw, "紧凑看板") || !strings.Contains(raw, "🔄 build") || !strings.Contains(raw, "❌ failed") {
+		t.Fatal("invalid compact card", len(raw))
+	}
+	first, _ := json.Marshal(pinnedCard(strings.Repeat("大", 20000), large, "red", Button{Text: strings.Repeat("x", 30000)}))
+	second, _ := json.Marshal(pinnedCard(strings.Repeat("大", 20000), large, "red", Button{Text: strings.Repeat("x", 30000)}))
+	if len(first) > 24*1024 || string(first) != string(second) {
+		t.Fatal("fallback not deterministic or bounded")
+	}
+}
